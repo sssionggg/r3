@@ -5,9 +5,10 @@
 use super::guards::{
     click, command, connecting, live, press, runtime, sent_to_server, settle, sized, type_text,
 };
-use super::harness::{pick_popup, popup_has_item, right_click};
+use super::harness::{pick_popup, popup_has_item, right_click, says, shows};
 use super::*;
 use crate::client::ClientCommand;
+use crate::hub_events::HubRoute;
 
 #[test]
 fn persistent_errors_can_be_copied_and_dismissed_over_a_dialog() {
@@ -418,7 +419,7 @@ fn side_chat_toolbar_wraps_to_the_width_on_screen() {
     let mut spec = state.custom.doc.spec.clone();
     spec.layout.text_scale = Some(1.75);
     state.custom.look = std::rc::Rc::new(crate::ui::custom::Look::new(spec));
-    let rt = sized(state, 1300.0, 800.0);
+    let rt = sized(state, 1248.0, 800.0);
     let rect = |key: &str| rect_of(&rt, &format!("side-chat-{key}/{side}")).unwrap();
     let (x, y, w, h) = rect("composer-card");
     assert!(rt.state.right_panel_w.get() < rt.state.inspector.width());
@@ -502,4 +503,141 @@ fn double_clicking_revoke_all_others_hits_cancel_not_confirm() {
             .any(|c| matches!(c, ClientCommand::RevokeOtherClients)),
         "double-clicking Revoke all others must hit Cancel, never confirm"
     );
+}
+
+fn on_github(state: &mut AppState) -> String {
+    state.pull_requests.clear();
+    let project = state.projects.iter_mut().find(|p| p.archived_at.is_none()).unwrap();
+    project.repository_identity = Some(Box::new(crate::protocol::RepositoryIdentity {
+        canonical_key: "github.com/acme/api".to_owned(),
+        provider: Some("github".to_owned()),
+    }));
+    project.id.clone()
+}
+
+#[test]
+fn the_github_setup_opens_by_itself_once_after_the_first_connection() {
+    let (mut state, _sent) = live();
+    on_github(&mut state);
+    state.switch_tab(WorkspaceTab::Master);
+    assert!(!state.offer_github_onboarding(), "only after connecting in this window");
+    state.github_onboarding.may_offer = true;
+    state.active_modal = ActiveModal::Settings;
+    assert!(!state.offer_github_onboarding(), "never over something else");
+    state.active_modal = ActiveModal::None;
+    assert!(state.offer_github_onboarding());
+    assert_eq!(state.active_modal, ActiveModal::GitHubOnboarding);
+
+    // Closing it in any way counts as skipped.
+    state.close_modals();
+    assert!(state.shows_github_setup_banner());
+    state.github_onboarding.may_offer = true;
+    assert!(!state.offer_github_onboarding());
+
+    let mut demo = AppState::new_with_fixtures();
+    on_github(&mut demo);
+    demo.switch_tab(WorkspaceTab::Master);
+    demo.github_onboarding.may_offer = true;
+    assert!(!demo.offer_github_onboarding(), "not without a server");
+}
+
+#[test]
+fn the_github_setup_sorts_a_day_as_the_user_picks() {
+    let (mut state, _sent) = live();
+    on_github(&mut state);
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = sized(state, 1200.0, 860.0);
+    rt.update(|s, _| s.open_modal(ActiveModal::GitHubOnboarding));
+    settle(&mut rt);
+    for key in ["github-repo/acme/api", "github-routes", "github-wake", "github-preview"] {
+        assert!(shows(&rt, key), "{key}");
+    }
+    assert!(says(&rt, "Sample day"), "nothing is loaded yet");
+    let landed = |rt: &Runtime<AppState>, route: HubRoute| {
+        rt.state.github_replay().landing_in(route).count()
+    };
+    assert_eq!(landed(&rt, HubRoute::Decide), 2);
+    assert!(shows(&rt, "github-preview-row/review/acme/api#412"));
+
+    // A row moves with its choice, and goes away when it is off.
+    click(&mut rt, "github-route/review/receipt");
+    assert_eq!((landed(&rt, HubRoute::Decide), landed(&rt, HubRoute::Receipt)), (1, 3));
+    click(&mut rt, "github-route/review/off");
+    assert_eq!(landed(&rt, HubRoute::Receipt), 2);
+    assert!(!shows(&rt, "github-preview-row/review/acme/api#412"));
+
+    // Without a repository there is nothing, and the setup says what is missing.
+    click(&mut rt, "github-repo/acme/api");
+    assert!(rt.state.github_chosen_repos().is_empty());
+    assert!(rt.state.github_replay().rows.is_empty());
+    click(&mut rt, "github-continue");
+    click(&mut rt, "github-install");
+    assert!(shows(&rt, "github-error") && !rt.state.persisted.github_onboarding_done);
+    click(&mut rt, "github-back");
+    click(&mut rt, "github-repo/acme/api");
+    assert_eq!(rt.state.github_chosen_repos(), ["acme/api"]);
+
+    assert!(!rt.state.github_onboarding.wake, "tokens are spent only when asked to");
+    click(&mut rt, "github-wake");
+    assert!(rt.state.github_onboarding.wake);
+    click(&mut rt, "github-not-now");
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert!(rt.state.shows_github_setup_banner());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn the_github_setup_makes_a_check_that_starts_no_agent() {
+    let (mut state, sent) = live();
+    let project = on_github(&mut state);
+    state.environment.capabilities.scheduled_task_gate_scripts = Some(true);
+    state.environment.capabilities.scheduled_task_thread_modes = Some(true);
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = sized(state, 1200.0, 860.0);
+    rt.update(|s, _| s.open_modal(ActiveModal::GitHubOnboarding));
+    settle(&mut rt);
+    click(&mut rt, "github-continue");
+    for way in ["scheduled", "webhook", "remote"] {
+        assert!(shows(&rt, &format!("github-delivery/{way}")), "{way}");
+    }
+    click(&mut rt, "github-delivery/scheduled");
+    click(&mut rt, "github-show-script");
+    assert!(shows(&rt, "github-script"));
+    sent_to_server(&sent);
+    click(&mut rt, "github-install");
+    assert!(rt.state.github_onboarding.installing);
+    let task = sent_to_server(&sent)
+        .into_iter()
+        .find_map(|c| match c {
+            ClientCommand::SaveScheduledTask(task) => Some(task),
+            _ => None,
+        })
+        .expect("the automation goes to the server");
+    assert_eq!((task.title.as_str(), task.project_id.as_str()), ("GitHub → Hub", project.as_str()));
+    assert_eq!(task.schedule["type"], "interval");
+    let script = task.gate_script.flatten().expect("a script decides whether an agent starts");
+    assert!(script.contains("hub push") && script.contains("acme/api"), "{script}");
+    assert!(!rt.state.persisted.github_onboarding_done, "not before the server says so");
+
+    // A refusal stays in the dialog. Then it works.
+    rt.update(|s, _| s.finish_github_onboarding(Err("No such project".to_owned())));
+    settle(&mut rt);
+    assert!(says(&rt, "No such project"));
+    click(&mut rt, "github-install");
+    rt.update(|s, _| s.finish_github_onboarding(Ok(())));
+    settle(&mut rt);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.persisted.github_onboarding_done && !rt.state.shows_github_setup_banner());
+    assert!(says(&rt, "GitHub → r3 hub connected"));
+
+    // With a webhook an agent reads each delivery, so there is no script to run before it.
+    rt.update(|s, _| {
+        s.open_modal(ActiveModal::GitHubOnboarding);
+        s.github_onboarding.delivery = Some(crate::app::github_onboarding::GithubDelivery::Webhook);
+    });
+    let task = rt.state.github_task().unwrap();
+    assert_eq!(task.schedule["type"], "webhook");
+    assert!(task.gate_script.flatten().is_none());
+    assert!(task.prompt.contains("r3-hub") && task.prompt.contains("{{body."));
 }

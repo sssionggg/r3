@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Window-global Master Thread orchestrator: bottom-left Option C website-style chatbox
-//! (`⌘.` / `⌘0`), `@`-attached context threads, hidden workspace context injection, and
-//! floating Master HUD window.
+//! (`⌘.` / `⌘0`), `@`-attached context threads, and hidden workspace context injection.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -26,10 +25,11 @@ use crate::protocol::{
 };
 
 pub const MASTER_INPUT_KEY: &str = "master-chatbox-input";
-pub const MASTER_POPOUT_INPUT_KEY: &str = "master-popout-input";
 pub const MASTER_NEW_WORK_INPUT_KEY: &str = "master-launch-input";
+/// The chatbox, which has its newest message at the bottom.
 pub const MASTER_SCROLL_KEY: &str = "master-scroll";
-pub const MASTER_POPOUT_SCROLL_KEY: &str = "popout-scroll/master";
+/// Hub's page, which has its newest row at the bottom, right above the composer.
+pub const HUB_SCROLL_KEY: &str = "hub-scroll";
 pub const MASTER_ATTACHMENT_TARGET: &str = "__master__";
 pub const MASTER_NEW_WORK_ATTACHMENT_TARGET: &str = "__master_new_work__";
 pub const MASTER_MODEL_TARGET: &str = "__master__";
@@ -49,10 +49,8 @@ const MAX_CONTEXT_THREADS_SUMMARY: usize = 24;
 /// (`popout:<thread_id>`). The primary app window uses the key `"main"`, so callers must NEVER
 /// treat `tx.window_key().is_some()` as "in a popout".
 pub fn in_popout_window(tx: &Tx) -> bool {
-    tx.window_key().is_some_and(|k| {
-        crate::ui::popout::is_master_popout_key(k)
-            || crate::ui::popout::thread_id_from_window_key(k).is_some()
-    })
+    tx.window_key()
+        .is_some_and(|k| crate::ui::popout::thread_id_from_window_key(k).is_some())
 }
 
 pub(super) struct PendingMasterLaunch {
@@ -93,6 +91,8 @@ pub struct MasterThreadState {
     pub prompt_history_saved_draft: String,
     pub switch_menu_open: bool,
     pub away_from_bottom: bool,
+    /// Hub's page is scrolled away from its newest row, which is at the bottom.
+    pub away_from_newest: bool,
     pub pending_scroll_bottom: bool,
     /// Monotonic binding generation bumped on bind/unbind/launch so stale async completions can
     /// never clobber a newer Master binding.
@@ -130,6 +130,7 @@ impl Default for MasterThreadState {
             prompt_history_saved_draft: String::new(),
             switch_menu_open: false,
             away_from_bottom: false,
+            away_from_newest: false,
             pending_scroll_bottom: false,
             binding_gen: 0,
             chatbox_w: Cell::new(MASTER_CHATBOX_DEFAULT_W),
@@ -142,6 +143,16 @@ impl Default for MasterThreadState {
 }
 
 /// Unified item shown in Hub's `@` mention picker (projects and threads).
+/// Who gets what is typed in Hub's composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HubRecipient {
+    Hub,
+    /// `/ui`: r3 itself changes.
+    R3,
+    /// `/hub`: a line in Hub, without an agent.
+    Events,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MasterMentionCandidate {
     Project {
@@ -542,36 +553,17 @@ impl AppState {
             .is_some_and(|id| id == thread_id)
     }
 
-    /// Whether the detached Floating Master HUD window is currently open.
-    pub fn is_master_popout_open(&self) -> bool {
-        self.master_popout
-            .as_ref()
-            .is_some_and(|h| !h.is_closed())
-    }
-
-    /// Closes the detached Floating Master HUD window if open.
-    pub(super) fn close_master_popout(&mut self) {
-        if let Some(handle) = self.master_popout.take()
-            && !handle.is_closed()
-        {
-            handle.close();
-        }
-        self.master_popout_focused = false;
-        self.master_feed.clear_popout_nav_history();
-    }
-
     /// Whether the full-page Master Control Center (`WorkspaceTab::Master`) is currently open.
     pub fn is_master_page_active(&self) -> bool {
         self.active_tab == WorkspaceTab::Master && !self.needs_connection()
     }
 
     /// Whether the floating Master chatbox is currently open in the main window.
-    /// Enforces the single active Master surface invariant: never mounts on `WorkspaceTab::Master`,
-    /// alongside Master open in the main workspace, or in a detached floating HUD window.
+    /// Enforces the single active Master surface invariant: never mounts on `WorkspaceTab::Master`
+    /// or alongside Master open in the main workspace.
     pub fn is_master_chatbox_visible(&self) -> bool {
         if self.needs_connection()
             || !self.master.open
-            || self.is_master_popout_open()
             || self.active_tab == WorkspaceTab::Master
         {
             return false;
@@ -595,10 +587,9 @@ impl AppState {
         self.is_master_page_active() || self.is_master_chatbox_visible()
     }
 
-    /// Whether Master's conversation is shown on any surface (main page, companion chatbox, or
-    /// detached floating HUD window).
+    /// Whether Master's conversation is shown on any surface (main page or companion chatbox).
     pub fn is_master_conversation_shown(&self) -> bool {
-        self.is_master_surface_visible() || self.is_master_popout_open()
+        self.is_master_surface_visible()
     }
 
     pub fn master_chatbox_preferred_size(&self) -> (f32, f32) {
@@ -648,7 +639,6 @@ impl AppState {
             return false;
         };
         if self.is_master_surface_visible()
-            || self.master_popout_focused
             || (home_env == self.master_env_key()
                 && (self.selected_thread.as_deref() == Some(thr.id.as_str())
                     || self.focused_popout_windows.contains(&thr.id)))
@@ -740,20 +730,6 @@ impl AppState {
             self.master.pending_scroll_bottom = true;
             return;
         }
-        // If Master is currently floating in a detached HUD, bring it cleanly back to the chatbox
-        // (preserving expanded state) so two Master surfaces are never active at the same time.
-        if self.is_master_popout_open() {
-            self.reset_master_composer_mode();
-            self.close_master_popout();
-            self.master.open = true;
-            self.master.mention_open = false;
-            self.master.switch_menu_open = false;
-            self.ensure_master_subscribed();
-            self.master.input.focused = true;
-            self.pending_focus_key = Some(MASTER_INPUT_KEY.to_owned());
-            self.master.pending_scroll_bottom = true;
-            return;
-        }
 
         let opening = !self.master.open;
         self.master.mention_open = false;
@@ -816,96 +792,15 @@ impl AppState {
         }
     }
 
-    /// Opens (or focuses) the detached Floating Master HUD window (`popout:master`).
-    /// Works immediately even before the first Master message has been sent.
-    pub fn pop_out_master_thread(&mut self, tx: &mut Tx) {
-        if self.needs_connection() {
-            self.open_modal(ActiveModal::Connect);
-            return;
-        }
-        self.clear_active_tooltip();
-        self.master.open = false;
-        self.master.input.focused = false;
-        self.master.switch_menu_open = false;
-        self.master.mention_open = false;
-        self.close_master_model_picker_if_open();
-
-        if let Some(handle) = self.master_popout.as_ref() {
-            if !handle.is_closed() {
-                handle.raise();
-                tx.focus_window(crate::ui::popout::MASTER_POPOUT_KEY);
-                return;
-            }
-            self.master_popout = None;
-        }
-
-        let spec = rune::SharedWindowSpec::new(
-            crate::ui::popout::MASTER_POPOUT_KEY,
-            "Hub — r3",
-            (760.0, 680.0),
-            crate::ui::popout::popout_thread_view,
-        )
-        .min_size((480.0, 420.0))
-        .ambient_fps(60.0)
-        .unfocused_fps(15.0)
-        .chrome(super::POPOUT_WINDOW_CHROME)
-        .on_key(crate::ui::popout::handle_popout_key)
-        .on_focus(|s, focused, tx| s.handle_popout_focus(focused, tx))
-        .on_close(|s, tx| s.handle_popout_closed(tx));
-
-        let handle = tx.open_shared_window(spec);
-        self.master_popout = Some(handle);
-        if self.active_tab == WorkspaceTab::Master {
-            self.switch_tab(WorkspaceTab::Chat);
-        }
-        self.ensure_master_subscribed();
-        if let Some(tid) = self.master_thread_id().map(str::to_owned)
-            && self.is_focused_env_home_master()
-        {
-            self.mark_thread_opened(&tid);
-        }
-        self.sync_dock_badge();
-    }
-
-    /// Docks the floating Master HUD cleanly back into the main window's full Master Control
-    /// Center (`WorkspaceTab::Master`) and closes the floating window.
-    pub fn dock_master_from_popout(&mut self, tx: &mut Tx) {
-        self.master_popout = None;
-        self.master_popout_focused = false;
-        self.master_feed.clear_popout_nav_history();
-        self.master.open = false;
-        self.switch_tab(WorkspaceTab::Master);
-        self.master.pending_scroll_bottom = true;
-        tx.focus_window("main");
-        if in_popout_window(tx) {
-            tx.close_window();
-        }
-        self.window_focused = true;
-        self.sync_dock_badge();
-    }
-
     /// Opens Master Control Center (`WorkspaceTab::Master`) in the main workspace canvas.
-    /// NEVER closes the primary `"main"` window — only closes a secondary popout window.
     pub fn open_master_in_main(&mut self, tx: &mut Tx) {
-        let from_popout = in_popout_window(tx);
         self.clear_active_tooltip();
         self.master.open = false;
         self.master.input.focused = false;
         self.master.switch_menu_open = false;
         self.master.mention_open = false;
-        if !from_popout {
-            self.close_master_popout();
-        } else {
-            self.master_feed.clear_popout_nav_history();
-        }
         self.switch_tab(WorkspaceTab::Master);
-        if from_popout {
-            tx.focus_window("main");
-            tx.close_window();
-            self.window_focused = true;
-        } else {
-            self.apply_pending_layout_effects(tx);
-        }
+        self.apply_pending_layout_effects(tx);
     }
 
     /// Restores an unsent Master prompt, file attachments, and attached threads above any newer
@@ -981,6 +876,7 @@ impl AppState {
         self.save_persisted();
         self.master.switch_menu_open = false;
         self.master.away_from_bottom = false;
+        self.master.away_from_newest = false;
         self.master.pending_scroll_bottom = true;
         self.master.attached_threads.retain(|(_, tid, _)| tid != &thread_id);
         self.dock_badge_cache_key = None;
@@ -1021,6 +917,7 @@ impl AppState {
         self.save_persisted();
         self.master.switch_menu_open = false;
         self.master.away_from_bottom = false;
+        self.master.away_from_newest = false;
         self.close_master_model_picker_if_open();
         self.dock_badge_cache_key = None;
         self.sync_dock_badge();
@@ -1078,8 +975,6 @@ impl AppState {
     }
 
     pub fn start_fresh_master_thread_tx(&mut self, _tx: &mut Tx) {
-        // Because the floating HUD lives on the stable `popout:master` window key, resetting
-        // seamlessly shows the fresh starter view right in place (no forced window close).
         self.start_fresh_master_thread();
     }
 
@@ -1140,24 +1035,27 @@ impl AppState {
         }
     }
 
-    pub fn master_input_key_for(&self, tx: &Tx) -> &'static str {
-        if in_popout_window(tx) {
-            MASTER_POPOUT_INPUT_KEY
-        } else {
-            MASTER_INPUT_KEY
-        }
-    }
-
     pub fn prefill_master_prompt(&mut self, prompt: &str, open_mentions: bool, tx: &mut Tx) {
         self.master.input = crate::composer_md::new_edit(prompt);
         self.master.input.focused = true;
         self.master.mention_open = open_mentions;
         self.master.mention_selected = 0;
-        let key = self.master_input_key_for(tx);
-        if !in_popout_window(tx) {
-            self.pending_focus_key = Some(key.to_owned());
+        self.pending_focus_key = Some(MASTER_INPUT_KEY.to_owned());
+        tx.focus(MASTER_INPUT_KEY, false);
+    }
+
+    /// Opens Hub for the user to say how r3 should change. What they were writing stays.
+    pub fn begin_ui_request_in_hub(&mut self, tx: &mut Tx) {
+        self.open_master_home(tx);
+        if self.active_tab != WorkspaceTab::Master || self.has_blocking_modal() {
+            return;
         }
-        tx.focus(key, false);
+        let draft = self.master.input.text.trim();
+        if draft.is_empty() {
+            self.prefill_master_prompt("/ui ", false, tx);
+        } else if !draft.starts_with("/ui") {
+            self.set_notice_banner("Send or clear your message first, then type /ui to change r3.");
+        }
     }
 
     /// Current workspace view summary injected into Master's hidden context snapshot.
@@ -1240,9 +1138,8 @@ impl AppState {
         }
         self.attach_thread_to_master(&tid);
         self.master.mention_open = false;
-        let key = self.master_input_key_for(tx);
         self.master.input.focused = true;
-        tx.focus(key, false);
+        tx.focus(MASTER_INPUT_KEY, false);
     }
 
     pub fn remove_master_attachment_in_env(&mut self, env_id: &str, thread_id: &str) {
@@ -1289,9 +1186,8 @@ impl AppState {
         if self.master.mention_open {
             self.master.switch_menu_open = false;
         }
-        let key = self.master_input_key_for(tx);
         self.master.input.focused = true;
-        tx.focus(key, false);
+        tx.focus(MASTER_INPUT_KEY, false);
     }
 
     fn is_hq_mention_excluded(&self, thr: &ThreadShell) -> bool {
@@ -1504,8 +1400,7 @@ impl AppState {
         self.master.mention_open = false;
         self.master.mention_selected = 0;
         self.master.input.focused = true;
-        let key = self.master_input_key_for(tx);
-        tx.focus(key, false);
+        tx.focus(MASTER_INPUT_KEY, false);
     }
 
     pub fn pick_master_mention(&mut self, thread_id: &str, tx: &mut Tx) {
@@ -1517,8 +1412,7 @@ impl AppState {
         self.master.mention_open = false;
         self.master.mention_selected = 0;
         self.master.input.focused = true;
-        let key = self.master_input_key_for(tx);
-        tx.focus(key, false);
+        tx.focus(MASTER_INPUT_KEY, false);
     }
 
     pub fn master_input_changed(&mut self, tx: &mut Tx) {
@@ -1613,6 +1507,7 @@ impl AppState {
                     ("clear", "Clear Hub and start fresh", false),
                     ("model", "Switch response model for Hub", false),
                     ("ui", "Change how r3 itself looks and works", true),
+                    ("hub", "Add a line to Hub, without an agent", true),
                 ];
                 for &(name, desc, inserts_prefix) in core_builtins {
                     if q.is_empty()
@@ -1819,21 +1714,15 @@ impl AppState {
     }
 
     fn execute_master_builtin(&mut self, name: &str, tx: &mut Tx) -> bool {
-        let in_popout = in_popout_window(tx);
         match name {
             "clear" => {
                 self.clear_master_thread();
-                let key = self.master_input_key_for(tx);
-                tx.focus(key, false);
+                tx.focus(MASTER_INPUT_KEY, false);
                 return true;
             }
             "model" => {
                 self.toggle_master_model_picker();
-                if in_popout {
-                    tx.focus("sc-model-picker-search", false);
-                } else {
-                    self.apply_pending_layout_effects(tx);
-                }
+                self.apply_pending_layout_effects(tx);
                 return true;
             }
             "ui" => {
@@ -1852,11 +1741,8 @@ impl AppState {
         self.master.input.focused = true;
         self.master.menu_index = 0;
         self.master.menu_dismissed_text = None;
-        let key = self.master_input_key_for(tx);
-        tx.focus(key, false);
-        if !in_popout {
-            self.apply_pending_layout_effects(tx);
-        }
+        tx.focus(MASTER_INPUT_KEY, false);
+        self.apply_pending_layout_effects(tx);
         true
     }
 
@@ -1893,8 +1779,7 @@ impl AppState {
                         Some((name, item.id.starts_with("builtin/")));
                 }
                 self.replace_master_trigger(&trigger, replacement);
-                let key = self.master_input_key_for(tx);
-                tx.focus(key, false);
+                tx.focus(MASTER_INPUT_KEY, false);
                 true
             }
             ComposerMenuAction::InsertPr(pr) => {
@@ -1904,8 +1789,7 @@ impl AppState {
                     format!("#{} ", pr.number)
                 };
                 self.replace_master_trigger(&trigger, &replacement);
-                let key = self.master_input_key_for(tx);
-                tx.focus(key, false);
+                tx.focus(MASTER_INPUT_KEY, false);
                 true
             }
         }
@@ -2104,10 +1988,14 @@ impl AppState {
             return self.submit_master_message(tx);
         }
         let raw_text = crate::composer_md::to_markdown(&self.master.input).trim().to_owned();
+        if self.hub_recipient() == HubRecipient::Events {
+            let typed = self.master.input.text.trim().to_owned();
+            self.push_typed_hub_event(&typed["/hub".len()..], tx);
+            return false;
+        }
         if raw_text.eq_ignore_ascii_case("/clear") {
             self.clear_master_thread();
-            let key = self.master_input_key_for(tx);
-            tx.focus(key, false);
+            tx.focus(MASTER_INPUT_KEY, false);
             return false;
         }
         let home_env = self.home_master_env_id();
@@ -2234,17 +2122,11 @@ impl AppState {
             other.live.queued_runs.entry(master_id).or_default().push(queued);
         }
         self.master_feed.bump();
-        let scroll_target = if in_popout_window(tx) {
-            MASTER_POPOUT_SCROLL_KEY
-        } else {
-            MASTER_SCROLL_KEY
-        };
-        tx.scroll_to_bottom(scroll_target);
+        self.scroll_to_newest_in_hub(tx);
         true
     }
 
     pub fn master_input_key_preview(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let in_popout = in_popout_window(tx);
         if self.master.mention_open {
             let candidates = self.master_mention_items();
             match ev.key {
@@ -2292,14 +2174,14 @@ impl AppState {
                 _ => {}
             }
         }
-        if ev.is_command('.') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !in_popout {
+        if ev.is_command('.') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl {
             if !tx.key_repeat() {
                 self.toggle_master_chatbox();
                 self.apply_pending_layout_effects(tx);
             }
             return true;
         }
-        if ev.is_command('0') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !in_popout {
+        if ev.is_command('0') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl {
             if !tx.key_repeat() {
                 self.open_master_home(tx);
             }
@@ -2315,18 +2197,14 @@ impl AppState {
         }
         if ev.is_command('n') && !ev.mods.alt {
             if !tx.key_repeat() {
-                self.enter_master_new_work_mode_in(in_popout);
+                self.enter_master_new_work_mode();
                 self.focus_active_master_composer_in_window(tx);
             }
             return true;
         }
         if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
             self.toggle_master_model_picker();
-            if !in_popout {
-                self.apply_pending_layout_effects(tx);
-            } else if self.is_master_model_picker_open() {
-                tx.focus("sc-model-picker-search", false);
-            }
+            self.apply_pending_layout_effects(tx);
             return true;
         }
         if ev.mods.shift && !ev.mods.alt && ev.is_command('a') {
@@ -2351,12 +2229,7 @@ impl AppState {
                             && self.master.attachments.is_empty()))))
         {
             if !tx.key_repeat() && self.steer_first_master_queued_run() {
-                let scroll_target = if in_popout {
-                    MASTER_POPOUT_SCROLL_KEY
-                } else {
-                    MASTER_SCROLL_KEY
-                };
-                tx.scroll_to_bottom(scroll_target);
+                self.scroll_to_newest_in_hub(tx);
             }
             return true;
         }
@@ -2370,12 +2243,15 @@ impl AppState {
                 }
                 super::MasterComposerMode::ReplyThread(_) => {
                     self.submit_master_message(tx);
-                    if !in_popout {
-                        self.apply_pending_layout_effects(tx);
-                    }
+                    self.apply_pending_layout_effects(tx);
                     return true;
                 }
                 super::MasterComposerMode::Master => {}
+            }
+            if self.hub_recipient() == HubRecipient::Events {
+                self.submit_master_message(tx);
+                self.apply_pending_layout_effects(tx);
+                return true;
             }
             let queue_instead = self.is_master_busy() && self.home_master_thread_id().is_some();
             if queue_instead {
@@ -2383,9 +2259,7 @@ impl AppState {
             } else {
                 self.submit_master_message(tx);
             }
-            if !in_popout {
-                self.apply_pending_layout_effects(tx);
-            }
+            self.apply_pending_layout_effects(tx);
             return true;
         }
         if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift {
@@ -2413,7 +2287,7 @@ impl AppState {
                 self.reset_master_composer_mode();
                 return true;
             }
-            if !in_popout && self.master.open && self.active_tab != WorkspaceTab::Master {
+            if self.master.open && self.active_tab != WorkspaceTab::Master {
                 self.close_master_chatbox();
                 self.apply_pending_layout_effects(tx);
                 return true;
@@ -2725,6 +2599,7 @@ impl AppState {
                     out.push('\n');
                 }
             }
+            let focused_env = self.master_env_key();
             let active_custom: Vec<&crate::hub_events::HubCustomEvent> = self
                 .master_feed
                 .custom_events
@@ -2733,9 +2608,10 @@ impl AppState {
                 .filter(|e| {
                     e.is_active()
                         && !e.is_receipt()
-                        && e.env_id
-                            .as_deref()
-                            .is_none_or(|env| self.is_env_peer_linked_to_home(env))
+                        && match e.env_id.as_deref() {
+                            Some(env) => self.is_env_peer_linked_to_home(env),
+                            None => self.is_env_peer_linked_to_home(&focused_env),
+                        }
                 })
                 .take(12)
                 .collect();
@@ -2826,6 +2702,7 @@ impl AppState {
                     ));
                 }
             }
+            let focused_env = self.master_env_key();
             let unseen_custom: Vec<&crate::hub_events::HubCustomEvent> = self
                 .master_feed
                 .custom_events
@@ -2834,9 +2711,10 @@ impl AppState {
                 .filter(|e| {
                     e.is_active()
                         && !e.disclosed_to_master
-                        && e.env_id
-                            .as_deref()
-                            .is_none_or(|env| self.is_env_peer_linked_to_home(env))
+                        && match e.env_id.as_deref() {
+                            Some(env) => self.is_env_peer_linked_to_home(env),
+                            None => self.is_env_peer_linked_to_home(&focused_env),
+                        }
                 })
                 .take(10)
                 .collect();
@@ -2976,8 +2854,58 @@ impl AppState {
         ok
     }
 
+    /// Shows what was just sent: at the bottom of Hub's page and the chatbox.
+    pub(super) fn scroll_to_newest_in_hub(&mut self, tx: &mut Tx) {
+        self.master.away_from_newest = false;
+        if self.is_master_page_active() {
+            tx.scroll_to_bottom(HUB_SCROLL_KEY);
+        } else {
+            tx.scroll_to_bottom(MASTER_SCROLL_KEY);
+        }
+    }
+
+    /// Whom the message in Hub's composer goes to, as its first word says.
+    pub fn hub_recipient(&self) -> HubRecipient {
+        let mut words = self.master.input.text.trim_start().splitn(2, char::is_whitespace);
+        match words.next().unwrap_or_default().to_ascii_lowercase().as_str() {
+            "/ui" => HubRecipient::R3,
+            "/hub" => HubRecipient::Events,
+            _ => HubRecipient::Hub,
+        }
+    }
+
+    /// Puts the title after `/hub` into Hub as an event, without an agent.
+    fn push_typed_hub_event(&mut self, title: &str, tx: &mut Tx) {
+        let Some(event) = crate::hub_events::local_event(title) else {
+            self.set_notice_banner("Write a title after /hub to add it to Hub.");
+            return;
+        };
+        self.record_master_prompt_history(&format!("/hub {}", title.trim()));
+        self.master.input = crate::composer_md::new_edit("");
+        self.master.input.focused = true;
+        self.master.menu_dismissed_text = None;
+        self.master_feed.frozen_visible_refs = None;
+        self.master_feed.stream_hover_frozen = false;
+        self.master_feed.frozen_row_order.clear();
+        if self.push_hub_custom_events(vec![event], None) == 0 {
+            // The user's own rule for these events is "Off".
+            self.set_notice_banner("Not added: events from you are off in Automations.");
+            return;
+        }
+        self.master_feed.flush(true);
+        self.set_notice_banner("Added to Hub");
+        self.scroll_to_newest_in_hub(tx);
+    }
+
     pub fn submit_master_message(&mut self, tx: &mut Tx) -> bool {
         let raw_text = crate::composer_md::to_markdown(&self.master.input).trim().to_owned();
+        if self.hub_recipient() == HubRecipient::Events
+            && matches!(self.master_feed.composer_mode, super::MasterComposerMode::Master)
+        {
+            let typed = self.master.input.text.trim().to_owned();
+            self.push_typed_hub_event(&typed["/hub".len()..], tx);
+            return false;
+        }
         // `/clear` ALWAYS resets Master completely — even if attachments are staged, a launch is
         // pending, or the active provider advertises its own `/clear` slash command.
         if raw_text.eq_ignore_ascii_case("/clear") {
@@ -2985,14 +2913,13 @@ impl AppState {
             self.master_feed.last_full_snapshot_msg_count = None;
             self.master_feed.last_compaction_count = 0;
             self.master_feed.frozen_visible_refs = None;
-            let key = self.master_input_key_for(tx);
-            tx.focus(key, false);
+            tx.focus(MASTER_INPUT_KEY, false);
             return false;
         }
         // On-demand `/new` or `/work` opens Hub's Draft-Hero-style `+ New work` popup (0 Hub tokens).
         if raw_text.eq_ignore_ascii_case("/new") || raw_text.eq_ignore_ascii_case("/work") {
             self.master.input = crate::composer_md::new_edit("");
-            self.enter_master_new_work_mode_in(in_popout_window(tx));
+            self.enter_master_new_work_mode();
             self.focus_active_master_composer_in_window(tx);
             return false;
         }
@@ -3013,6 +2940,11 @@ impl AppState {
                 };
                 return self.submit_master_new_work_with_prompt(draft, prompt, false, tx);
             }
+        }
+        if self.hub_recipient() == HubRecipient::R3
+            && matches!(self.master_feed.composer_mode, super::MasterComposerMode::ReplyThread(_))
+        {
+            self.reset_master_composer_mode();
         }
         // Dispatch based on active on-demand composer mode (`NewWork` / `ReplyThread`).
         match self.master_feed.composer_mode.clone() {
@@ -3145,15 +3077,10 @@ impl AppState {
         self.master.mention_selected = 0;
         self.master.switch_menu_open = false;
         self.master.away_from_bottom = false;
+        self.master.away_from_newest = false;
         self.master.pending_scroll_bottom = true;
         self.close_master_model_picker_if_open();
 
-        let in_popout = in_popout_window(tx);
-        let scroll_target = if in_popout {
-            MASTER_POPOUT_SCROLL_KEY
-        } else {
-            MASTER_SCROLL_KEY
-        };
         if let Some(master_id) = self.home_master_thread_id().map(str::to_owned) {
             if self.send_to_existing_master(
                 &master_id,
@@ -3162,13 +3089,13 @@ impl AppState {
                 attached,
                 attached_projects,
             ) {
-                if self.is_master_page_active() && !in_popout {
+                if self.is_master_page_active() {
                     // Auto-collapsing the previous latest turn simultaneously with appending the
                     // new message at the bottom must land crisply in one frame without ghost-fading
                     // the previous turn over the new fold bar or fighting bottom scroll anchoring.
                     tx.instant();
                 }
-                tx.scroll_to_bottom(scroll_target);
+                self.scroll_to_newest_in_hub(tx);
                 return true;
             }
             return false;
@@ -3299,7 +3226,7 @@ impl AppState {
                         );
                     }
                     self.master_feed.bump();
-                    tx.scroll_to_bottom(scroll_target);
+                    self.scroll_to_newest_in_hub(tx);
                     return true;
                 }
             }
@@ -3328,7 +3255,7 @@ impl AppState {
                 attached,
                 attached_projects,
             );
-            tx.scroll_to_bottom(scroll_target);
+            self.scroll_to_newest_in_hub(tx);
             return true;
         }
 
@@ -3362,7 +3289,7 @@ impl AppState {
                 attached,
                 attached_projects,
             );
-            tx.scroll_to_bottom(scroll_target);
+            self.scroll_to_newest_in_hub(tx);
             return true;
         }
 

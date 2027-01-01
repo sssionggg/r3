@@ -380,7 +380,15 @@ impl AppState {
         {
             return true;
         }
-        self.is_right_panel_open()
+        if self.is_master_page_active()
+            && self
+                .master_top_sheet_pr()
+                .is_some_and(|(_, k)| k.eq_ignore_ascii_case(&view.key))
+        {
+            return true;
+        }
+        self.on_threads_page()
+            && self.is_right_panel_open()
             && self.active_right_panel_surface().is_some_and(|surface| {
                 matches!(&surface.kind, RightPanelSurfaceKind::PullRequest(pr) if pr.key() == view.key)
             })

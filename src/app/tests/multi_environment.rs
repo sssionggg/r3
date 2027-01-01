@@ -8,7 +8,8 @@ use std::sync::mpsc::Receiver;
 use rune::Runtime;
 
 use super::harness::{
-    click, commands, forget, live, runtime, says, settle, shows, shows_text, test_thread, write,
+    click, commands, forget, live, press, runtime, says, settle, shows, shows_text, test_thread,
+    write,
 };
 use super::*;
 use crate::app::env_catalog::{
@@ -1017,9 +1018,12 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
         .unwrap();
     settle(&mut rt);
 
-    // 1. Rail stays clean without the redundant server button; Settings remains in the rail.
-    assert!(!shows(&rt, "rail-server"));
-    assert!(shows(&rt, "rail-settings"));
+    // 1. One button names the server; the others, and the settings, are in its menu.
+    assert!(!shows(&rt, "rail-server") && !shows(&rt, "nav-server-menu"));
+    click(&mut rt, "nav-server");
+    assert!(shows(&rt, &format!("nav-server-item/{STUDIO_ID}")) && shows(&rt, "nav-settings"));
+    press(&mut rt, Key::Escape);
+    assert!(!shows(&rt, "nav-server-menu"));
 
     // 2. Toolbar stays clean (no redundant toolbar environment switcher pill); focusing STUDIO
     //    directly hot-swaps with 0 reconnects.
@@ -2541,4 +2545,98 @@ fn multi_env_deduplicates_shared_repos_and_scopes_pr_change_events() {
             .any(|c| matches!(c, ClientCommand::LoadPullRequests { state, .. } if state != "open")),
         "off-tab list refresh must only fetch open PRs: {studio_off_tab:?}"
     );
+}
+
+#[test]
+fn hub_home_pill_only_shows_on_mismatch_and_menu_sets_home() {
+    // 1. Single live server: main window omits `Home: ...`, and the top-right server menu omits
+    //    `Set home` and `Hub home`.
+    let (mut single, _sent) = live();
+    single.environment = env_descriptor(LOCAL_ID, "Dev MacBook Pro", "darwin");
+    single.persisted.primary_master_env_id = Some(LOCAL_ID.to_owned());
+    single.switch_tab(WorkspaceTab::Master);
+    let mut single_rt = runtime(single);
+    assert!(
+        !shows(&single_rt, "master-home-env-pill"),
+        "single-machine Hub header must not duplicate the top-right machine name"
+    );
+    click(&mut single_rt, "nav-server");
+    assert!(shows(&single_rt, "nav-server-menu"));
+    assert!(!shows(&single_rt, &format!("nav-server-set-home/{LOCAL_ID}")));
+    assert!(!shows_text(&single_rt, "Hub home"));
+
+    // 2. Two live servers with matching home & focus: hidden in main window, switchable via the
+    //    top-right server menu without changing focused server.
+    let (mut rt, _local_sent) = two_live_environments();
+    rt.update(|s, _| {
+        s.persisted.primary_master_env_id = Some(LOCAL_ID.to_owned());
+        s.switch_tab(WorkspaceTab::Master);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    assert_eq!(rt.state.home_master_env_id(), LOCAL_ID);
+    assert!(
+        !shows(&rt, "master-home-env-pill"),
+        "main window hides Home pill when Hub home matches the top-right focused server"
+    );
+
+    click(&mut rt, "nav-server");
+    assert!(shows(&rt, "nav-server-menu"));
+    assert!(shows_text(&rt, "Hub home"));
+    assert!(!shows(&rt, &format!("nav-server-set-home/{LOCAL_ID}")));
+    assert!(shows(&rt, &format!("nav-server-set-home/{STUDIO_ID}")));
+
+    click(&mut rt, &format!("nav-server-set-home/{STUDIO_ID}"));
+    assert!(!shows(&rt, "nav-server-menu"));
+    assert_eq!(
+        rt.state.home_master_env_id(),
+        STUDIO_ID,
+        "clicking Set home in server menu must update Hub home"
+    );
+    assert_eq!(
+        rt.state.environment.environment_id, LOCAL_ID,
+        "clicking Set home on another server must not steal focus from the current server"
+    );
+    assert!(
+        shows(&rt, "master-home-env-pill"),
+        "main window must show Home pill once Hub home differs from the top-right focused server"
+    );
+    assert!(shows_text(&rt, "Home: Build Mac Studio"));
+
+    // Clicking the mismatch pill cycles Hub home back to the focused server and hides itself.
+    click(&mut rt, "master-home-env-pill");
+    assert_eq!(rt.state.home_master_env_id(), LOCAL_ID);
+    assert!(
+        !shows(&rt, "master-home-env-pill"),
+        "Home pill disappears once Hub home matches the focused server again"
+    );
+
+    // 3. Focusing the other server causes a mismatch; Set home on the focused server row in the
+    //    top-right menu resolves it.
+    rt.update(|s, _| {
+        assert!(s.focus_environment(STUDIO_ID, None));
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
+    assert_eq!(rt.state.home_master_env_id(), LOCAL_ID);
+    assert!(shows(&rt, "master-home-env-pill"));
+    assert!(shows_text(&rt, "Home: Dev MacBook Pro"));
+
+    click(&mut rt, "nav-server");
+    assert!(shows(&rt, &format!("nav-server-set-home/{STUDIO_ID}")));
+    assert!(!shows(&rt, &format!("nav-server-set-home/{LOCAL_ID}")));
+    click(&mut rt, &format!("nav-server-set-home/{STUDIO_ID}"));
+    assert_eq!(rt.state.home_master_env_id(), STUDIO_ID);
+    assert!(!shows(&rt, "master-home-env-pill"));
+
+    // 4. Offline/missing pinned Hub home: pill surfaces the mismatch and clicking it recovers to
+    //    the live focused server.
+    rt.update(|s, _| {
+        s.persisted.primary_master_env_id = Some("env-offline-home".to_owned());
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, "master-home-env-pill"));
+    click(&mut rt, "master-home-env-pill");
+    assert_eq!(rt.state.home_master_env_id(), STUDIO_ID);
+    assert!(!shows(&rt, "master-home-env-pill"));
 }

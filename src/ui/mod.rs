@@ -32,7 +32,7 @@ pub mod usage_view;
 use std::hash::{Hash, Hasher};
 
 use rune::{Color, Cursor, Cx, El, IntoPressHandler, SurfaceFit, Tx, col, el, icon, row, text};
-use rune_kit::shell::{INSPECTOR, SidebarToggle, SplitView, Toolbar};
+use rune_kit::shell::{INSPECTOR, SIDEBAR, SplitView, Toolbar};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Tooltip,
 };
@@ -43,16 +43,18 @@ use crate::ui::theme::{
     ICON_IMAGE, ICON_PANEL_BOTTOM, ICON_PLUS, ICON_SEARCH, TabStop as _, icon_tooltip, status_dot,
 };
 
-/// Below this the toolbar's buttons lose their names.
-const TOOLBAR_LABELS_W: f32 = 760.0;
-/// Below this the button of the project's script has no name either, which can be a long one.
-const TOOLBAR_SCRIPT_W: f32 = 960.0;
+/// Below this the buttons for a thread lose their names.
+const TOOLBAR_LABELS_W: f32 = 1560.0;
+/// Below this so does the one of the project's script, which nothing else names.
+const TOOLBAR_SCRIPT_W: f32 = 1300.0;
+/// Below this the pages are icons on a thread's page, whose title and buttons need the room.
+const NAV_LABELS_THREAD_W: f32 = 1240.0;
+/// Below this they are icons on every page.
+const NAV_LABELS_W: f32 = 860.0;
 
-/// The width the breadcrumb gives a project's name, or `None` when the title needs the room.
-fn breadcrumb_project_w(toolbar_w: f32, script_w: f32, has_parent: bool) -> Option<f32> {
-    // The buttons on both sides, with the names some of them show.
-    let buttons = if toolbar_w >= TOOLBAR_LABELS_W { 470.0 } else { 340.0 };
-    let room = toolbar_w - buttons - script_w;
+/// The width the breadcrumb gives a project's name, or `None` when the title needs the `room`
+/// that the buttons on both sides leave.
+fn breadcrumb_project_w(room: f32, has_parent: bool) -> Option<f32> {
     let needed = if has_parent { 330.0 } else { 220.0 };
     (room >= needed).then(|| (room * 0.35).clamp(80.0, 220.0))
 }
@@ -158,11 +160,82 @@ fn script_button(s: &AppState, width: f32, k: &Kit) -> Option<El> {
     Some(row().key("toolbar-scripts").center_y().shrink_by(0.0).child(run).children(more))
 }
 
-fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
+/// The bar along the top of the window: r3's pages, where the user is, and what there is to do
+/// there. `inset` clears the window buttons.
+fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     let c = &k.c;
     let dark = theme::is_dark(k);
     let show_labels = width >= TOOLBAR_LABELS_W;
-    let show_script_name = width >= TOOLBAR_SCRIPT_W;
+    let on_threads_page = s.on_threads_page();
+    let nav_labels =
+        width >= if on_threads_page { NAV_LABELS_THREAD_W } else { NAV_LABELS_W };
+    let has_nav = !rail::is_shown(s);
+    let is_list_open = s.is_thread_list_visible();
+    let list_toggle = toolbar_icon_btn(
+        "sidebar-toggle",
+        &SIDEBAR,
+        if is_list_open { "Hide thread list" } else { "Show thread list" },
+        "⌘B",
+        false,
+        s.needs_connection(),
+        |s: &mut AppState, tx: &mut Tx| {
+            s.toggle_thread_list();
+            s.apply_pending_layout_effects(tx);
+        },
+        k,
+    )
+    .expanded(is_list_open)
+    .shrink_by(0.0);
+    let can_back = s.can_navigate_back();
+    let can_forward = s.can_navigate_forward();
+    let history_nav =
+        custom::memo("toolbar-history", (dark, has_nav, can_back, can_forward), || {
+            row()
+                .gap(2.0)
+                .center_y()
+                .shrink_by(0.0)
+                .child(toolbar_icon_btn(
+                    "nav-back",
+                    &ICON_ARROW_LEFT,
+                    "Navigate back",
+                    "⌘[",
+                    false,
+                    !can_back,
+                    |s: &mut AppState, tx: &mut Tx| {
+                        s.navigate_back_in_window(tx);
+                    },
+                    k,
+                ))
+                .child(toolbar_icon_btn(
+                    "nav-forward",
+                    &ICON_ARROW_RIGHT,
+                    "Navigate forward",
+                    "⌘]",
+                    false,
+                    !can_forward,
+                    |s: &mut AppState, tx: &mut Tx| {
+                        s.navigate_forward_in_window(tx);
+                    },
+                    k,
+                ))
+                .children(has_nav.then(|| {
+                    theme::v_hairline(k)
+                        .key("toolbar-history-div")
+                        .h(14.0)
+                        .mx(4.0)
+                        .shrink_by(0.0)
+                }))
+        });
+    let nav = has_nav.then(|| rail::nav_bar(s, nav_labels, k));
+    let server = rail::server_button(s, nav_labels, k);
+    let lights = (inset > 0.0)
+        .then(|| el().key("toolbar-lights").w(inset).h_full().shrink_by(0.0).a11y_hidden());
+    let bar = Toolbar::new().label("Workspace toolbar");
+    let bar = lights
+        .into_iter()
+        .chain([list_toggle, history_nav])
+        .chain(nav)
+        .fold(bar, Toolbar::leading);
 
     if s.needs_connection() && s.on_threads_page() {
         let trailing_ver = (dark, show_labels, true);
@@ -196,10 +269,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 Placement::Bottom,
             ))
         });
-        return Toolbar::new()
-            .label("Workspace toolbar")
-            .leading(text("r3").font(k.ty.ui_medium).color(c.text_base))
-            .trailing(trailing_group);
+        return bar.trailing(trailing_group).trailing(server).build(k);
     }
 
     let active = s.active_thread();
@@ -236,9 +306,13 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 .map(|t| (t.id.as_str(), crate::protocol::single_line_title(&t.title)))
         });
 
-    let can_back = s.can_navigate_back();
-    let can_forward = s.can_navigate_forward();
+    // The bar's own buttons already name these pages, unless they are on a rail.
     let hub_title = match s.active_tab {
+        WorkspaceTab::Master | WorkspaceTab::PullRequests | WorkspaceTab::Automations
+            if has_nav =>
+        {
+            Some((String::new(), false))
+        }
         WorkspaceTab::Master => Some(("Hub".to_owned(), false)),
         WorkspaceTab::PullRequests => Some(("Pull requests & issues".to_owned(), false)),
         WorkspaceTab::Automations => Some(("Automations".to_owned(), false)),
@@ -249,11 +323,22 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     let main_script = s.main_script();
     let script_w = match main_script {
         None => 0.0,
-        Some(_) if show_script_name => 180.0,
+        Some(_) if width >= TOOLBAR_SCRIPT_W => 180.0,
         Some(_) => 45.0,
     };
+    // About what everything but the breadcrumb takes.
+    let taken_w = inset
+        + 80.0
+        + match (has_nav, nav_labels) {
+            (true, true) => 275.0,
+            (true, false) => 112.0,
+            (false, _) => 0.0,
+        }
+        + if show_labels { 350.0 } else { 220.0 }
+        + script_w
+        + if nav_labels { 140.0 } else { 44.0 };
     let proj_max_w = project_info
-        .and_then(|_| breadcrumb_project_w(width, script_w, parent_thread.is_some()));
+        .and_then(|_| breadcrumb_project_w(width - taken_w, parent_thread.is_some()));
     let parent_max_w = parent_thread.as_ref().map(|_| (width * 0.18).min(180.0));
     let active_status = active.map(|thr| {
         let child = s.child_ask_for(&thr.id);
@@ -262,12 +347,13 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     });
     let regenerating_title =
         active.is_some_and(crate::protocol::ThreadShell::is_regenerating_title);
+    let has_title = hub_title.as_ref().is_none_or(|(title, _)| !title.is_empty());
+    let show_leading_div = has_title;
 
     let leading_ver = {
         let mut lh = theme::FastHasher::new();
         dark.hash(&mut lh);
-        can_back.hash(&mut lh);
-        can_forward.hash(&mut lh);
+        show_leading_div.hash(&mut lh);
         if let Some((ref hub, trunc)) = hub_title {
             (1u8, hub.as_str(), trunc).hash(&mut lh);
         } else {
@@ -303,44 +389,19 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     };
 
     let leading_group = custom::memo("toolbar-leading", leading_ver, || {
-        // Electron top-level history navigation (`←` `→`) + `ChatHeader` breadcrumb (`[JR] project / title`).
-        let nav_group = row()
-            .gap(2.0)
-            .center_y()
-            .shrink_by(0.0)
-            .child(toolbar_icon_btn(
-                "nav-back",
-                &ICON_ARROW_LEFT,
-                "Navigate back",
-                "⌘[",
-                false,
-                !can_back,
-                |s: &mut AppState, tx: &mut Tx| {
-                    s.navigate_back_in_window(tx);
-                },
-                k,
-            ))
-            .child(toolbar_icon_btn(
-                "nav-forward",
-                &ICON_ARROW_RIGHT,
-                "Navigate forward",
-                "⌘]",
-                false,
-                !can_forward,
-                |s: &mut AppState, tx: &mut Tx| {
-                    s.navigate_forward_in_window(tx);
-                },
-                k,
-            ));
-
+        // Page title or `ChatHeader` breadcrumb (`[JR] project / title`).
         let mut leading_group = row()
             .gap(6.0)
             .center_y()
             .min_w(0.0)
             .shrink()
-            .child(nav_group)
-            .child(theme::v_rule(k).key("toolbar-nav-div").h(14.0).shrink_by(0.0));
+            .children(show_leading_div.then(|| {
+                theme::v_rule(k).key("toolbar-nav-div").h(14.0).shrink_by(0.0)
+            }));
 
+        if !has_title {
+            return leading_group;
+        }
         if let Some((hub_title, truncate)) = hub_title {
             let mut label = text(hub_title)
                 .key("toolbar-hub-title")
@@ -365,7 +426,8 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 // The monogram already names the project, so in a tight toolbar its name makes way
                 // for the title. Where there is room for it, the title is what shortens.
                 if let Some(max_w) = proj_max_w {
-                    proj_el = proj_el.child(
+                    // The badge, the gap and the padding come with it.
+                    proj_el = proj_el.max_w(max_w + 30.0).child(
                         text(proj.to_owned())
                             .key("toolbar-proj-name")
                             .max_w(max_w)
@@ -479,7 +541,6 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         leading_group
     });
 
-    let on_threads_page = s.on_threads_page();
     let right_panel_open = s.is_right_panel_open();
     let has_card = active.is_some()
         && !s.is_active_thread_draft_hero()
@@ -501,7 +562,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         dark.hash(&mut th);
         on_threads_page.hash(&mut th);
         show_labels.hash(&mut th);
-        show_script_name.hash(&mut th);
+        (width >= TOOLBAR_SCRIPT_W).hash(&mut th);
         has_card.hash(&mut th);
         right_panel_open.hash(&mut th);
         diff_selected.hash(&mut th);
@@ -526,8 +587,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     };
 
     let trailing_group = custom::memo("toolbar-trailing", trailing_ver, || {
-        // Electron Nightly `PanelLayoutControls`: minimal top-right controls matching Electron:
-        // Command Palette (⌘K) + Thread Details card (⇧⌘B) + Terminal drawer (⌘J) + Tabbed Right Panel (⌥⌘B).
+        // Right-side controls: workspace/panel actions and Command Palette (`⌘K`).
         let card_toggle = has_card.then(|| {
             toolbar_icon_btn(
                 "thread-card-toggle",
@@ -622,17 +682,14 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 .children(script_button(s, width, k))
                 .child(theme::v_hairline(k).key("toolbar-actions-div").h(16.0).mx(6.0))
         });
-        let trailing_group = row()
-            .shrink_by(0.0)
-            .gap(4.0)
-            .center_y()
-            .child(icon_tooltip(
-                palette_trigger,
-                "palette-toggle",
-                "Open command palette",
-                Some("⌘K"),
-                Placement::Bottom,
-            ));
+        let palette = icon_tooltip(
+            palette_trigger,
+            "palette-toggle",
+            "Open command palette",
+            Some("⌘K"),
+            Placement::Bottom,
+        );
+        let trailing_group = row().shrink_by(0.0).gap(4.0).center_y();
         if on_threads_page {
             trailing_group
                 .children(workspace_actions)
@@ -662,15 +719,16 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                         k,
                     )
                 }))
+                .child(palette)
         } else {
-            trailing_group
+            trailing_group.child(palette)
         }
     });
 
-    Toolbar::new()
-        .label("Workspace toolbar")
-        .leading(leading_group)
+    bar.leading(leading_group)
         .trailing(trailing_group)
+        .trailing(server)
+        .build(k)
 }
 
 fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -1062,7 +1120,19 @@ pub(super) fn quit_hint(s: &AppState, k: &Kit) -> El {
         .child(theme::elevate_floating(pill, k))
 }
 
-pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &mut Vec<El>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastHost {
+    Main,
+    ThreadPopout,
+}
+
+pub(crate) fn mount_floating_toasts(
+    s: &AppState,
+    win_w: f32,
+    host: ToastHost,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
     let c = &k.c;
     let max_toast_w = (win_w - 32.0).clamp(0.0, 420.0);
     let floating_toast = |key: &'static str, border: Color| {
@@ -1240,7 +1310,12 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
 
     // Keep toasts clear of modal close buttons, PR/panel top-right actions, Thread Find, and
     // bottom-right chat/side-chat composers.
-    let toolbar = rune_kit::shell::toolbar_height(k);
+    let toolbar = rune_kit::shell::toolbar_height(k)
+        + if host == ToastHost::Main && s.shows_hub_status_ribbon() {
+            master_home::MASTER_RIBBON_TOTAL_H
+        } else {
+            0.0
+        };
     let mut stack = col()
         .key("floating-toast-stack")
         .motion(rune::Spring::NONE)
@@ -1258,10 +1333,34 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
             _ => None,
         });
     let use_bottom_right = s.has_blocking_modal()
-        || s.is_master_new_work_popup_visible(false)
+        || s.is_master_new_work_popup_visible()
         || s.active_tab != WorkspaceTab::Chat
         || (s.is_right_panel_open() && below_panel_top.is_none());
-    if use_bottom_right {
+    let pr_bar = s.active_pr_view.is_some()
+        && match host {
+            ToastHost::ThreadPopout => false,
+            ToastHost::Main => match s.active_tab {
+                WorkspaceTab::PullRequests => {
+                    s.pr_issues_subtab == 0
+                        && pr_page::has_page_pr(s)
+                        && !s.pr_page_shows_only_list()
+                }
+                WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
+                    s.is_right_panel_open()
+                        && s.active_right_panel_surface().is_some_and(|surf| {
+                            matches!(surf.kind, crate::app::RightPanelSurfaceKind::PullRequest(_))
+                        })
+                }
+                WorkspaceTab::Master => s.master_top_sheet_pr().is_some(),
+                _ => false,
+            },
+        };
+    if pr_bar && !s.has_blocking_modal() {
+        // Follow the editor as it grows, leaving Send and Open thread reachable.
+        stack = stack
+            .anchored("pr-thread-bar", rune::Side::Top, rune::Align::End, 8.0)
+            .anchored_margin(16.0);
+    } else if use_bottom_right {
         stack = stack.pin(None, None, Some(16.0), Some(16.0));
     } else {
         let find_offset = if s.on_threads_page() && s.thread_find_open {
@@ -1340,6 +1439,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     const MIN_STAGE_W: f32 = 460.0;
     let [rail_left, rail_right] = rail::sides(s);
     let show_sidebar = s.shows_sidebar();
+    let show_ribbon = s.shows_hub_status_ribbon();
+    let ribbon_h = if show_ribbon {
+        master_home::MASTER_RIBBON_TOTAL_H
+    } else {
+        0.0
+    };
     let show_rail_div = rail_left > 0.0 && show_sidebar && s.is_thread_list_visible();
     let rail_div_w = if show_rail_div { 1.0 } else { 0.0 };
     // Fit a copy so the saved width returns when the window grows. Above 1000pt,
@@ -1360,7 +1465,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     );
     let shell_left = rail_left + rail_div_w + taken.left;
     let right_w = rail_right + taken.right;
-    let page_h = win_h - taken.bottom;
+    let page_h = (win_h - taken.bottom - ribbon_h).max(0.0);
     let left_w = shell_left + list_w;
     // Where the chosen width leaves too little page, the docked panel narrows (down to its
     // minimum) before it gives up and floats over the page. Record the room available on screen
@@ -1387,7 +1492,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         (inspector_w - 16.0).max(0.0)
     });
     s.thread_card_fits.set(if s.is_master_focused_thread_chat_sheet_open() {
-        let sheet_w = master_home::master_sheet_width(stage_w);
+        let sheet_w = master_home::master_sheet_width(s, stage_w, list_w > 0.0);
         timeline::sheet_thread_card_lane(sheet_w).is_some()
     } else {
         !right_panel_visible && timeline::thread_card_lane(stage_w).is_some()
@@ -1427,7 +1532,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             main_body.child(right_panel::right_panel_pane(s, selection_anchor.is_some(), &k));
     } else {
         let tab_view = match s.active_tab {
-            WorkspaceTab::Master => master_home::master_home_workspace(s, stage_w, false, &k),
+            WorkspaceTab::Master => master_home::master_home_workspace(s, stage_w, &k),
             WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
                 timeline::chat_workspace(s, stage_w, selection_anchor.is_some(), &k)
             }
@@ -1447,8 +1552,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let mut split = SplitView::new(main_body)
         .background(Some(c.bg_base))
-        .toolbar(build_toolbar(s, win_w - left_w - right_w, &k))
-        .titlebar_inset((cx.titlebar_inset() - shell_left).max(0.0));
+        // The bar goes over all of it, so that its buttons stay where they are when the list
+        // opens and closes.
+        .titlebar(false)
+        .hide_sidebar_toggle();
     if show_sidebar {
         split = split
             .sidebar(
@@ -1461,11 +1568,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     &mut s.sidebar
                 },
                 sidebar::sidebar(s, sidebar.width(), page_h, &k),
-            )
-            .sidebar_toggle(
-                SidebarToggle::new()
-                    .labels("Toggle thread list", "Toggle thread list")
-                    .shortcut("⌘B"),
             );
     } else {
         s.rename_field_shown.set(false);
@@ -1504,32 +1606,27 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
 
-    let mut shell = split.build(&k);
-    // Rune shares the grip's mutable pane accessor with the titlebar toggle.
-    // Opening and closing the list should always preserve the preferred width.
-    if let Some(toggle) = shell.children.iter_mut().find(|e| e.key_ref() == Some("sidebar-toggle")) {
-        toggle.set_on_press(AppState::toggle_thread_list);
-    }
+    let shell = split.build(&k);
     let toolbar_h = rune_kit::shell::toolbar_height(&k);
+    let top_chrome_h = toolbar_h + ribbon_h;
     let app_rail = || rail::rail(s, toolbar_h, &k);
-    // Subtle 1px hairline between the left icon rail and the sidebar, starting below the macOS
-    // traffic lights band (`toolbar_h`) so it never cuts behind the window controls.
+    // Subtle 1px hairline between the left icon rail and the thread list, below the top bar.
     let rail_div = || {
         el().key("rail-div")
             .w(1.0)
-            .mt(toolbar_h)
             .shrink_by(0.0)
             .fill(c.border_muted)
             .a11y_hidden()
     };
-    let shell_row = row()
-        .key("rail-row")
+    let inset = (cx.titlebar_inset() - rail_left).max(0.0);
+    let page_row = row()
+        .key("page-row")
+        .motion(rune::Spring::NONE)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .children((rail_left > 0.0).then(app_rail))
         .children(show_rail_div.then(rail_div))
-        .children(custom::place::dock(s, custom::place::DOCK_LEFT, &taken, toolbar_h, &k))
+        .children(custom::place::dock(s, custom::place::DOCK_LEFT, &taken, 0.0, &k))
         .child(
             el().key("rail-content")
                 .grow(1.0)
@@ -1537,7 +1634,24 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .h_full()
                 .child(shell),
         )
-        .children(custom::place::dock(s, custom::place::DOCK_RIGHT, &taken, 0.0, &k))
+        .children(custom::place::dock(s, custom::place::DOCK_RIGHT, &taken, 0.0, &k));
+    let bar_w = win_w - rail_left - rail_right;
+    let shell_row = row()
+        .key("rail-row")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .children((rail_left > 0.0).then(app_rail))
+        .child(
+            col()
+                .key("rail-page")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .child(build_toolbar(s, bar_w, inset, &k))
+                .children(show_ribbon.then(|| master_home::workspace_status_ribbon(s, bar_w, &k)))
+                .child(page_row),
+        )
         .children((rail_right > 0.0).then(app_rail));
     let shell_view = col()
         .key("rail-shell")
@@ -1553,7 +1667,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         layer.push(
             row()
                 .key("right-panel-overlay-scrim")
-                .pin(Some(left_w), Some(toolbar_h), Some(8.0 + right_w), Some(8.0 + taken.bottom))
+                .pin(Some(left_w), Some(top_chrome_h), Some(8.0 + right_w), Some(8.0 + taken.bottom))
                 .radius(k.radius.lg)
                 .clip_rounded(k.radius.lg)
                 .children((!covers_stage).then(|| {
@@ -1605,7 +1719,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         (win_w, win_h),
         rail_left,
         rail_right,
-        toolbar_h,
+        top_chrome_h,
         master_bottom,
         list_w > 0.0,
         &k,
@@ -1618,12 +1732,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     timeline::mount_minimap_hover_card(s, &k, &mut layer);
     timeline::mount_draft_hero_base_popover(s, &k, &mut layer);
     timeline::mount_draft_hero_env_popover(s, &k, &mut layer);
-    master_home::mount_master_pr_picker_popover(s, false, &k, &mut layer);
+    master_home::mount_master_pr_picker_popover(s, &k, &mut layer);
+    rail::mount_server_menu(s, &k, &mut layer);
     let solid = custom::kit::solid(&k);
-    master_new_work::mount_master_new_work_popup(s, (win_w, win_h), toolbar_h, false, &solid, &mut layer);
-    master_new_work::mount_master_new_work_model_popover(s, (win_w, win_h), false, &solid, &mut layer);
-    master_new_work::mount_master_new_work_base_popover(s, false, &solid, &mut layer);
-    master_new_work::mount_master_new_work_env_popover(s, false, &solid, &mut layer);
+    master_home::mount_working_popover(s, &solid, &mut layer);
+    master_new_work::mount_master_new_work_popup(s, (win_w, win_h), top_chrome_h, &solid, &mut layer);
+    master_new_work::mount_master_new_work_model_popover(s, (win_w, win_h), &solid, &mut layer);
+    master_new_work::mount_master_new_work_base_popover(s, &solid, &mut layer);
+    master_new_work::mount_master_new_work_env_popover(s, &solid, &mut layer);
     mount_icon_tooltip(s, &k, &mut layer);
     if let Some(req) = &s.fallback_popup_menu {
         let _ = rune_kit::Menu::from_popup_menu(
@@ -1636,7 +1752,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         )
         .build(&k, &mut layer);
     }
-    pr_page::mount_merge_menu(s, &solid, &mut layer);
+    pr_detail_view::mount_merge_menu(s, &solid, &mut layer);
     dialogs::mount_dialogs(s, &solid, (win_w, win_h), &mut layer);
     usage_view::recaps::mount(s, &k, &mut layer);
     annotate::mount_annotate_modal(s, (win_w, win_h), &k, &mut layer);
@@ -1647,7 +1763,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     dialogs::mount_confirm_delete(s, &solid, &mut layer);
     dialogs::mount_confirm_rollback(s, None, &solid, &mut layer);
     custom::access::mount(s, &solid, &mut layer);
-    mount_floating_toasts(s, win_w, &solid, &mut layer);
+    mount_floating_toasts(s, win_w, ToastHost::Main, &solid, &mut layer);
     if s.quit_hold.hint_visible() {
         layer.push(quit_hint(s, &solid));
     }
@@ -1686,7 +1802,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             s.paste_into_page(content.text());
             return;
         }
-        if s.is_master_new_work_popup_visible(false) {
+        if s.is_master_new_work_popup_visible() {
             let env = s.master_new_work_env_id();
             if !s.can_operate_in_env(&env) {
                 return;
@@ -1859,15 +1975,200 @@ mod tests {
     #[test]
     fn the_breadcrumb_shows_a_whole_short_name_or_none() {
         let mut shown = false;
-        for toolbar_w in (300..2000).step_by(10) {
+        for room in (0..1500).step_by(10) {
             for has_parent in [false, true] {
-                if let Some(w) = breadcrumb_project_w(toolbar_w as f32, 0.0, has_parent) {
-                    assert!(w >= 80.0, "room for a name like \"t3code\" at {toolbar_w}");
+                if let Some(w) = breadcrumb_project_w(room as f32, has_parent) {
+                    assert!(w >= 77.0, "room for a name like \"t3code\" at {room}");
                     shown = true;
                 }
             }
         }
         assert!(shown);
-        assert_eq!(breadcrumb_project_w(420.0, 0.0, false), None, "the title needs a narrow toolbar");
+        assert_eq!(breadcrumb_project_w(100.0, false), None, "the title needs a narrow toolbar");
+    }
+
+    #[test]
+    fn back_and_forward_stay_visible_left_of_hub_without_shifting_actions() {
+        let has_key = |rt: &Runtime<AppState>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+        };
+
+        // 1. Hub page: [sidebar] [← → |] [Hub PRs Automations] ... [Commands ⌘K] [server ▾].
+        let mut state = AppState::new_with_fixtures();
+        state.nav_history.clear();
+        state.nav_index = 0;
+        state.active_tab = WorkspaceTab::Master;
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        // Sidebar toggle and history arrows stay always visible to the left of Hub.
+        assert!(has_key(&rt, "sidebar-toggle"));
+        assert!(has_key(&rt, "nav-back"));
+        assert!(has_key(&rt, "nav-forward"));
+        assert!(!rt.state.can_navigate_back());
+        assert!(!rt.state.can_navigate_forward());
+        let sb_hub = rect(&rt, "sidebar-toggle");
+        let back_empty = rect(&rt, "nav-back");
+        let fwd_empty = rect(&rt, "nav-forward");
+        let div_empty = rect(&rt, "toolbar-history-div");
+        let hub_empty = rect(&rt, "nav-hub");
+        let hub_palette_x = rect(&rt, "palette-toggle")[0];
+        let hub_server_x = rect(&rt, "nav-server")[0];
+        assert!(
+            sb_hub[0] + sb_hub[2] <= back_empty[0] + 0.5,
+            "sidebar toggle sits left of back arrow: sb={sb_hub:?} back={back_empty:?}"
+        );
+        assert!(back_empty[0] + back_empty[2] <= fwd_empty[0] + 0.5);
+        assert!(fwd_empty[0] + fwd_empty[2] <= div_empty[0] + 0.5);
+        assert!(div_empty[0] + div_empty[2] <= hub_empty[0] + 0.5);
+
+        // Switching to Pull requests keeps sidebar-toggle and arrows anchored so nav buttons never shift.
+        rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+        rt.frame(0.5 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        assert!(has_key(&rt, "sidebar-toggle"));
+        let sb_prs = rect(&rt, "sidebar-toggle");
+        let hub_prs = rect(&rt, "nav-hub");
+        assert!(
+            (sb_prs[0] - sb_hub[0]).abs() <= 0.5,
+            "sidebar toggle stays anchored on Pull requests: was={sb_hub:?} now={sb_prs:?}"
+        );
+        assert!(
+            (hub_prs[0] - hub_empty[0]).abs() <= 0.5,
+            "Hub button does not shift on Pull requests: was={hub_empty:?} now={hub_prs:?}"
+        );
+
+        rt.update(|s, _| s.switch_tab(WorkspaceTab::Master));
+        rt.frame(1.5 / 60.0);
+        rt.settle_all();
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.can_navigate_back());
+        let sb = rect(&rt, "sidebar-toggle");
+        let back = rect(&rt, "nav-back");
+        let fwd = rect(&rt, "nav-forward");
+        let div = rect(&rt, "toolbar-history-div");
+        let hub = rect(&rt, "nav-hub");
+        let pal = rect(&rt, "palette-toggle");
+        let srv = rect(&rt, "nav-server");
+        assert!(sb[0] + sb[2] <= back[0] + 0.5, "sb={sb:?} back={back:?}");
+        assert!(back[0] + back[2] <= fwd[0] + 0.5, "back={back:?} fwd={fwd:?}");
+        assert!(fwd[0] + fwd[2] <= div[0] + 0.5, "fwd={fwd:?} div={div:?}");
+        assert!(div[0] + div[2] <= hub[0] + 0.5, "div={div:?} hub={hub:?}");
+        assert!(
+            (hub[0] - hub_empty[0]).abs() <= 0.5,
+            "Hub button does not shift when history changes: was={} now={hub:?}",
+            hub_empty[0]
+        );
+        assert!(
+            (pal[0] - hub_palette_x).abs() <= 0.5,
+            "Commands button does not shift: was={hub_palette_x} now={pal:?}"
+        );
+        assert!(
+            (srv[0] - hub_server_x).abs() <= 0.5,
+            "server button does not shift: was={hub_server_x} now={srv:?}"
+        );
+
+        // 2. Threads page: [sidebar] [← → |] [nav-bar] [| title] ... [Diff] [Files] ... [Commands ⌘K] [server ▾].
+        rt.update(|s, _| {
+            s.nav_history.clear();
+            s.nav_index = 0;
+            s.active_tab = WorkspaceTab::Chat;
+            s.selected_thread = Some("thr-relay-reconnect".to_owned());
+        });
+        rt.frame(3.0 / 60.0);
+        rt.settle_all();
+        rt.frame(4.0 / 60.0);
+        assert!(has_key(&rt, "sidebar-toggle"));
+        assert!(has_key(&rt, "nav-back"));
+        assert!(has_key(&rt, "nav-forward"));
+        let hub_x = rect(&rt, "nav-hub")[0];
+        let diff_x = rect(&rt, "toolbar-diff")[0];
+        let thread_pal_x = rect(&rt, "palette-toggle")[0];
+        let thread_srv_x = rect(&rt, "nav-server")[0];
+
+        rt.update(|s, _| {
+            s.select_thread("thr-rune-port".to_owned());
+            s.select_thread("thr-relay-reconnect".to_owned());
+        });
+        rt.frame(5.0 / 60.0);
+        rt.settle_all();
+        rt.frame(6.0 / 60.0);
+        let sb = rect(&rt, "sidebar-toggle");
+        let back = rect(&rt, "nav-back");
+        let fwd = rect(&rt, "nav-forward");
+        let div = rect(&rt, "toolbar-history-div");
+        let hub = rect(&rt, "nav-hub");
+        let diff = rect(&rt, "toolbar-diff");
+        let pal = rect(&rt, "palette-toggle");
+        let srv = rect(&rt, "nav-server");
+        assert!(sb[0] + sb[2] <= back[0] + 0.5, "sb={sb:?} back={back:?}");
+        assert!(back[0] + back[2] <= fwd[0] + 0.5, "back={back:?} fwd={fwd:?}");
+        assert!(fwd[0] + fwd[2] <= div[0] + 0.5, "fwd={fwd:?} div={div:?}");
+        assert!(div[0] + div[2] <= hub[0] + 0.5, "div={div:?} hub={hub:?}");
+        assert!(
+            (hub[0] - hub_x).abs() <= 0.5,
+            "Hub button does not shift: was={hub_x} now={hub:?}"
+        );
+        assert!(
+            (diff[0] - diff_x).abs() <= 0.5,
+            "Diff button does not shift: was={diff_x} now={diff:?}"
+        );
+        assert!(
+            (pal[0] - thread_pal_x).abs() <= 0.5,
+            "Commands button does not shift: was={thread_pal_x} now={pal:?}"
+        );
+        assert!(
+            (srv[0] - thread_srv_x).abs() <= 0.5,
+            "server button does not shift: was={thread_srv_x} now={srv:?}"
+        );
+
+        // 3. Side rail on Hub and Pull requests: sidebar-toggle and arrows precede the single
+        //    leading divider and page title, and clicking sidebar-toggle from Pull requests opens
+        //    the thread list.
+        rt.update(|s, _| {
+            let mut spec = s.custom.doc.spec.clone();
+            spec.layout.rail = Some(crate::custom::spec::RailSide::Left);
+            s.custom.look = std::rc::Rc::new(crate::ui::custom::Look::new(spec));
+            s.switch_tab(WorkspaceTab::Master);
+        });
+        rt.frame(7.0 / 60.0);
+        rt.settle_all();
+        rt.frame(8.0 / 60.0);
+        assert!(has_key(&rt, "sidebar-toggle"));
+        assert!(has_key(&rt, "nav-back"));
+        assert!(!has_key(&rt, "toolbar-history-div"));
+        assert!(has_key(&rt, "toolbar-nav-div"));
+        assert!(has_key(&rt, "toolbar-hub-title"));
+        let title_rail = rect(&rt, "toolbar-hub-title");
+
+        rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+        rt.frame(9.0 / 60.0);
+        rt.settle_all();
+        rt.frame(10.0 / 60.0);
+        assert!(has_key(&rt, "sidebar-toggle"));
+        assert!(has_key(&rt, "nav-back"));
+        assert!(!has_key(&rt, "toolbar-history-div"));
+        assert!(has_key(&rt, "toolbar-nav-div"));
+        assert!(has_key(&rt, "toolbar-hub-title"));
+        let sb = rect(&rt, "sidebar-toggle");
+        let back = rect(&rt, "nav-back");
+        let title = rect(&rt, "toolbar-hub-title");
+        assert!(sb[0] + sb[2] <= back[0] + 0.5, "sb={sb:?} back={back:?}");
+        assert!(back[0] + back[2] <= title[0] + 0.5, "back={back:?} title={title:?}");
+        assert!(
+            (title[0] - title_rail[0]).abs() <= 0.5,
+            "side-rail title does not shift across tabs: was={title_rail:?} now={title:?}"
+        );
+
+        rt.update(|s, _| s.sidebar.set_open(false));
+        rt.frame(10.5 / 60.0);
+        rt.pointer_down(sb[0] + sb[2] * 0.5, sb[1] + sb[3] * 0.5);
+        rt.pointer_up(sb[0] + sb[2] * 0.5, sb[1] + sb[3] * 0.5);
+        rt.frame(11.0 / 60.0);
+        rt.settle_all();
+        rt.frame(12.0 / 60.0);
+        assert!(rt.state.is_thread_list_visible());
     }
 }

@@ -21,11 +21,16 @@ use crate::custom::permission::fingerprint;
 use crate::custom::spec::{Change, RIGHT_PANEL_W, SIDEBAR_W, UiDoc};
 use crate::custom::store::{Fate, Told};
 use crate::custom::theme::{Appearance, Theme};
+use crate::hub_events::{CustomEventLevel, HubCustomEvent};
 use crate::storage::LeftTheme;
 use crate::ui::custom::screen;
 use crate::protocol::{
-    ThreadShell, TimelineItem, epoch_secs_now, parse_iso8601_utc_ms, single_line_title,
+    ThreadShell, TimelineItem, epoch_secs_now, parse_iso8601_utc_ms, redact_sensitive_text,
+    single_line_title,
 };
+
+/// Maximum number of active Hub custom events exposed to sandboxed panels.
+const MAX_PANEL_HUB_EVENTS: usize = 50;
 
 /// The guide goes along again after this many messages, in case the agent's memory was cut.
 const REMIND_AFTER: u32 = 12;
@@ -215,7 +220,12 @@ impl AppState {
                 *outline = news;
             }
         }
-        let elsewhere = if first { screen::news(screen::MAP, known) } else { String::new() };
+        let elsewhere = if first {
+            let map = screen::active_map();
+            screen::news(&map, known)
+        } else {
+            String::new()
+        };
         let screens = outlines.iter().map(|(name, o)| (*name, o.as_str()));
         let screens: Vec<_> = screens.filter(|(_, outline)| !outline.is_empty()).collect();
         let doc = hash_doc(&self.custom.doc);
@@ -245,6 +255,13 @@ impl AppState {
 
     /// `/ui` on its own: the user still has to say what they want.
     pub(super) fn begin_ui_request(&mut self) {
+        if self.active_tab == WorkspaceTab::Master {
+            self.reset_master_composer_mode();
+            self.master.input = crate::composer_md::new_edit("/ui ");
+            self.master.input.focused = true;
+            self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+            return;
+        }
         if self.selected_thread.is_none() {
             self.open_customize_settings();
             return;
@@ -359,6 +376,36 @@ impl AppState {
         self.read_ui_changes();
     }
 
+    /// Returns the loaded timeline slice and busy flag for a linked thread. Remote pooled
+    /// timelines are only consulted for the pinned Home Master thread on its owning environment so
+    /// unrelated servers can never shadow or spoof a local thread ID.
+    fn ui_linked_thread_state<'a>(&'a self, thread: &str) -> Option<(&'a [TimelineItem], bool)> {
+        if self.home_master_thread_id() == Some(thread) {
+            let home_env = self.home_master_env_id();
+            let focused_env = crate::app::master_feed::norm_env_id(&self.environment.environment_id);
+            if home_env != focused_env {
+                let other = self.other_servers.get(&home_env)?;
+                let busy = other.thread(thread).is_some_and(ThreadShell::is_busy);
+                if let Some(items) = other.live.timelines.get(thread) {
+                    return Some((items.as_slice(), busy));
+                }
+                if let Some(page) = other.live.cached_thread_pages.get(thread) {
+                    return Some((page.items.as_slice(), busy));
+                }
+                return None;
+            }
+        }
+        if let Some(items) = self.timelines.get(thread) {
+            let busy = self.thread_by_id(thread).is_some_and(ThreadShell::is_busy);
+            return Some((items.as_slice(), busy));
+        }
+        if let Some(page) = self.cached_thread_pages.get(thread) {
+            let busy = self.thread_by_id(thread).is_some_and(ThreadShell::is_busy);
+            return Some((page.items.as_slice(), busy));
+        }
+        None
+    }
+
     /// Applies the changes that came in since the last look, when the message they answer asked for
     /// them with `/ui`. The rest wait to be applied by hand.
     fn read_ui_changes(&mut self) -> bool {
@@ -369,10 +416,9 @@ impl AppState {
         let mut updated_read_to: Vec<(String, u64)> = Vec::new();
         let mut updated_read: Vec<(String, usize)> = Vec::new();
         for thread in self.custom.threads.linked.keys() {
-            let Some(items) = self.timelines.get(thread) else {
+            let Some((items, busy)) = self.ui_linked_thread_state(thread) else {
                 continue;
             };
-            let busy = self.thread_by_id(thread).is_some_and(ThreadShell::is_busy);
             let mut h = DefaultHasher::new();
             items.len().hash(&mut h);
             busy.hash(&mut h);
@@ -662,6 +708,7 @@ impl AppState {
     fn after_look_changed(&mut self) {
         self.poll_appearance();
         self.clear_active_tooltip();
+        self.master_feed.bump();
         if self.custom.page.is_none() && self.active_tab == WorkspaceTab::Panel {
             self.switch_tab(WorkspaceTab::Chat);
         }
@@ -860,10 +907,15 @@ impl AppState {
             Command::Settings => self.open_modal(ActiveModal::Settings),
             Command::Customize => self.open_customize_settings(),
             Command::FocusComposer => {
-                if !self.on_threads_page() {
-                    self.switch_tab(WorkspaceTab::Chat);
+                if self.active_tab == WorkspaceTab::Master {
+                    self.master.input.focused = true;
+                    self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+                } else {
+                    if !self.on_threads_page() {
+                        self.switch_tab(WorkspaceTab::Chat);
+                    }
+                    self.request_focus_composer();
                 }
-                self.request_focus_composer();
             }
             Command::ToggleSidebar => self.toggle_thread_list(),
             Command::ToggleTerminal if self.on_threads_page() => self.toggle_terminal(),
@@ -872,7 +924,7 @@ impl AppState {
             Command::ToggleDetails => self.toggle_thread_workspace_card(),
             Command::ToggleTheme => self.toggle_theme(),
             Command::Page(name) => match name.as_str() {
-                "master" => self.switch_tab(WorkspaceTab::Master),
+                "hub" | "master" => self.switch_tab(WorkspaceTab::Master),
                 "threads" => self.switch_tab(WorkspaceTab::Chat),
                 "pull-requests" => self.switch_tab(WorkspaceTab::PullRequests),
                 "automations" => self.switch_tab(WorkspaceTab::Automations),
@@ -887,11 +939,17 @@ impl AppState {
                 }
             }
             Command::Insert(text) => {
-                if !self.on_threads_page() {
-                    self.switch_tab(WorkspaceTab::Chat);
+                if self.active_tab == WorkspaceTab::Master {
+                    self.master.input.insert(&text);
+                    self.master.input.focused = true;
+                    self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+                } else {
+                    if !self.on_threads_page() {
+                        self.switch_tab(WorkspaceTab::Chat);
+                    }
+                    self.composer.insert(&text);
+                    self.request_focus_composer();
                 }
-                self.composer.insert(&text);
-                self.request_focus_composer();
             }
             Command::Copy(text) => {
                 if let Some(tx) = tx {
@@ -923,6 +981,20 @@ impl AppState {
         true
     }
 
+    /// Active custom Hub events exposed to panels, newest first and bounded to [`MAX_PANEL_HUB_EVENTS`].
+    fn panel_hub_events(&self) -> Vec<&HubCustomEvent> {
+        let mut active: Vec<&HubCustomEvent> = self
+            .master_feed
+            .custom_events
+            .iter()
+            .rev()
+            .filter(|ev| ev.is_active())
+            .collect();
+        active.sort_by_key(|a| std::cmp::Reverse(a.happened_ms));
+        active.truncate(MAX_PANEL_HUB_EVENTS);
+        active
+    }
+
     /// Changes when anything in [`Self::panel_data`] does.
     fn panel_data_version(&self) -> u64 {
         let mut h = DefaultHasher::new();
@@ -944,6 +1016,32 @@ impl AppState {
         }
         for w in self.providers.iter().flat_map(|p| &p.usage_limits).flat_map(|l| &l.windows) {
             (&w.label, w.used_percent.to_bits(), &w.resets_at).hash(&mut h);
+        }
+        fn clip_str(s: &str, max_bytes: usize) -> &str {
+            if s.len() <= max_bytes {
+                return s;
+            }
+            let mut end = max_bytes;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            &s[..end]
+        }
+        for ev in self.panel_hub_events() {
+            (
+                clip_str(&ev.id, 128),
+                ev.key.as_deref().map(|s| clip_str(s, 160)),
+                clip_str(&ev.source, 64),
+                clip_str(&ev.title, 256),
+                ev.summary.as_deref().map(|s| clip_str(s, 512)),
+                ev.badge.as_deref().map(|s| clip_str(s, 64)),
+                ev.repo.as_deref().map(|s| clip_str(s, 160)),
+                ev.pr,
+                ev.level,
+                ev.happened_ms,
+                ev.resolved,
+            )
+                .hash(&mut h);
         }
         // 0 means there is none yet.
         h.finish().max(1)
@@ -1021,6 +1119,54 @@ impl AppState {
                 })
             })
             .collect();
+        let sanitize_field = |raw: &str, max_bytes: usize| -> String {
+            let mut end = raw.len().min(max_bytes);
+            while end > 0 && !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            redact_sensitive_text(&raw[..end])
+        };
+        let mut remaining_bytes: usize = 32 * 1024;
+        let mut hub_events: Vec<Value> = Vec::new();
+        for ev in self.panel_hub_events() {
+            let level = match ev.level {
+                CustomEventLevel::Decide => "decide",
+                CustomEventLevel::Unread => "unread",
+                CustomEventLevel::Receipt => "receipt",
+            };
+            let id = sanitize_field(&ev.id, 128);
+            let key = ev.key.as_deref().map(|s| sanitize_field(s, 160));
+            let source = sanitize_field(&ev.source, 64);
+            let title = sanitize_field(&ev.title, 256);
+            let summary = ev.summary.as_deref().map(|s| sanitize_field(s, 512));
+            let badge = ev.badge.as_deref().map(|s| sanitize_field(s, 64));
+            let repo = ev.repo.as_deref().map(|s| sanitize_field(s, 160));
+            let est = id.len()
+                + key.as_ref().map_or(0, String::len)
+                + source.len()
+                + title.len()
+                + summary.as_ref().map_or(0, String::len)
+                + badge.as_ref().map_or(0, String::len)
+                + repo.as_ref().map_or(0, String::len)
+                + 64;
+            if est > remaining_bytes && !hub_events.is_empty() {
+                break;
+            }
+            remaining_bytes = remaining_bytes.saturating_sub(est);
+            hub_events.push(json!({
+                "id": id,
+                "key": key,
+                "source": source,
+                "title": title,
+                "summary": summary,
+                "badge": badge,
+                "repo": repo,
+                "pr": ev.pr,
+                "level": level,
+                "happenedMs": ev.happened_ms,
+                "resolved": ev.resolved,
+            }));
+        }
         json!({
             "app": {
                 "page": self.custom.page.as_deref()
@@ -1036,6 +1182,7 @@ impl AppState {
             "projects": projects,
             "pullRequests": pull_requests,
             "limits": limits,
+            "hubEvents": hub_events,
         })
     }
 }

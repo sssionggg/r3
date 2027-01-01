@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::harness::{live, mount_sized, settle_frames, sized, test_thread};
+use super::harness::{
+    info, live, mount_sized, press, says, settle_frames, shows, shows_text, sized, test_pr_link,
+    test_thread,
+};
 use super::*;
 use crate::client::{ClientCommand, ClientEvent, RuntimeKey, RuntimeResponse};
 use crate::protocol::{
@@ -11,6 +14,7 @@ use crate::protocol::{
     PendingRuntimeRequestSummary, ProjectShell, PullRequestEntry, ThreadGroup, ThreadShell,
     TimelineItem, UserInputOption, UserInputQuestion,
 };
+use crate::hub_events::{CustomEventInput, CustomEventLevel, HubRoute};
 use crate::storage::AlertWhen;
 
 #[test]
@@ -18,11 +22,12 @@ fn master_home_option_d_split_rail_and_compact_layout_render_cleanly() {
     let mut state = AppState::new_with_fixtures();
     state.switch_tab(WorkspaceTab::Master);
 
-    // Wide desktop: full-width Calm Inbox Master canvas (no permanent right panel).
+    // Wide desktop: consolidated Hub renders full-width status ribbon above sidebar + Calm Inbox.
     let mut wide = sized(state, 1280.0, 800.0);
     assert_eq!(wide.state.active_tab, WorkspaceTab::Master);
-    assert!(wide.find("rail-master").is_some());
-    assert!(wide.find("sidebar-master-home").is_some());
+    assert!(wide.find("nav-hub").is_some() && wide.find("nav-rail").is_none());
+    assert!(wide.find("sidebar-pane").is_some(), "Consolidated Hub shows collapsible sidebar");
+    assert!(wide.find("sidebar-hub-home").is_some());
     assert!(wide.find("master-home-workspace").is_some());
     assert!(wide.find("master-home-header").is_some());
     assert!(wide.find("master-filter-group").is_none());
@@ -1055,7 +1060,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
 
     // 3. Render Hairline HQ feed and verify 1-row-per-thread rows, unified receipt drawer toggle,
     // click-to-peek, and j/k triage stepping.
-    let mut rt = sized(state, 1440.0, 860.0);
+    let mut rt = sized(state, 1050.0, 860.0);
     assert!(rt.find("master-row-peek/env-home/t-f1").is_some());
     assert!(rt.find("master-row-peek/env-home/t-f2").is_some());
     assert!(rt.find("master-receipt-toggle/tail").is_some());
@@ -1095,7 +1100,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     );
     assert!(rt.duplicate_keys().is_empty());
 
-    // `step_master_peek` walks exact visual order (`t-f1` above `t-f2`) and clamps cleanly at edges.
+    // `step_master_peek` walks exact chronological order (`t-f1` above `t-f2`, the newest) and clamps cleanly at edges.
     assert_eq!(
         rt.state.step_master_peek(1),
         None,
@@ -1140,7 +1145,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
 }
 
 #[test]
-fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
+fn hub_turns_and_work_rows_interleave_chronologically() {
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();
     state.switch_tab(WorkspaceTab::Master);
@@ -1163,7 +1168,7 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
     let new_ms = t2_ms + 5 * 60_000;
 
     // 1. Historical unanchored card (13h ago) + brand-new optimistic local HQ message ("now"):
-    // the new HQ chat turn MUST render BELOW the 13h-old card, never at the top above SINCE THEN.
+    // chronological order puts the 13h-old card above the new Hub chat turn (right above composer).
     state.master_feed.entries.push(MasterFeedEntry {
         id: "seed/env-home/t-old/1".to_owned(),
         env_id: "env-home".to_owned(),
@@ -1203,7 +1208,7 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
         .expect("brand-new local HQ turn should render");
     assert!(
         old_pos.1 < local_turn_pos.1,
-        "13h-old finished row (y={}) must sit ABOVE the brand-new HQ chat turn (y={})",
+        "13h-old finished row (y={}) must sit ABOVE the brand-new Hub chat turn (y={})",
         old_pos.1,
         local_turn_pos.1
     );
@@ -1302,7 +1307,7 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
             && y_mid < y_t2
             && y_t2 < y_band_2
             && y_band_2 < y_new,
-        "Expected strictly chronological order old({y_old}) < t1({y_t1}) < b1({y_band_1}) < mid({y_mid}) < t2({y_t2}) < b2({y_band_2}) < new({y_new})"
+        "Expected chronological order: old({y_old}) < t1({y_t1}) < b1({y_band_1}) < mid({y_mid}) < t2({y_t2}) < b2({y_band_2}) < new({y_new})"
     );
 
     // Clicking the folded turn bar expands `u-turn-1`; clicking `Collapse ▴` folds it back,
@@ -1676,12 +1681,12 @@ fn restricted_peek_secret_open_thread_navigates_on_home_and_remote_servers() {
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
-    // 2. Popped-out HQ HUD peeking a home-server side chat:
-    // clicking Open thread navigates directly to main chat (no right-panel loop) and clears sheets.
-    let (mut pop_state, _rx_pop) = live();
-    pop_state.environment.environment_id = "env-home".to_owned();
-    pop_state.persisted.primary_master_env_id = Some("env-home".to_owned());
-    let parent_id = pop_state.selected_thread.clone().expect("parent");
+    // 2. Opening a home-server side chat owning a secret via `open_secret_owning_thread`
+    // navigates directly to main chat (no right-panel loop) and clears sheets.
+    let (mut home_state, _rx_home) = live();
+    home_state.environment.environment_id = "env-home".to_owned();
+    home_state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    let parent_id = home_state.selected_thread.clone().expect("parent");
     let mut home_side = test_thread("t-home-side-sec", "proj-t3code", "Home side chat");
     home_side.lineage = Some(Box::new(crate::protocol::ThreadLineage {
         parent_thread_id: Some(parent_id),
@@ -1689,34 +1694,21 @@ fn restricted_peek_secret_open_thread_navigates_on_home_and_remote_servers() {
         ..Default::default()
     }));
     home_side.status = "waiting".to_owned();
-    pop_state.threads.push(home_side);
-    pop_state.timelines.insert(
+    home_state.threads.push(home_side);
+    home_state.timelines.insert(
         "t-home-side-sec".to_owned(),
         vec![pending_secret_item("sec-home-1", "HOME_KEY")],
     );
-    pop_state.switch_tab(WorkspaceTab::Master);
-    pop_state.master_peek_thread("env-home".to_owned(), "t-home-side-sec".to_owned());
+    home_state.switch_tab(WorkspaceTab::Master);
+    home_state.master_peek_thread("env-home".to_owned(), "t-home-side-sec".to_owned());
 
-    let mut pop = rune::Runtime::new(
-        pop_state,
-        crate::ui::popout::popout_thread_view,
-        (760.0, 680.0),
-        rune::Env::new(true, 1.0),
-    );
-    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
-    settle_frames(&mut pop, 2);
-    assert!(
-        pop.find("secret-open-thread/sec-home-1").is_some(),
-        "Detached HQ HUD peek sheet must show restricted Open thread button"
-    );
-    assert!(pop.find("secret-input/sec-home-1").is_none());
-
-    pop.click("secret-open-thread/sec-home-1");
-    settle_frames(&mut pop, 2);
-    assert_eq!(pop.state.environment.environment_id, "env-home");
-    assert_eq!(pop.state.selected_thread.as_deref(), Some("t-home-side-sec"));
-    assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
-    assert!(pop.state.master_feed.sheet_stack.is_empty());
+    let mut home_rt = mount_sized(home_state, 1280.0, 860.0);
+    home_rt.update(|s, tx| s.open_secret_owning_thread("env-home", "t-home-side-sec", tx));
+    settle_frames(&mut home_rt, 2);
+    assert_eq!(home_rt.state.environment.environment_id, "env-home");
+    assert_eq!(home_rt.state.selected_thread.as_deref(), Some("t-home-side-sec"));
+    assert_eq!(home_rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(home_rt.state.master_feed.sheet_stack.is_empty());
 }
 
 #[test]
@@ -2070,6 +2062,302 @@ fn provide_secret_in_hq_expands_native_slide_over_sheet() {
 }
 
 #[test]
+fn open_to_answer_in_hq_slides_native_sheet_and_hides_duplicate_view_thread() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut q_thr = test_thread("t-multi-q", "proj-t3code", "Move navigation arrows right");
+    q_thr.status = "waiting".to_owned();
+    q_thr.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-multi-1".to_owned(),
+        request_kind: Some("user-input".to_owned()),
+        created_at: None,
+    }));
+    state.threads.push(q_thr);
+    state.timelines.insert(
+        "t-multi-q".to_owned(),
+        vec![TimelineItem::UserInputRequest {
+            id: "item-multi-1".to_owned(),
+            request_id: "req-multi-1".to_owned(),
+            questions: vec![
+                UserInputQuestion {
+                    id: "branch".to_owned(),
+                    header: "Target branch".to_owned(),
+                    question: "Which branch should this change target?".to_owned(),
+                    options: vec![
+                        UserInputOption {
+                            label: "t3/hub-ui-mocks".to_owned(),
+                            description: None,
+                            value: Some("t3/hub-ui-mocks".to_owned()),
+                            preview: None,
+                        },
+                        UserInputOption {
+                            label: "main".to_owned(),
+                            description: None,
+                            value: Some("main".to_owned()),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                    ..UserInputQuestion::default()
+                },
+                UserInputQuestion {
+                    id: "position".to_owned(),
+                    header: "Position".to_owned(),
+                    question: "Where on the right side should arrows sit?".to_owned(),
+                    options: vec![
+                        UserInputOption {
+                            label: "Leading edge".to_owned(),
+                            description: None,
+                            value: Some("leading".to_owned()),
+                            preview: None,
+                        },
+                        UserInputOption {
+                            label: "Trailing edge".to_owned(),
+                            description: None,
+                            value: Some("trailing".to_owned()),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                    ..UserInputQuestion::default()
+                },
+            ],
+            status: "pending".to_owned(),
+            answered_map: std::collections::BTreeMap::new(),
+            response_mode: None,
+        }],
+    );
+    // Pre-collapse to verify clicking "Open to answer" restores the expanded picker.
+    state.runtime_requests.collapsed_questions.insert(RuntimeKey {
+        thread_id: "t-multi-q".to_owned(),
+        request_id: "req-multi-1".to_owned(),
+    });
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    let open_key = "master-ask-open/env-home/t-multi-q/req-multi-1";
+    let peek_key = "master-ask-peek/env-home/t-multi-q/req-multi-1";
+    assert!(
+        rt.find(open_key).is_some(),
+        "Needs you multi-question card must render Open to answer button"
+    );
+    assert!(
+        rt.find(peek_key).is_none(),
+        "Focused-env multi-question card must not show a duplicate View thread button alongside Open to answer"
+    );
+
+    rt.click(open_key);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.active_tab,
+        WorkspaceTab::Master,
+        "Clicking Open to answer must stay on Hub and slide the thread sheet in from the right"
+    );
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-multi-q"))
+    );
+    assert!(rt.find("master-sheet-stack").is_some());
+    assert!(
+        rt.find("composer-ui-toggle").is_some() && rt.find("composer-qopt/branch/0").is_some(),
+        "Expanded Slide-Over Sheet must show the interactive question form directly"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn open_to_answer_fallback_question_card_slides_native_sheet_from_right() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut q_thr = test_thread("t-q-fallback", "proj-t3code", "Question without inline options");
+    q_thr.status = "waiting".to_owned();
+    q_thr.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-fallback-1".to_owned(),
+        request_kind: Some("user-input".to_owned()),
+        created_at: None,
+    }));
+    state.threads.push(q_thr);
+    state.timelines.insert(
+        "t-q-fallback".to_owned(),
+        vec![TimelineItem::UserInputRequest {
+            id: "item-fallback-1".to_owned(),
+            request_id: "req-fallback-1".to_owned(),
+            questions: Vec::new(),
+            status: "pending".to_owned(),
+            answered_map: std::collections::BTreeMap::new(),
+            response_mode: None,
+        }],
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    let open_key = "master-ask-open/env-home/t-q-fallback/req-fallback-1";
+    assert!(
+        rt.find(open_key).is_some(),
+        "Fallback question card must render Open to answer button"
+    );
+
+    rt.click(open_key);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.active_tab,
+        WorkspaceTab::Master,
+        "Clicking Open to answer on the fallback focused-env question card must stay on Hub and slide open the sheet"
+    );
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-q-fallback"))
+    );
+    assert!(rt.find("master-sheet-stack").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn remote_multi_question_keeps_view_thread_alongside_open_to_answer() {
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "Backend API".to_owned(),
+        workspace_root: "/srv/api".to_owned(),
+        ..Default::default()
+    }];
+    let mut remote_q = test_thread("r-multi-q", "proj-remote", "Remote rollout choices");
+    remote_q.status = "waiting".to_owned();
+    remote_q.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-rmq-1".to_owned(),
+        request_kind: Some("user-input".to_owned()),
+        created_at: None,
+    }));
+    remote.threads = vec![remote_q];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    let page = Arc::new(CachedThreadPage {
+        snapshot_sequence: 1,
+        items: vec![TimelineItem::UserInputRequest {
+            id: "r-item-mq-1".to_owned(),
+            request_id: "req-rmq-1".to_owned(),
+            questions: vec![
+                UserInputQuestion {
+                    id: "q1".to_owned(),
+                    header: "Region".to_owned(),
+                    question: "Which region first?".to_owned(),
+                    options: vec![
+                        UserInputOption {
+                            label: "us-east".to_owned(),
+                            description: None,
+                            value: Some("us-east".to_owned()),
+                            preview: None,
+                        },
+                        UserInputOption {
+                            label: "eu-west".to_owned(),
+                            description: None,
+                            value: Some("eu-west".to_owned()),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                    ..UserInputQuestion::default()
+                },
+                UserInputQuestion {
+                    id: "q2".to_owned(),
+                    header: "Canary".to_owned(),
+                    question: "Run canary bake?".to_owned(),
+                    options: vec![
+                        UserInputOption {
+                            label: "Yes".to_owned(),
+                            description: None,
+                            value: Some("yes".to_owned()),
+                            preview: None,
+                        },
+                        UserInputOption {
+                            label: "No".to_owned(),
+                            description: None,
+                            value: Some("no".to_owned()),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                    ..UserInputQuestion::default()
+                },
+            ],
+            status: "pending".to_owned(),
+            answered_map: std::collections::BTreeMap::new(),
+            response_mode: None,
+        }],
+        ..CachedThreadPage::default()
+    });
+    state.hear_other_server(
+        "env-remote",
+        ClientEvent::IdleThreadSnapshotCached {
+            environment_id: "env-remote".to_owned(),
+            thread_id: "r-multi-q".to_owned(),
+            page,
+        },
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    let open_key = "master-ask-open/env-remote/r-multi-q/req-rmq-1";
+    let peek_key = "master-ask-peek/env-remote/r-multi-q/req-rmq-1";
+    assert!(
+        rt.find(open_key).is_some(),
+        "Remote multi-question card must render Open to answer"
+    );
+    assert!(
+        rt.find(peek_key).is_some(),
+        "Remote multi-question card must retain View thread to peek without switching servers"
+    );
+
+    rt.click(peek_key);
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-remote", "r-multi-q"))
+    );
+    let sheet_open_key = "master-ask-sheet-open/env-remote/r-multi-q/req-rmq-1";
+    assert!(
+        rt.find(sheet_open_key).is_some(),
+        "Remote peek sheet must still offer Open to answer to switch to the owning server"
+    );
+    assert!(
+        rt.find("master-ask-sheet-peek/env-remote/r-multi-q/req-rmq-1")
+            .is_none()
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
+    rt.click(sheet_open_key);
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.environment.environment_id, "env-remote");
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("r-multi-q"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+}
+
+#[test]
 fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();
@@ -2268,10 +2556,8 @@ fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
     );
 
     // Late-arriving prefetched takeaway text on `t-live` must NOT resize the row or shift `t-swap` below it,
-    // and hovering `t-swap` must overlay the action dock with ZERO horizontal title shift.
-    let swap_peek_before_hover = rt
-        .find("master-row-peek/env-home/t-swap")
-        .expect("t-swap peek");
+    // and hovering `t-swap` must reveal the inline action dock with ZERO title geometry shift.
+    let swap_title_before_hover = info(&rt, "master-row-title/env-home/t-swap").rect;
     rt.state.timelines.insert(
         "t-live".to_owned(),
         vec![TimelineItem::AssistantMessage {
@@ -2287,17 +2573,17 @@ fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
         .set_master_hovered_row(Some(("env-home".to_owned(), "t-swap".to_owned())));
     settle_frames(&mut rt, 2);
     let y_swap_after_prefetch = rt.find("master-row/env-home/t-swap").expect("t-swap row").1;
-    let swap_peek_after_hover = rt
-        .find("master-row-peek/env-home/t-swap")
-        .expect("t-swap peek");
+    let swap_title_after_hover = info(&rt, "master-row-title/env-home/t-swap").rect;
     assert!(
         (y_swap_after_finish - y_swap_after_prefetch).abs() < 0.5,
         "Prefetch arriving must not change row height (before={y_swap_after_finish}, after={y_swap_after_prefetch})"
     );
     assert!(
-        (swap_peek_before_hover.0 - swap_peek_after_hover.0).abs() < 0.5
-            && (swap_peek_before_hover.1 - swap_peek_after_hover.1).abs() < 0.5,
-        "Hovering a row must overlay the action dock without shifting title geometry"
+        (swap_title_before_hover[0] - swap_title_after_hover[0]).abs() < 0.5
+            && (swap_title_before_hover[1] - swap_title_after_hover[1]).abs() < 0.5
+            && (swap_title_before_hover[2] - swap_title_after_hover[2]).abs() < 0.5
+            && (swap_title_before_hover[3] - swap_title_after_hover[3]).abs() < 0.5,
+        "Hovering a row must reveal the action dock without shifting title geometry (before={swap_title_before_hover:?}, after={swap_title_after_hover:?})"
     );
     rt.state.set_master_hovered_row(None);
     settle_frames(&mut rt, 1);
@@ -2396,8 +2682,7 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     settle_frames(&mut rt, 2);
     assert!(!rt.state.master.input.focused);
 
-    // 2. With no active cursor in bottom-anchored Feed, pressing `j` starts at the BOTTOM (newest)
-    //    row (`t-k3`) instead of jumping all the way up to the oldest row (`t-k1`).
+    // 2. With no active cursor, pressing `j` starts at the BOTTOM, which is the newest row (`t-k3`).
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2406,7 +2691,7 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     );
     assert!(rt.find("master-row-settle/env-home/t-k3").is_some());
 
-    // Pressing `k` walks upward through recent rows (`t-k3` -> `t-k2` -> `t-k1`); `j` walks down.
+    // Pressing `k` walks up to older rows (`t-k3` -> `t-k2` -> `t-k1`); `j` walks back down.
     rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2435,12 +2720,11 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some(("env-home".to_owned(), "t-k3".to_owned()))
     );
 
-    // 3. In `By repo` mode: at bottom (`!away_from_bottom`), initial `j` starts at bottom; when
-    //    scrolled away from the bottom (`away_from_bottom`), `j` starts at the top while `k` starts
-    //    at the bottom.
+    // 3. In `By repo` mode: at bottom (`!away_from_newest`), initial `j` starts at bottom; when
+    //    scrolled up away from bottom (`away_from_newest`), initial `j` starts at index 0.
     rt.state.master_feed.group_by_repo = true;
     rt.state.master_feed.focused_row_key = None;
-    rt.state.master.away_from_bottom = false;
+    rt.state.master.away_from_newest = false;
     let repo_targets = rt.state.master_triage_targets();
     assert_eq!(repo_targets.len(), 3);
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
@@ -2450,21 +2734,22 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some((repo_targets[2].0.clone(), repo_targets[2].1.clone()))
     );
     rt.state.master_feed.focused_row_key = None;
-    rt.state.master.away_from_bottom = true;
+    rt.state.master.away_from_newest = true;
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some((repo_targets[0].0.clone(), repo_targets[0].1.clone()))
     );
+    rt.state.master.away_from_newest = false;
     rt.state.master_feed.group_by_repo = false;
-    rt.state.master.away_from_bottom = false;
     rt.state.master_feed.focused_row_key = Some(("env-home".to_owned(), "t-k3".to_owned()));
     settle_frames(&mut rt, 2);
 
     // 4. `Enter` peeks focused row in Slide-Over Sheet and auto-focuses the sheet composer;
-    //    `Esc` closes the sheet back to Hub WITHOUT re-focusing Hub's composer so `j`/`k` triage
-    //    continues uninterrupted on `t-k3`.
+    //    1st `Esc` blurs the composer while staying in the sheet and keeping `t-k3` highlighted,
+    //    and 2nd `Esc` closes the sheet back to Hub WITHOUT re-focusing Hub's composer so `j`/`k`
+    //    triage continues uninterrupted on `t-k3`.
     rt.key(rune::KeyEvent::from(rune::Key::Enter));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2472,6 +2757,21 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some(("env-home", "t-k3"))
     );
     assert!(rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-k3")),
+        "1st Esc while sheet composer is focused must blur input and stay inside the sheet"
+    );
+    assert!(
+        !rt.state.composer.focused && !rt.state.master.input.focused,
+        "1st Esc must blur the sheet composer"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k3".to_owned()))
+    );
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 2);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
@@ -2659,7 +2959,7 @@ fn hq_pr_pills_stay_clickable_on_hover_multi_pr_picker_and_merged_pr_never_shows
     );
 
     // B. Hovering `t-multi` leaves its Line 1 PR pills unshifted, uncovered, and clickable,
-    //    while placing Reply/Settle/Hide on Line 2.
+    //    while placing Reply/Settle/Hide on Line 2 below the Line 1 PR pills.
     let pill_225_before = rt
         .find("master-row-pr/env-home/t-multi/225")
         .expect("#225 pill before hover");
@@ -2683,11 +2983,11 @@ fn hq_pr_pills_stay_clickable_on_hover_multi_pr_picker_and_merged_pr_never_shows
             && (pill_225_before.1 - pill_225_after.1).abs() < 0.5
             && (pill_ready_before.0 - pill_ready_after.0).abs() < 0.5
             && (pill_ready_before.1 - pill_ready_after.1).abs() < 0.5,
-        "Hovering a 2-line row must not move or hide its Line 1 PR pills"
+        "Hovering a unified two-line row must not move or hide its Line 1 PR pills"
     );
     assert!(
         settle_pos.1 > pill_225_after.1 + 10.0,
-        "Hover dock on a 2-line row must sit on Line 2 below the Line 1 PR pills"
+        "Hover dock on a unified two-line row must sit on Line 2 below Line 1 PR pills (settle={settle_pos:?}, pr={pill_225_after:?})"
     );
 
     // C. Clicking the multi-PR ready pill while hovered opens the PR picker popover for #263 & #266.
@@ -2867,13 +3167,31 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         "Dismissing autocomplete must keep the Slide-Over Sheet open"
     );
 
-    // Next Esc (even with non-empty text in composer) pops the sheet and focuses HQ's composer.
+    // Next Esc (even with non-empty text in composer) blurs the sheet composer while keeping the
+    // sheet open and highlighting `t-af1`; a following Esc pops the sheet and keeps Hub's row
+    // highlighted with Ask Hub unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-af1")),
+        "1st Esc after autocomplete dismissal must blur composer while keeping the sheet open"
+    );
+    assert!(!rt.state.composer.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-af1".to_owned()))
+    );
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     assert!(
-        rt.state.master.input.focused && !rt.state.composer.focused,
-        "Popping the last Slide-Over Sheet with Esc must return focus to HQ composer"
+        !rt.state.master.input.focused && !rt.state.composer.focused,
+        "2nd Esc popping the last thread sheet must keep Ask Hub unfocused for j/k navigation"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-af1".to_owned()))
     );
 
     // 2. Stacking Layer 2, stepping ‹ / ›, and Settle & Next all auto-focus the active composer.
@@ -2892,7 +3210,12 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         "Stacking Layer 2 must auto-focus Layer 2's composer"
     );
 
-    // Esc pops Layer 2 back to Layer 1 and keeps Layer 1's composer focused.
+    // 1st Esc blurs Layer 2's composer while staying on Layer 2; 2nd Esc pops Layer 2 back to
+    // Layer 1 without re-trapping focus in Layer 1's composer.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert!(!rt.state.composer.focused);
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
@@ -2901,8 +3224,12 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         Some(("env-home", "t-af1"))
     );
     assert!(
-        rt.state.composer.focused,
-        "Popping Layer 2 back to Layer 1 must keep Layer 1's composer focused"
+        !rt.state.composer.focused,
+        "Popping Layer 2 back to Layer 1 with Esc must keep Layer 1 unfocused for triage"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-af1".to_owned()))
     );
 
     // Stepping with › button moves to t-af2 and focuses native composer.
@@ -2946,7 +3273,8 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.is_sheet_reply_focused());
 
-    // Typing goes into remote sheet reply input, and Esc pops cleanly back to HQ composer.
+    // Typing goes into remote sheet reply input; 1st Esc blurs while staying in the sheet, and
+    // 2nd Esc pops cleanly back to Hub keeping `t-rem1` highlighted and Ask Hub unfocused.
     rt.key(rune::KeyEvent::from(rune::Key::Text("hi".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2958,11 +3286,23 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         Some("hi")
     );
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem1".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     assert!(
-        rt.state.master.input.focused,
-        "Esc from remote Slide-Over Sheet must return focus to HQ composer"
+        !rt.state.master.input.focused,
+        "2nd Esc from remote Slide-Over Sheet must keep Ask Hub unfocused with row highlighted"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem1".to_owned()))
     );
 
     // 3. Settle & Next advances from t-af1 to t-af2 and auto-focuses t-af2's composer.
@@ -3442,7 +3782,14 @@ fn hub_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
     assert!(rt.state.composer.focused);
     assert!(rt.find("composer-sheet-reply-hint").is_none());
 
-    // Pressing Esc closes back to Hub cleanly.
+    // 1st Esc blurs the focused composer while staying in the sheet; 2nd Esc closes back to Hub.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.composer.focused);
     rt.key(rune::KeyEvent {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
@@ -3495,8 +3842,8 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
     state.threads.push(hub);
     state.set_master_thread("t-hub".to_owned());
 
-    // Two turns in Hub: Turn 1 (multi-paragraph reply, collapsed by default) + Turn 2 (latest,
-    // expanded by default).
+    // Three turns in Hub: the oldest at the bottom, Turn 1 (multi-paragraph reply, collapsed by
+    // default) above it, and Turn 2 (latest, expanded by default) at the top.
     let long_reply = (1..=8)
         .map(|i| format!("Paragraph {i}: detailed coordination status update from worker thread {i}."))
         .collect::<Vec<_>>()
@@ -3504,6 +3851,14 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
     state.timelines.insert(
         "t-hub".to_owned(),
         vec![
+            TimelineItem::UserMessage {
+                id: "u-turn-0".to_owned(),
+                message_id: "u-turn-0".to_owned(),
+                text: "Start the workers".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-30T04:55:00Z".to_owned(),
+                automation: None,
+            },
             TimelineItem::UserMessage {
                 id: "u-turn-1".to_owned(),
                 message_id: "u-turn-1".to_owned(),
@@ -3552,7 +3907,7 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
     };
 
     let fold_before = rect_of(&rt, "master-turn-fold/u-turn-1");
-    let turn2_before = rect_of(&rt, "master-turn/u-turn-2");
+    let below_before = rect_of(&rt, "master-turn/u-turn-2");
     let click_at = |rt: &mut rune::Runtime<AppState>, rect: [f32; 4]| {
         let cx = rect[0] + rect[2] * 0.5;
         let cy = rect[1] + rect[3] * 0.5;
@@ -3562,10 +3917,10 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
     };
 
     // 1. Expand Turn 1 by clicking its disclosure bar: header bar must keep exact (x, y, w, h)
-    //    on every frame (zero horizontal box morph, zero scroll jump), while Turn 2 below glides
+    //    on every frame (zero horizontal box morph, zero scroll jump), while the turn below glides
     //    down smoothly across intermediate frames.
     click_at(&mut rt, fold_before);
-    let mut turn2_expand_ys = Vec::new();
+    let mut below_expand_ys = Vec::new();
     for frame_idx in 0..45 {
         rt.frame(1.0 / 60.0);
         let fold_now = rect_of(&rt, "master-turn-fold/u-turn-1");
@@ -3576,29 +3931,29 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
                 && (fold_now[3] - fold_before[3]).abs() < 0.5,
             "frame {frame_idx} expanding: fold bar drifted/morphed from {fold_before:?} to {fold_now:?}"
         );
-        turn2_expand_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
+        below_expand_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
     }
-    let expanded_turn2_y = *turn2_expand_ys.last().unwrap();
+    let expanded_below_y = *below_expand_ys.last().unwrap();
     assert!(
-        expanded_turn2_y > turn2_before[1] + 100.0,
-        "Expanding Turn 1 must push Turn 2 down: before={}, after={expanded_turn2_y}",
-        turn2_before[1]
+        expanded_below_y > below_before[1] + 100.0,
+        "Expanding Turn 1 must push the turn below down: before={}, after={expanded_below_y}",
+        below_before[1]
     );
     assert!(
-        turn2_expand_ys[0] > turn2_before[1] && turn2_expand_ys[0] < expanded_turn2_y - 10.0,
+        below_expand_ys[0] > below_before[1] && below_expand_ys[0] < expanded_below_y - 10.0,
         "Turn 1 expand should glide smoothly over multiple frames, not snap in 1 frame: {:?}",
-        &turn2_expand_ys[..8]
+        &below_expand_ys[..8]
     );
     assert!(
-        turn2_expand_ys.windows(2).all(|w| w[1] >= w[0] - 0.5),
-        "Turn 2 must glide downward monotonically during expand: {turn2_expand_ys:?}"
+        below_expand_ys.windows(2).all(|w| w[1] >= w[0] - 0.5),
+        "The turn below must glide downward monotonically during expand: {below_expand_ys:?}"
     );
     assert!(rt.find("master-turn-body/u-turn-1").is_some());
 
     // 2. Collapse Turn 1 by clicking the exact same pixel without moving the pointer: header bar
-    //    stays rock-steady on every frame while Turn 2 glides back up smoothly to its resting y.
+    //    stays rock-steady on every frame while the turn below glides back up smoothly to its resting y.
     click_at(&mut rt, fold_before);
-    let mut turn2_collapse_ys = Vec::new();
+    let mut below_collapse_ys = Vec::new();
     for frame_idx in 0..45 {
         rt.frame(1.0 / 60.0);
         let fold_now = rect_of(&rt, "master-turn-fold/u-turn-1");
@@ -3609,22 +3964,22 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
                 && (fold_now[3] - fold_before[3]).abs() < 0.5,
             "frame {frame_idx} collapsing: fold bar drifted/morphed from {fold_before:?} to {fold_now:?}"
         );
-        turn2_collapse_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
+        below_collapse_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
     }
-    let collapsed_turn2_y = *turn2_collapse_ys.last().unwrap();
+    let collapsed_below_y = *below_collapse_ys.last().unwrap();
     assert!(
-        (collapsed_turn2_y - turn2_before[1]).abs() < 1.0,
-        "Collapsing Turn 1 must return Turn 2 to its resting y: before={}, after={collapsed_turn2_y}",
-        turn2_before[1]
+        (collapsed_below_y - below_before[1]).abs() < 1.0,
+        "Collapsing Turn 1 must return the turn below to its resting y: before={}, after={collapsed_below_y}",
+        below_before[1]
     );
     assert!(
-        turn2_collapse_ys[0] < expanded_turn2_y && turn2_collapse_ys[0] > turn2_before[1] + 10.0,
+        below_collapse_ys[0] < expanded_below_y && below_collapse_ys[0] > below_before[1] + 10.0,
         "Turn 1 collapse should glide smoothly over multiple frames, not snap in 1 frame: {:?}",
-        &turn2_collapse_ys[..8]
+        &below_collapse_ys[..8]
     );
     assert!(
-        turn2_collapse_ys.windows(2).all(|w| w[1] <= w[0] + 0.5),
-        "Turn 2 must glide upward monotonically during collapse: {turn2_collapse_ys:?}"
+        below_collapse_ys.windows(2).all(|w| w[1] <= w[0] + 0.5),
+        "Turn 2 must glide upward monotonically during collapse: {below_collapse_ys:?}"
     );
     assert!(rt.find("master-turn-body/u-turn-1").is_none());
 
@@ -3711,7 +4066,9 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
         });
     }
 
-    let mut rt = sized(state, 1440.0, 900.0);
+    // Standard desktop width (1360x900) with consolidated sidebar open keeps the Slide-Over Sheet
+    // undocked so Layer 1 fits Thread Details + peeking strip cleanly.
+    let mut rt = sized(state, 1360.0, 900.0);
     // Enter j/k triage mode and open `t-pr` as Layer 1 via Enter.
     rt.state.master.input.focused = false;
     rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
@@ -3738,7 +4095,7 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
     );
     assert!(rt.find("master-sheet-under/0").is_some());
     assert!(rt.find("master-sheet-pr/env-home/acme/core-rs#4056").is_some());
-    assert!(rt.find("pr-detail-drawer").is_some());
+    assert!(rt.find("pr-detail").is_some());
     assert!(rt.duplicate_keys().is_empty());
 
     // 2. Switching to sibling PR #4057 inside the PR switcher replaces Layer 2 in place so depth
@@ -3766,8 +4123,13 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
     assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
     assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-pr")));
 
-    // 5. Pressing Esc from Layer 1 returns to Hub while preserving j/k triage mode (Hub composer
-    //    unfocused, `t-pr` still highlighted, `k` steps cleanly to `t-older`).
+    // 5. From focused Layer 1, 1st Esc blurs the composer (staying in Layer 1) and 2nd Esc
+    //    returns to Hub while preserving j/k triage mode (Hub composer unfocused, `t-pr` still
+    //    highlighted, `k` steps cleanly up to `t-older`).
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.composer.focused);
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
@@ -3991,7 +4353,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
 #[test]
 fn cmd_n_opens_new_work_over_any_tab_and_preserves_hub_sheets() {
     use super::harness::{command, key_ev};
-    use rune::{Key, KeyEvent, Mods, Runtime};
+    use rune::{Key, KeyEvent, Mods};
 
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();
@@ -4252,42 +4614,6 @@ fn cmd_n_opens_new_work_over_any_tab_and_preserves_hub_sheets() {
     settle_frames(&mut rt, 3);
     assert!(rt.find("master-launch-popup").is_none());
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
-
-    // 5. Detached Hub HUD popout window (`popout:master`): Cmd+N opens the New Work popup inside
-    //    the popout (preserving open popout sheets) and focuses its input without touching
-    //    main-window `pending_focus_key`.
-    let (mut pop_state, _pop_rx) = live();
-    pop_state.environment.environment_id = "env-home".to_owned();
-    pop_state.threads.push(test_thread("t-pop-1", "proj-t3code", "Popout thread"));
-    pop_state.master_peek_thread("env-home".to_owned(), "t-pop-1".to_owned());
-    let mut pop = Runtime::new(
-        pop_state,
-        crate::ui::popout::popout_thread_view,
-        (760.0, 680.0),
-        rune::Env::new(true, 1.0),
-    );
-    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
-    pop.on_key = Some(crate::ui::popout::handle_popout_key);
-    pop.frame(0.0);
-    assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
-    assert_eq!(pop.state.master_feed.sheet_stack.len(), 1);
-    pop.key(key_ev(Key::Command('n'), true, false, false));
-    settle_frames(&mut pop, 3);
-    assert!(matches!(
-        pop.state.master_feed.composer_mode,
-        MasterComposerMode::NewWork(_)
-    ));
-    assert!(pop.find("master-launch-popup").is_some());
-    assert_eq!(pop.state.master_feed.sheet_stack.len(), 1);
-    assert!(pop.state.pending_focus_key.is_none());
-    pop.key(KeyEvent::from(Key::Text("p".into())));
-    settle_frames(&mut pop, 2);
-    assert_eq!(pop.state.master_feed.new_work.input.text, "p");
-    pop.key(KeyEvent::from(Key::Escape));
-    settle_frames(&mut pop, 3);
-    assert!(pop.find("master-launch-popup").is_none());
-    assert_eq!(pop.state.master_feed.sheet_stack.len(), 1);
-    assert!(pop.duplicate_keys().is_empty());
 }
 
 #[test]
@@ -4693,6 +5019,14 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
     remote_thr.project_id = "proj-helm-remote".to_owned();
     remote.threads = vec![remote_thr];
     remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
     state.other_servers.list_mut().push(remote);
 
     let now_ms = 1_798_607_500_000i64;
@@ -5364,10 +5698,9 @@ fn snooze_expiration_hand_raising_and_sidebar_wake_repartition() {
 }
 
 #[test]
-fn hub_cmd_brackets_and_toolbar_track_sheets_cross_tab_and_popout() {
-    use super::harness::{command, key_ev};
+fn hub_cmd_brackets_and_toolbar_track_sheets_and_cross_tab() {
+    use super::harness::command;
     use crate::protocol::ResolvedThreadPr;
-    use rune::{Key, Runtime};
 
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();
@@ -5712,78 +6045,6 @@ fn hub_cmd_brackets_and_toolbar_track_sheets_cross_tab_and_popout() {
         "Back must skip deleted Hub sheet threads and land on the previous valid sheet"
     );
     assert!(rt.duplicate_keys().is_empty());
-
-    // 5. Detached Hub popout (`popout:master`) tracks its own Cmd+[ / Cmd+] sheet history
-    //    without polluting main window `nav_history`.
-    let (mut pop_state, _pop_rx) = live();
-    pop_state.environment.environment_id = "env-home".to_owned();
-    pop_state.persisted.primary_master_env_id = Some("env-home".to_owned());
-    pop_state
-        .threads
-        .push(test_thread("t-pop-1", "proj-t3code", "Popout sheet 1"));
-    pop_state
-        .threads
-        .push(test_thread("t-pop-2", "proj-t3code", "Popout sheet 2"));
-    pop_state.nav_history.clear();
-    pop_state.nav_index = 0;
-
-    let mut pop = Runtime::new(
-        pop_state,
-        crate::ui::popout::popout_thread_view,
-        (760.0, 680.0),
-        rune::Env::new(true, 1.0),
-    );
-    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
-    pop.on_key = Some(crate::ui::popout::handle_popout_key);
-    pop.frame(0.0);
-    assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
-
-    pop.state
-        .master_peek_thread("env-home".to_owned(), "t-pop-1".to_owned());
-    pop.state
-        .master_peek_thread("env-home".to_owned(), "t-pop-2".to_owned());
-    settle_frames(&mut pop, 2);
-    assert!(
-        pop.state.nav_history.is_empty(),
-        "detached Hub popout sheets must never pollute main window nav_history"
-    );
-    assert!(pop.state.can_navigate_master_popout_back());
-    assert!(!pop.state.can_navigate_master_popout_forward());
-
-    pop.key(key_ev(Key::Command('['), true, false, false));
-    settle_frames(&mut pop, 2);
-    assert_eq!(
-        pop.state.current_master_sheet_kinds(),
-        vec![MasterSheetKind::Thread {
-            env_id: "env-home".to_owned(),
-            thread_id: "t-pop-1".to_owned(),
-            show_diff: false,
-        }]
-    );
-    pop.key(key_ev(Key::Command('['), true, false, false));
-    settle_frames(&mut pop, 2);
-    assert!(pop.state.master_feed.sheet_stack.is_empty());
-    pop.key(key_ev(Key::Command(']'), true, false, false));
-    settle_frames(&mut pop, 2);
-    assert_eq!(
-        pop.state.current_master_sheet_kinds(),
-        vec![MasterSheetKind::Thread {
-            env_id: "env-home".to_owned(),
-            thread_id: "t-pop-1".to_owned(),
-            show_diff: false,
-        }]
-    );
-    pop.key(key_ev(Key::Command(']'), true, false, false));
-    settle_frames(&mut pop, 2);
-    assert_eq!(
-        pop.state.current_master_sheet_kinds(),
-        vec![MasterSheetKind::Thread {
-            env_id: "env-home".to_owned(),
-            thread_id: "t-pop-2".to_owned(),
-            show_diff: false,
-        }]
-    );
-    assert!(pop.state.nav_history.is_empty());
 }
 
 #[test]
@@ -6357,8 +6618,14 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     let mut rt = sized(state, 1440.0, 900.0);
     assert!(rt.duplicate_keys().is_empty());
     assert!(
-        rt.find("master-row-l2/env-home/t-read").is_none(),
-        "read row should render as a 1-line row"
+        rt.find("master-row-l2/env-home/t-decide").is_some()
+            && rt.find("master-row-l2/env-home/t-read").is_some(),
+        "both Decide and Read rows must render a unified second preview subline"
+    );
+    assert!(
+        rt.find("master-row-takeaway/env-home/t-decide").is_some()
+            && rt.find("master-row-takeaway/env-home/t-read").is_some(),
+        "both Decide and Read rows should display their Line 2 preview subline"
     );
 
     let rect_of = |rt: &Runtime<AppState>, key: &str| -> [f32; 4] {
@@ -6369,48 +6636,65 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             .rect
     };
 
-    // Hover the 2-line Decide row so the hover dock (Reply / Ask Hub / Snooze / Settle / ×) is mounted.
-    let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
-    rt.pointer_move(hit[0] + hit[2] * 0.5, hit[1] + hit[3] * 0.5);
+    // At rest, Decide and Read rows have identical two-line height and Line 2 sits below Line 1.
+    let decide_rest_hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
+    let read_rest_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
+    assert!(
+        (decide_rest_hit[3] - read_rest_hit[3]).abs() < 0.5,
+        "Decide ({decide_rest_hit:?}) and Read ({read_rest_hit:?}) rows must have identical height"
+    );
+    let rest_l1 = rect_of(&rt, "master-row-l1/env-home/t-decide");
+    let rest_l2 = rect_of(&rt, "master-row-l2/env-home/t-decide");
+    assert!(
+        rest_l2[1] > rest_l1[1] + rest_l1[3],
+        "Line 2 ({rest_l2:?}) must sit below Line 1 ({rest_l1:?})"
+    );
+    let rest_takeaway = rect_of(&rt, "master-row-takeaway/env-home/t-decide");
+    assert!(
+        rest_takeaway[2] > 20.0,
+        "Line 2 preview must have visible width at rest: {rest_takeaway:?}"
+    );
+
+    // Hover the unified two-line Decide row so the Line 2 hover dock (Reply / Ask Hub / Snooze / Settle / ×) is mounted.
+    rt.pointer_move(
+        decide_rest_hit[0] + decide_rest_hit[2] * 0.5,
+        decide_rest_hit[1] + decide_rest_hit[3] * 0.5,
+    );
     settle_frames(&mut rt, 2);
     assert!(
         rt.find("master-row-dock/env-home/t-decide").is_some(),
-        "hovering row must reveal action dock"
+        "hovering row must reveal Line 2 action dock"
+    );
+    assert!(
+        rt.find("master-row-takeaway/env-home/t-decide").is_some(),
+        "Line 2 preview should stay mounted beside the hover dock while hovered"
     );
 
     let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
     let l1 = rect_of(&rt, "master-row-l1/env-home/t-decide");
     let l2 = rect_of(&rt, "master-row-l2/env-home/t-decide");
     let peek_l1 = rect_of(&rt, "master-row-peek/env-home/t-decide");
-    let meta = rect_of(&rt, "master-row-meta/env-home/t-decide");
     let takeaway = rect_of(&rt, "master-row-takeaway/env-home/t-decide");
     let dock = rect_of(&rt, "master-row-dock/env-home/t-decide");
     let cta = rect_of(&rt, "master-row-cta/env-home/t-decide");
+    let meta = rect_of(&rt, "master-row-meta/env-home/t-decide");
     let gap_y = (l1[1] + l1[3] + l2[1]) * 0.5;
-    assert!(
-        l2[1] > l1[1] + l1[3],
-        "expected vertical gap between line 1 ({l1:?}) and line 2 ({l2:?})"
-    );
 
     // Every non-button region inside `master-row-hit` must show Pointer cursor and peek the thread.
     let probe_points: [(&str, f32, f32); 10] = [
         ("top padding", hit[0] + 40.0, hit[1] + 2.0),
         ("bottom padding", hit[0] + 40.0, hit[1] + hit[3] - 2.0),
-        ("left stripe", hit[0] + 1.5, hit[1] + hit[3] * 0.5),
+        ("left padding", hit[0] + 1.5, hit[1] + hit[3] * 0.5),
+        ("unread dot gutter", l1[0] + 3.0, l1[1] + l1[3] * 0.5),
         ("2px gap between line 1 and line 2", hit[0] + 120.0, gap_y),
         (
-            "line 2 left indent under status dot",
-            l1[0] + 4.0,
+            "line 2 left indent under dot and glyph",
+            l1[0] + 10.0,
             l2[1] + l2[3] * 0.5,
         ),
         (
             "line 1 gap between title and metadata",
             (peek_l1[0] + peek_l1[2] + meta[0]) * 0.5,
-            l1[1] + l1[3] * 0.5,
-        ),
-        (
-            "line 1 age / right edge",
-            hit[0] + hit[2] - 4.0,
             l1[1] + l1[3] * 0.5,
         ),
         (
@@ -6424,9 +6708,9 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             l2[1] + l2[3] * 0.5,
         ),
         (
-            "line 2 right padding",
-            hit[0] + hit[2] - 2.0,
-            l2[1] + l2[3] * 0.5,
+            "age / right edge",
+            hit[0] + hit[2] - 4.0,
+            l1[1] + l1[3] * 0.5,
         ),
     ];
 
@@ -6446,33 +6730,46 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             Some(("env-home", "t-decide")),
             "clicking {label} ({x}, {y}) must peek the thread"
         );
+        // The stream glides back from beside the sheet; reset unread visit so the unread
+        // Decide row's CTA stays mounted at the probed coordinates for the remaining probes.
         rt.state.close_all_master_sheets();
-        settle_frames(&mut rt, 2);
+        if let Some(t) = rt.state.thread_by_id_mut("t-decide") {
+            t.last_visited_at = None;
+        }
+        rt.state.persisted.queued_thread_changes.clear();
+        rt.state.master_feed.bump();
+        settle_frames(&mut rt, 30);
     }
 
-    // Also verify a 1-line Read + Running row is clickable in its top/bottom padding, left stripe,
-    // Running badge, and age text on the right.
+    // Also verify a unified 2-line Read + Running row is clickable across its top/bottom padding,
+    // left edge, Running badge, Line 2 preview subline, and age text on the right.
     let read_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
     let read_meta = rect_of(&rt, "master-row-meta/env-home/t-read");
+    let read_l2 = rect_of(&rt, "master-row-l2/env-home/t-read");
     for (label, x, y) in [
-        ("1-line top padding", read_hit[0] + 40.0, read_hit[1] + 1.5),
+        ("2-line read top padding", read_hit[0] + 40.0, read_hit[1] + 1.5),
         (
-            "1-line bottom padding",
+            "2-line read bottom padding",
             read_hit[0] + 40.0,
             read_hit[1] + read_hit[3] - 1.5,
         ),
         (
-            "1-line left stripe",
+            "2-line read left edge",
             read_hit[0] + 1.5,
             read_hit[1] + read_hit[3] * 0.5,
         ),
         (
-            "1-line Running pill / metadata",
+            "2-line read Running pill / metadata",
             read_meta[0] + 12.0,
             read_meta[1] + read_meta[3] * 0.5,
         ),
         (
-            "1-line age / right padding",
+            "2-line read Line 2 preview subline",
+            read_l2[0] + 80.0,
+            read_l2[1] + read_l2[3] * 0.5,
+        ),
+        (
+            "2-line read age / right padding",
             read_hit[0] + read_hit[2] - 3.0,
             read_hit[1] + read_hit[3] * 0.5,
         ),
@@ -6490,10 +6787,11 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
         assert_eq!(
             rt.state.master_top_sheet_thread(),
             Some(("env-home", "t-read")),
-            "clicking {label} ({x}, {y}) must peek the 1-line thread"
+            "clicking {label} ({x}, {y}) must peek the read thread"
         );
+        // The stream glides back from beside the sheet.
         rt.state.close_all_master_sheets();
-        settle_frames(&mut rt, 2);
+        settle_frames(&mut rt, 30);
     }
 
     // Interactive child controls on the row must still take priority and NOT also peek the thread.
@@ -6506,6 +6804,12 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     );
     assert_eq!(rt.state.master_top_sheet_thread(), None);
     rt.state.close_all_master_sheets();
+    // Opening the PR pill marked `t-decide` read; restore unread to also verify the Open CTA button.
+    if let Some(t) = rt.state.thread_by_id_mut("t-decide") {
+        t.last_visited_at = None;
+    }
+    rt.state.persisted.queued_thread_changes.clear();
+    rt.state.master_feed.bump();
     settle_frames(&mut rt, 2);
 
     rt.click("master-row-cta/env-home/t-decide");
@@ -6518,6 +6822,10 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     assert_eq!(rt.state.master_top_sheet_thread(), None);
     rt.state.close_all_master_sheets();
     settle_frames(&mut rt, 2);
+    assert!(
+        rt.find("master-row-cta/env-home/t-decide").is_none(),
+        "opening Open #4082 CTA must mark the Decide row read and hide the CTA"
+    );
 
     // Re-hover `t-decide` so the hover dock is visible, then click Reply, Ask Hub, and Hide.
     let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
@@ -6646,7 +6954,7 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
                 group_id: None,
                 group_name: None,
             },
-            happened_ms: now_ms + idx as i64 * 1_000,
+            happened_ms: now_ms - idx as i64 * 1_000,
             after_master_msg_id: None,
             disclosed_to_master: false,
             superseded: false,
@@ -6654,10 +6962,14 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         });
     }
 
-    let mut rt = sized(state, 1440.0, 900.0);
+    let mut rt = sized(state, 1360.0, 900.0);
     let stage_rect = rt.presented("master-home-stage-root").expect("stage rect").0;
     let stage_right = stage_rect[0] + stage_rect[2];
-    let expected_sheet_w = crate::ui::master_home::master_sheet_width(stage_rect[2]);
+    let expected_sheet_w = crate::ui::master_home::master_sheet_width(
+        &rt.state,
+        stage_rect[2],
+        rt.state.is_thread_list_visible(),
+    );
     let expected_rest_x = stage_right - 10.0 - expected_sheet_w;
 
     // 1. Open Layer 1: slides in smoothly from the right edge at full opacity while dim fades in.
@@ -6876,7 +7188,7 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         "Chat <-> Diff toggle inside sheet must cut cleanly with zero ghost overlap"
     );
     rt.click("master-sheet-diff-toggle");
-    rt.click("master-sheet-next");
+    rt.click("master-sheet-prev");
     assert_eq!(rt.state.master_feed.sheet_stack[0].id, layer1_id);
     let (r1_stepped, _) = rt.presented(&layer1_key).expect("layer 1 anchored on step");
     assert!((r1_stepped[0] - expected_rest_x).abs() < 1.0);
@@ -6889,7 +7201,7 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         }),
         "stepping between threads must not cross-fade overlapping thread ghosts"
     );
-    rt.click("master-sheet-prev");
+    rt.click("master-sheet-next");
     for _ in 0..10 {
         rt.frame(1.0 / 60.0);
     }
@@ -6977,13 +7289,17 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
     assert!(under0_x < r_d3_2[0] && under1_x > r_d3_2[0] && under1_x < r_d3_3[0]);
 
     // Click `master-sheet-under/0` to collapse layers 2 & 3 together back to Layer 1, then press
-    // Esc while focused on `composer-input` and confirm animated slide-out (not instant cut).
+    // Esc to blur `composer-input` and a second Esc to confirm animated slide-out (not instant cut).
     rt.click("master-sheet-under/0");
     for _ in 0..55 {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
     assert!(rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.composer.focused);
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
@@ -7195,10 +7511,7 @@ fn hub_shows_all_new_running_threads_immediately_across_sources_and_exclusions()
     // Visited running row (`t-ext-run`) has `Read` level yet MUST NOT be counted in `Clear N read`.
     let ext_row = tail.rows.iter().find(|r| r.thread_id == "t-ext-run").unwrap();
     assert_eq!(ext_row.level, HqRowLevel::Read);
-    assert_eq!(
-        tail.read_count, 0,
-        "running threads must never be counted in Clear read"
-    );
+    assert!(ext_row.is_running, "`Clear N read` leaves running rows out");
 
     // `<r3_master_context>` visible stream refs label running rows as `"running"`.
     let refs = state.current_visible_master_refs();
@@ -8222,8 +8535,8 @@ fn needs_you_question_options_stack_and_wrap_without_horizontal_clipping() {
     );
     state.switch_tab(WorkspaceTab::Master);
 
-    // Narrow window so the Hub stage is ~480px wide — long option labels must wrap cleanly.
-    let mut rt = sized(state, 760.0, 900.0);
+    // Narrow window so the Hub stage is ~480px wide (no rail/sidebar on Hub) — long option labels must wrap cleanly.
+    let mut rt = sized(state, 480.0, 900.0);
     let stable = "env-home/t-qwrap/req-qwrap";
     let card_key = format!("master-ask-question/{stable}");
     let opt0_key = format!("master-ask-qopt/{stable}/0");
@@ -8336,4 +8649,4275 @@ fn needs_you_question_options_stack_and_wrap_without_horizontal_clipping() {
         dis_rx.try_recv().is_err(),
         "Disabled inline question option must not dispatch while disconnected"
     );
+}
+
+fn hub_event(key: &str, title: &str, level: CustomEventLevel) -> CustomEventInput {
+    CustomEventInput {
+        key: Some(key.to_owned()),
+        source: Some("github".to_owned()),
+        title: Some(title.to_owned()),
+        level,
+        ..CustomEventInput::default()
+    }
+}
+
+/// Hub with one finished thread, `t-pr`, that works on acme/api#7.
+fn hub_with_a_pr_thread() -> (AppState, std::sync::mpsc::Receiver<ClientCommand>) {
+    let (mut state, sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+    let mut thread = test_thread("t-pr", "proj-t3code", "Speed up the login query");
+    thread.pull_requests.push(test_pr_link("acme/api", 7));
+    state.threads.push(thread);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-t-pr".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-pr".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: crate::protocol::epoch_ms_now() - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.switch_tab(WorkspaceTab::Master);
+    (state, sent)
+}
+
+fn event_id(state: &AppState, key: &str) -> String {
+    let found = state.master_feed.custom_events.iter().find(|e| e.key.as_deref() == Some(key));
+    found.unwrap_or_else(|| panic!("no event {key}")).id.clone()
+}
+
+#[test]
+fn a_wide_window_keeps_the_stream_beside_the_sheet() {
+    // With the sidebar collapsed, the stage is 16 narrower than the window (docked from 1056).
+    // With the sidebar open, docking kicks in on wide monitors (1600) while 1360 stays undocked
+    // so Thread Details still fits inside the sheet.
+    for (w, sidebar_open, is_docked) in [
+        (1056.0, false, true),
+        (1055.0, false, false),
+        (1360.0, true, false),
+        (1600.0, true, true),
+    ] {
+        let (mut state, _sent) = hub_with_a_pr_thread();
+        state.sidebar.set_open(sidebar_open);
+        let mut rt = sized(state, w, 860.0);
+        rt.click("master-row-peek/env-home/t-pr");
+        settle_frames(&mut rt, 60);
+        assert_eq!(rt.state.master_feed.sheet_stack.len(), 1, "at {w} sb={sidebar_open}");
+        assert_eq!(shows(&rt, "hub-dock-div"), is_docked, "at {w} sb={sidebar_open}");
+        assert_eq!(shows(&rt, "master-sheet-dim"), !is_docked, "at {w} sb={sidebar_open}");
+        assert!(rt.duplicate_keys().is_empty(), "at {w} sb={sidebar_open}");
+        if !is_docked {
+            continue;
+        }
+        let layer = format!("master-sheet-layer/{}", rt.state.master_feed.sheet_stack[0].id);
+        let (sheet, _) = rt.presented(&layer).expect("the sheet");
+        let stage = rt.presented("master-home-stage-root").expect("the stage").0;
+        let composer = info(&rt, "master-home-composer-wrap").rect;
+        let sheet_rel_x = sheet[0] - stage[0];
+        assert!((400.0..460.0).contains(&sheet_rel_x), "at {w} sb={sidebar_open}: {sheet:?} stage={stage:?}");
+        assert!(composer[0] + composer[2] <= sheet[0] + 0.5, "at {w} sb={sidebar_open}: {composer:?} and {sheet:?}");
+
+        // The stream still works: another row takes the place of the sheet.
+        rt.update(|s, _| {
+            s.push_hub_custom_events(
+                vec![hub_event("d:1", "Deployed", CustomEventLevel::Unread)],
+                None,
+            );
+        });
+        settle_frames(&mut rt, 20);
+        let id = event_id(&rt.state, "d:1");
+        rt.click(&format!("master-custom-row/{id}"));
+        settle_frames(&mut rt, 60);
+        assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+        assert!(shows(&rt, "hub-event-sheet") && shows(&rt, "hub-dock-div"));
+        press(&mut rt, Key::Escape);
+        settle_frames(&mut rt, 60);
+        assert!(!shows(&rt, "hub-dock-div") && rt.state.master_feed.sheet_stack.is_empty());
+    }
+}
+
+#[test]
+fn news_about_a_pull_request_is_on_the_row_of_its_thread() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    let now = crate::protocol::epoch_ms_now();
+    let about = |key: &str, title: &str, level, minutes: i64| CustomEventInput {
+        repo: Some("acme/api".to_owned()),
+        pr: Some(7),
+        happened_ms: Some(now - minutes * 60_000),
+        ..hub_event(key, title, level)
+    };
+    state.push_hub_custom_events(
+        vec![
+            about("c:1", "Sam commented", CustomEventLevel::Unread, 30),
+            about("c:2", "Checks failed", CustomEventLevel::Unread, 20),
+            about("c:3", "Checks pass again", CustomEventLevel::Unread, 10),
+            about("c:4", "Sam wants changes", CustomEventLevel::Decide, 5),
+            CustomEventInput { pr: Some(8), ..about("c:5", "Another one", CustomEventLevel::Unread, 4) },
+        ],
+        None,
+    );
+    let ids: Vec<String> = (1..=5).map(|n| event_id(&state, &format!("c:{n}"))).collect();
+    let mut rt = sized(state, 1000.0, 900.0);
+    let on_row = |rt: &Runtime<AppState>| {
+        ids.iter().map(|id| shows(rt, &format!("hub-folded/{id}"))).collect::<Vec<_>>()
+    };
+
+    // The newest is there, with the others behind it, and none has a row of its own.
+    assert_eq!(on_row(&rt), [false, false, true, false, false]);
+    assert!(says(&rt, "2 earlier"));
+    for id in &ids[..3] {
+        assert!(!shows(&rt, &format!("master-custom-row/{id}")));
+    }
+    // What needs the user, and another pull request's news, are where they always are.
+    assert!(shows(&rt, &format!("master-custom-row/{}", ids[4])));
+    let needs = info(&rt, "hub-needs").rect;
+    let title = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Sam wants changes"));
+    let title = title.expect("the event that needs the user").rect;
+    assert!(title[1] > needs[1] && title[1] < needs[1] + needs[3]);
+
+    rt.click("master-row-fold/env-home/t-pr");
+    settle_frames(&mut rt, 20);
+    assert_eq!(on_row(&rt), [true, true, true, false, false]);
+    assert!(rt.duplicate_keys().is_empty());
+
+    // One of them opens as a sheet of its own.
+    rt.click(&format!("hub-folded/{}", ids[0]));
+    settle_frames(&mut rt, 40);
+    assert!(shows(&rt, "hub-event-sheet") && says(&rt, "Sam commented"));
+    press(&mut rt, Key::Escape);
+    settle_frames(&mut rt, 40);
+
+    // Settling the thread is the end of its news too, but not of what needs the user.
+    rt.update(|s, _| s.settle_with_folded_events("env-home", "t-pr"));
+    settle_frames(&mut rt, 20);
+    let resolved: Vec<bool> =
+        ids.iter().map(|id| rt.state.custom_hub_event(id).unwrap().resolved).collect();
+    assert_eq!(resolved, [true, true, true, false, false]);
+    assert!(!shows(&rt, &format!("master-custom-row/{}", ids[2])));
+}
+
+#[test]
+fn the_stream_can_show_agents_or_one_source() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    state.push_hub_custom_events(
+        vec![
+            hub_event("g:1", "Review asked", CustomEventLevel::Unread),
+            CustomEventInput {
+                source: Some("Deploys".to_owned()),
+                ..hub_event("d:1", "Deployed", CustomEventLevel::Unread)
+            },
+        ],
+        None,
+    );
+    let (review, deploy) = (event_id(&state, "g:1"), event_id(&state, "d:1"));
+    let mut rt = sized(state, 1000.0, 900.0);
+    let shown = |rt: &Runtime<AppState>| {
+        [
+            shows(rt, "master-row-hit/env-home/t-pr"),
+            shows(rt, &format!("master-custom-row/{review}")),
+            shows(rt, &format!("master-custom-row/{deploy}")),
+        ]
+    };
+    assert_eq!(shown(&rt), [true, true, true]);
+    assert!(says(&rt, "GitHub") && says(&rt, "Deploys"));
+    for (from, wanted) in [
+        ("agents", [true, false, false]),
+        ("source/github", [false, true, false]),
+        ("source/deploys", [false, false, true]),
+        ("everything", [true, true, true]),
+        ("source/deploys", [false, false, true]),
+    ] {
+        rt.click(&format!("hub-from-item/{from}"));
+        settle_frames(&mut rt, 20);
+        assert_eq!(shown(&rt), wanted, "{from}");
+    }
+    // A source without events left doesn't leave Hub empty.
+    rt.update(|s, _| s.dismiss_custom_hub_event(&deploy));
+    settle_frames(&mut rt, 20);
+    assert_eq!(shown(&rt), [true, true, false]);
+    assert!(!shows(&rt, "hub-from-item/source/deploys"));
+}
+
+#[test]
+fn what_is_done_is_in_the_band_header_receipt_drawer() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    let now_ms = state.adjusted_epoch_ms();
+
+    // Add a second project + read thread so `Feed | By repo`, the receipt toggle, and
+    // `Clear 1 read` sit side-by-side in the band header, plus a settled thread to unsettle.
+    state.projects.push(ProjectShell {
+        id: "proj-ops".to_owned(),
+        title: "ops".to_owned(),
+        workspace_root: "/tmp/ops".to_owned(),
+        ..Default::default()
+    });
+    let mut read_thr = test_thread("t-ops-read", "proj-ops", "Rotate staging keys");
+    read_thr.latest_run_completed_at =
+        Some(crate::protocol::iso8601_utc_from_epoch_ms(now_ms - 5_000).into());
+    read_thr.last_visited_at =
+        Some(crate::protocol::iso8601_utc_from_epoch_ms(now_ms - 1_000).into());
+    state.threads.push(read_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-ops-read".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-ops-read".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-ops-read".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 5_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut settled_thr = test_thread("t-settled-done", "proj-ops", "Migrate alerts table");
+    settled_thr.settled_override = Some("settled".into());
+    settled_thr.settled_at =
+        Some(crate::protocol::iso8601_utc_from_epoch_ms(now_ms - 4_000).into());
+    state.threads.push(settled_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-settled-done".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-settled-done".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-settled-done".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 4_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut rt = sized(
+        {
+            state.push_hub_custom_events(
+                vec![
+                    CustomEventInput {
+                        source: Some("backups".to_owned()),
+                        ..hub_event("q:1", "Nightly backup is done", CustomEventLevel::Receipt)
+                    },
+                    CustomEventInput {
+                        source: Some("backups".to_owned()),
+                        ..hub_event("n:1", "Disk is almost full", CustomEventLevel::Decide)
+                    },
+                ],
+                None,
+            );
+            state
+        },
+        1080.0,
+        900.0,
+    );
+    assert!(says(&rt, "1 settled · 1 event"));
+    assert!(!shows_text(&rt, "Nightly backup is done"), "only the count until it is asked for");
+    let repo_btn = info(&rt, "master-band-mode-repo").rect;
+    let toggle = info(&rt, "master-receipt-toggle/tail").rect;
+    let clear = info(&rt, "master-clear-read/tail").rect;
+    assert!(
+        repo_btn[0] + repo_btn[2] <= toggle[0] + 1.0 && toggle[0] + toggle[2] <= clear[0] + 1.0,
+        "receipt toggle sits between Feed | By repo and Clear N read: repo={repo_btn:?}, toggle={toggle:?}, clear={clear:?}"
+    );
+
+    // At docked width (`420pt`, `feed_w = 388pt`), the band header truncates the label instead
+    // of pushing Feed | By repo, the receipt toggle, or Clear N read outside the stream bounds.
+    rt.state.sidebar.set_open(false);
+    rt.update(|s, _| s.master_peek_thread("env-home".to_owned(), "t-pr".to_owned()));
+    settle_frames(&mut rt, 15);
+    assert!(shows(&rt, "hub-dock-div"));
+    let band_rect = info(&rt, "master-band/tail").rect;
+    let dock_repo = info(&rt, "master-band-mode-repo").rect;
+    let dock_toggle = info(&rt, "master-receipt-toggle/tail").rect;
+    let dock_clear = info(&rt, "master-clear-read/tail").rect;
+    assert!(
+        dock_repo[0] + dock_repo[2] <= dock_toggle[0] + 1.0
+            && dock_toggle[0] + dock_toggle[2] <= dock_clear[0] + 1.0
+            && dock_clear[0] + dock_clear[2] <= band_rect[0] + band_rect[2] + 0.5,
+        "docked band header controls must fit within band bounds: band={band_rect:?}, repo={dock_repo:?}, toggle={dock_toggle:?}, clear={dock_clear:?}"
+    );
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 10);
+
+    let alert = event_id(&rt.state, "n:1");
+    rt.update(|s, _| s.resolve_custom_hub_event(&alert));
+    settle_frames(&mut rt, 20);
+    assert!(says(&rt, "1 settled · 2 events"));
+    assert_eq!(rt.state.hub_needs_count(), 0);
+
+    // Source filtering scopes the band receipts to matching items.
+    rt.click("hub-from-item/agents");
+    settle_frames(&mut rt, 10);
+    assert!(says(&rt, "1 settled"));
+    assert!(!says(&rt, "1 settled · 2 events"));
+    rt.click("hub-from-item/everything");
+    settle_frames(&mut rt, 10);
+    assert!(says(&rt, "1 settled · 2 events"));
+
+    rt.click("master-receipt-toggle/tail");
+    settle_frames(&mut rt, 20);
+    assert!(shows(&rt, "master-receipt-drawer/tail"));
+    assert!(
+        says(&rt, "Migrate alerts table settled")
+            && says(&rt, "Nightly backup is done")
+            && says(&rt, "Disk is almost full")
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Clicking Undo unsettles the thread and brings it back into the feed.
+    rt.click("master-receipt-undo/tail/ev-settled-done");
+    settle_frames(&mut rt, 20);
+    assert!(
+        rt.state
+            .thread_by_id("t-settled-done")
+            .is_some_and(|t| !t.is_settled())
+    );
+    assert!(shows(&rt, "master-row/env-home/t-settled-done"));
+    assert!(says(&rt, "2 events"));
+
+    rt.click("master-receipt-toggle/tail");
+    settle_frames(&mut rt, 20);
+    assert!(!shows(&rt, "master-receipt-drawer/tail"));
+}
+
+#[test]
+fn an_event_opens_in_a_sheet_that_can_settle_it() {
+    let (mut state, sent) = hub_with_a_pr_thread();
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            source: Some("sentry".to_owned()),
+            summary: Some("4.1% of checkouts fail".to_owned()),
+            prompt: Some("Find out why checkouts fail".to_owned()),
+            ..hub_event("s:1", "Error rate is up", CustomEventLevel::Unread)
+        }],
+        None,
+    );
+    let id = event_id(&state, "s:1");
+    let mut rt = sized(state, 1000.0, 900.0);
+    let open = |rt: &mut Runtime<AppState>| {
+        rt.update(|s, _| s.master_peek_custom_event(&id));
+        settle_frames(rt, 40);
+        assert!(shows(rt, "hub-event-sheet"));
+    };
+    rt.click(&format!("master-custom-row/{id}"));
+    settle_frames(&mut rt, 40);
+    assert!(shows(&rt, "hub-event-sheet"));
+    for words in ["Error rate is up", "4.1% of checkouts fail", "s:1", "Stream (unread)"] {
+        assert!(says(&rt, words), "{words}");
+    }
+    let json = rt.elements().into_iter().filter_map(|e| e.text).any(|t| t.contains("\"prompt\""));
+    assert!(json, "the raw event");
+    assert!(rt.state.custom_hub_event(&id).unwrap().read);
+
+    // The rule is for the source, and this event follows it too.
+    rt.click("hub-event-route-choice/decide");
+    settle_frames(&mut rt, 10);
+    assert_eq!(rt.state.hub_source_route("Sentry"), Some(HubRoute::Decide));
+    assert_eq!(rt.state.hub_needs_count(), 1);
+    rt.update(|s, _| {
+        s.push_hub_custom_events(
+            vec![CustomEventInput {
+                source: Some("sentry".to_owned()),
+                ..hub_event("s:2", "Another error", CustomEventLevel::Receipt)
+            }],
+            None,
+        );
+    });
+    let other = event_id(&rt.state, "s:2");
+    assert_eq!(rt.state.custom_hub_event(&other).unwrap().level, CustomEventLevel::Decide);
+    rt.click("hub-event-route-clear");
+    settle_frames(&mut rt, 10);
+    assert_eq!(rt.state.hub_source_route("sentry"), None);
+
+    // Starting a thread only writes what it would be asked.
+    sent.try_iter().for_each(drop);
+    rt.click("hub-event-start");
+    settle_frames(&mut rt, 10);
+    assert_eq!(rt.state.master_feed.new_work.input.text, "Find out why checkouts fail");
+    assert!(!sent.try_iter().any(|c| {
+        matches!(c, ClientCommand::LaunchThread(_) | ClientCommand::SendMessage { .. })
+    }));
+    rt.update(|s, _| s.reset_master_composer_mode());
+
+    if rt.state.master_feed.sheet_stack.is_empty() {
+        open(&mut rt);
+    }
+    rt.click("hub-event-resolve");
+    settle_frames(&mut rt, 40);
+    assert!(rt.state.custom_hub_event(&id).unwrap().is_receipt());
+    assert!(!shows(&rt, "hub-event-sheet"));
+    open(&mut rt);
+    rt.click("hub-event-reopen");
+    settle_frames(&mut rt, 10);
+    assert!(!rt.state.custom_hub_event(&id).unwrap().is_receipt());
+    rt.click("hub-event-dismiss");
+    settle_frames(&mut rt, 40);
+    assert!(!rt.state.custom_hub_event(&id).is_some_and(|e| e.is_active()));
+    assert!(!shows(&rt, "hub-event-sheet") && rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn a_skipped_setup_leaves_a_line_in_hub_until_it_is_closed() {
+    let (state, _sent) = hub_with_a_pr_thread();
+    let mut rt = sized(state, 1000.0, 900.0);
+    assert!(!shows(&rt, "hub-github-banner"));
+    rt.update(|s, _| s.skip_github_onboarding());
+    settle_frames(&mut rt, 10);
+    assert!(shows(&rt, "hub-github-banner"));
+    rt.click("hub-github-banner-setup");
+    settle_frames(&mut rt, 20);
+    assert_eq!(rt.state.active_modal, ActiveModal::GitHubOnboarding);
+    press(&mut rt, Key::Escape);
+    settle_frames(&mut rt, 20);
+    rt.click("hub-github-banner-close");
+    settle_frames(&mut rt, 10);
+    assert!(!shows(&rt, "hub-github-banner"));
+}
+
+#[test]
+fn new_rows_show_at_the_bottom_but_do_not_move_who_reads_earlier() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    let now = crate::protocol::epoch_ms_now();
+    let row = |n: i64| CustomEventInput {
+        happened_ms: Some(now - 3_600_000 + n * 1_000),
+        ..hub_event(&format!("r:{n}"), &format!("Row {n}"), CustomEventLevel::Unread)
+    };
+    state.push_hub_custom_events((0..40).map(row).collect(), None);
+    let mut rt = sized(state, 1000.0, 700.0);
+    let y = |rt: &Runtime<AppState>, n: i64| {
+        let key = format!("master-custom-row/{}", event_id(&rt.state, &format!("r:{n}")));
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&key)).map(|e| e.rect[1])
+    };
+    let view = info(&rt, "hub-scroll").rect;
+
+    rt.update(|s, _| {
+        s.push_hub_custom_events(vec![row(40)], None);
+    });
+    settle_frames(&mut rt, 30);
+    let newest = y(&rt, 40).expect("the new row");
+    assert!(
+        newest >= view[1] && newest < view[1] + view[3],
+        "{newest} in {view:?}"
+    );
+    assert!(!shows(&rt, "hub-scroll-newest"));
+
+    rt.update(|_, tx| tx.scroll_to_y("hub-scroll", 0.0));
+    settle_frames(&mut rt, 30);
+    assert!(shows(&rt, "hub-scroll-newest"));
+    let read = (0..40).find(|n| y(&rt, *n).is_some_and(|y| y > view[1] + 60.0)).unwrap();
+    let before = y(&rt, read).unwrap();
+    rt.update(|s, _| {
+        s.push_hub_custom_events(vec![row(41)], None);
+    });
+    settle_frames(&mut rt, 30);
+    let after = y(&rt, read).expect("the row that was read");
+    assert!((after - before).abs() < 1.5, "row {read} went from {before} to {after}");
+
+    let (jx, jy) = rt.find("hub-scroll-newest").expect("scroll-to-newest button");
+    rt.pointer_move(jx, jy);
+    rt.pointer_down(jx, jy);
+    rt.pointer_up(jx, jy);
+    settle_frames(&mut rt, 60);
+    assert!(y(&rt, 41).is_some_and(|y| y >= view[1] && y < view[1] + view[3]));
+    assert!(!shows(&rt, "hub-scroll-newest"));
+}
+
+#[test]
+fn hubs_composer_and_the_one_in_the_sheet_beside_it_take_turns() {
+    let (state, sent) = hub_with_a_pr_thread();
+    let mut rt = sized(state, 1600.0, 860.0);
+    rt.click("master-row-peek/env-home/t-pr");
+    settle_frames(&mut rt, 60);
+    assert!(shows(&rt, "hub-dock-div") && !rt.state.master.input.focused);
+    let type_in = |rt: &mut Runtime<AppState>, words: &str| {
+        for letter in words.chars() {
+            rt.key(rune::KeyEvent::from(Key::Text(letter.to_string())));
+        }
+        settle_frames(rt, 10);
+    };
+    type_in(&mut rt, "for the thread");
+    assert!(rt.state.master.input.text.is_empty());
+
+    rt.click(crate::app::MASTER_INPUT_KEY);
+    settle_frames(&mut rt, 10);
+    type_in(&mut rt, "/hub for Hub");
+    assert_eq!(rt.state.master.input.text, "/hub for Hub");
+    sent.try_iter().for_each(drop);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.master_feed.custom_events.iter().any(|e| e.title == "for Hub"));
+    assert!(!sent.try_iter().any(|c| matches!(c, ClientCommand::SendMessage { .. })));
+    // The sheet stays, with what was written there.
+    assert!(shows(&rt, "hub-dock-div"));
+    let written = [
+        rt.state.composer.text.clone(),
+        rt.state.master_feed.sheet_stack[0].reply_input.text.clone(),
+    ];
+    assert!(written.iter().any(|w| w == "for the thread"), "{written:?}");
+}
+
+#[test]
+fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = state.adjusted_epoch_ms();
+
+    let mut decide_thr = test_thread("t-decide", "proj-t3code", "Decide thread");
+    decide_thr.latest_run_completed_at = Some("2026-12-30T18:50:00Z".to_owned().into());
+    decide_thr.pull_requests.push(test_pr_link("acme/api", 101));
+    state.threads.push(decide_thr);
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/api".to_owned(),
+        number: 101,
+        title: "Decide thread".to_owned(),
+        url: "https://github.com/acme/api/pull/101".to_owned(),
+        state: "open".to_owned(),
+        is_draft: false,
+        checks_state: Some("passing".to_owned()),
+        review_decision: Some("changes-requested".to_owned()),
+        ..Default::default()
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-decide".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-decide".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/api".to_owned(),
+            number: 101,
+            change: PrFlipKind::ChangesRequested,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut unread_thr = test_thread("t-unread", "proj-t3code", "Unread thread");
+    unread_thr.latest_run_completed_at = Some("2026-12-30T18:49:00Z".to_owned().into());
+    state.threads.push(unread_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-unread".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-unread".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-unread".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 120_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut read_running_thr = test_thread("t-read-run", "proj-t3code", "Read running thread");
+    read_running_thr.status = "running".to_owned();
+    read_running_thr.active_run_id = Some("run-live".to_owned().into());
+    read_running_thr.latest_run_started_at = Some("2026-12-30T18:55:00Z".to_owned().into());
+    read_running_thr.latest_run_completed_at = Some("2026-12-30T18:45:00Z".to_owned().into());
+    read_running_thr.last_visited_at = Some("2026-12-30T18:56:00Z".to_owned().into());
+    state.threads.push(read_running_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read-run".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read-run".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-prev".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 180_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut read_idle_thr = test_thread("t-read-idle", "proj-t3code", "Read idle thread");
+    read_idle_thr.latest_run_completed_at = Some("2026-12-30T18:40:00Z".to_owned().into());
+    read_idle_thr.last_visited_at = Some("2026-12-30T18:56:00Z".to_owned().into());
+    state.threads.push(read_idle_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read-idle".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read-idle".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-idle".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 240_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    state.push_hub_custom_events(
+        vec![
+            CustomEventInput {
+                happened_ms: Some(now_ms - 90_000),
+                summary: Some("PR review comments synced.".to_owned()),
+                ..hub_event("gh:unread", "Unread GitHub event", CustomEventLevel::Unread)
+            },
+            CustomEventInput {
+                happened_ms: Some(now_ms - 210_000),
+                summary: Some("Webhook connected to Hub.".to_owned()),
+                ..hub_event("gh:read", "Read GitHub event", CustomEventLevel::Unread)
+            },
+        ],
+        None,
+    );
+    let ev_unread_id = event_id(&state, "gh:unread");
+    let ev_read_id = event_id(&state, "gh:read");
+    state.mark_custom_hub_event_read(&ev_read_id);
+
+    state.timelines.insert(
+        "t-unread".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-unread-1".to_owned(),
+            message_id: "a-unread-1".to_owned(),
+            text: "Made all top-level Hub feed row icons a consistent 22x22px.".to_owned(),
+            streaming: false,
+            timestamp: "2026-12-30T18:49:00Z".to_owned(),
+            meta: None,
+        }],
+    );
+    state.timelines.insert(
+        "t-read-idle".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-read-idle-1".to_owned(),
+            message_id: "a-read-idle-1".to_owned(),
+            text: "Verified read rows still display their second preview subline.".to_owned(),
+            streaming: false,
+            timestamp: "2026-12-30T18:40:00Z".to_owned(),
+            meta: None,
+        }],
+    );
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    // Unified two-line view: Decide, Unread, Read, and Custom rows all render Line 2 preview sublines.
+    assert!(rt.find("master-row-l2/env-home/t-decide").is_some());
+    assert!(rt.find("master-row-l2/env-home/t-unread").is_some());
+    assert!(rt.find("master-row-l2/env-home/t-read-run").is_some());
+    assert!(rt.find("master-row-l2/env-home/t-read-idle").is_some());
+    assert!(rt.find(&format!("master-custom-l2/{ev_unread_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-l2/{ev_read_id}")).is_some());
+
+    assert!(rt.find("master-row-takeaway/env-home/t-decide").is_some());
+    assert!(rt.find("master-row-takeaway/env-home/t-unread").is_some());
+    assert!(rt.find("master-row-takeaway/env-home/t-read-run").is_some());
+    assert!(rt.find("master-row-takeaway/env-home/t-read-idle").is_some());
+    assert!(rt.find(&format!("master-custom-takeaway/{ev_unread_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-takeaway/{ev_read_id}")).is_some());
+    assert!(shows_text(
+        &rt,
+        "Verified read rows still display their second preview subline."
+    ));
+    assert!(shows_text(&rt, "Webhook connected to Hub."));
+    assert!(shows_text(&rt, "Working…"));
+
+    // Uniform 22x22 glyphs, 6px dot gutters (no duplicate left stripe), 56px two-line row heights,
+    // aligned preview sublines, and identical 13px title height across all rows.
+    let glyph_keys = [
+        "master-row-glyph/env-home/t-decide".to_owned(),
+        "master-row-glyph/env-home/t-unread".to_owned(),
+        "master-row-glyph/env-home/t-read-run".to_owned(),
+        "master-row-glyph/env-home/t-read-idle".to_owned(),
+        format!("master-custom-glyph/{ev_unread_id}"),
+        format!("master-custom-glyph/{ev_read_id}"),
+    ];
+    let dot_keys = [
+        "master-row-dot/env-home/t-decide".to_owned(),
+        "master-row-dot/env-home/t-unread".to_owned(),
+        "master-row-dot/env-home/t-read-run".to_owned(),
+        "master-row-dot/env-home/t-read-idle".to_owned(),
+        format!("master-custom-dot/{ev_unread_id}"),
+        format!("master-custom-dot/{ev_read_id}"),
+    ];
+    let hit_keys = [
+        "master-row-hit/env-home/t-decide".to_owned(),
+        "master-row-hit/env-home/t-unread".to_owned(),
+        "master-row-hit/env-home/t-read-run".to_owned(),
+        "master-row-hit/env-home/t-read-idle".to_owned(),
+        format!("master-custom-hit/{ev_unread_id}"),
+        format!("master-custom-hit/{ev_read_id}"),
+    ];
+    let title_keys = [
+        "master-row-title/env-home/t-decide".to_owned(),
+        "master-row-title/env-home/t-unread".to_owned(),
+        "master-row-title/env-home/t-read-run".to_owned(),
+        "master-row-title/env-home/t-read-idle".to_owned(),
+        format!("master-custom-title/{ev_unread_id}"),
+        format!("master-custom-title/{ev_read_id}"),
+    ];
+    let takeaway_keys = [
+        "master-row-takeaway/env-home/t-decide".to_owned(),
+        "master-row-takeaway/env-home/t-unread".to_owned(),
+        "master-row-takeaway/env-home/t-read-run".to_owned(),
+        "master-row-takeaway/env-home/t-read-idle".to_owned(),
+        format!("master-custom-takeaway/{ev_unread_id}"),
+        format!("master-custom-takeaway/{ev_read_id}"),
+    ];
+
+    let first_glyph = info(&rt, &glyph_keys[0]).rect;
+    let first_dot = info(&rt, &dot_keys[0]).rect;
+    let first_hit = info(&rt, &hit_keys[0]).rect;
+    let first_title = info(&rt, &title_keys[0]).rect;
+
+    for (idx, key) in glyph_keys.iter().enumerate() {
+        let rect = info(&rt, key).rect;
+        assert!(
+            (rect[2] - 22.0).abs() < 0.1 && (rect[3] - 22.0).abs() < 0.1,
+            "glyph {key} should be 22x22, got {rect:?}"
+        );
+        assert!(
+            (rect[0] - first_glyph[0]).abs() < 0.1,
+            "glyph {key} should align with {}: got {} vs {}",
+            glyph_keys[0],
+            rect[0],
+            first_glyph[0]
+        );
+        let dot_rect = info(&rt, &dot_keys[idx]).rect;
+        let hit_rect = info(&rt, &hit_keys[idx]).rect;
+        assert!(
+            (dot_rect[0] - first_dot[0]).abs() < 0.1
+                && (dot_rect[2] - 6.0).abs() < 0.1
+                && ((dot_rect[0] - hit_rect[0]) - 6.0).abs() < 0.1,
+            "dot gutter {} should be 6px wide, 6px from left edge, and aligned: dot={dot_rect:?} hit={hit_rect:?}",
+            dot_keys[idx]
+        );
+        assert!(
+            (hit_rect[3] - first_hit[3]).abs() < 0.1 && (hit_rect[3] - 56.0).abs() < 0.5,
+            "row {} should stay uniform 56px across Read/Unread/Decide: {hit_rect:?} vs {first_hit:?}",
+            hit_keys[idx]
+        );
+        let title_rect = info(&rt, &title_keys[idx]).rect;
+        assert!(
+            (title_rect[3] - first_title[3]).abs() < 0.5,
+            "title {} height must not shrink when read: {title_rect:?} vs {first_title:?}",
+            title_keys[idx]
+        );
+        let takeaway_rect = info(&rt, &takeaway_keys[idx]).rect;
+        assert!(
+            (takeaway_rect[0] - first_title[0]).abs() < 0.5 && takeaway_rect[1] > title_rect[1] + 14.0,
+            "preview subline {} should sit on Line 2 aligned under title axis ({}): got {takeaway_rect:?} vs title {title_rect:?}",
+            takeaway_keys[idx],
+            first_title[0]
+        );
+    }
+
+    // Marking `t-unread` read must preserve its preview subline, title height, row height, and the Y position of the row below it.
+    let unread_hit_before = info(&rt, "master-row-hit/env-home/t-unread").rect;
+    let unread_title_before = info(&rt, "master-row-title/env-home/t-unread").rect;
+    let below_y_before = info(&rt, "master-row-hit/env-home/t-read-run").rect[1];
+    rt.click("master-row-peek/env-home/t-unread");
+    settle_frames(&mut rt, 2);
+    rt.click("master-sheet-close");
+    settle_frames(&mut rt, 30);
+
+    let unread_hit_after = info(&rt, "master-row-hit/env-home/t-unread").rect;
+    let unread_title_after = info(&rt, "master-row-title/env-home/t-unread").rect;
+    let below_y_after = info(&rt, "master-row-hit/env-home/t-read-run").rect[1];
+    assert!(
+        rt.find("master-row-takeaway/env-home/t-unread").is_some()
+            && shows_text(
+                &rt,
+                "Made all top-level Hub feed row icons a consistent 22x22px."
+            ),
+        "Line 2 preview subline should remain visible (softened) once read"
+    );
+    assert!(
+        (unread_hit_before[3] - unread_hit_after[3]).abs() < 0.1,
+        "row height must not jump when marked read ({unread_hit_before:?} vs {unread_hit_after:?})"
+    );
+    assert!(
+        (unread_title_before[0] - unread_title_after[0]).abs() < 0.1
+            && (unread_title_before[3] - unread_title_after[3]).abs() < 0.5,
+        "title position & height must not shrink when marked read ({unread_title_before:?} vs {unread_title_after:?})"
+    );
+    assert!(
+        (below_y_before - below_y_after).abs() < 0.5,
+        "rows below must not shift vertically when an unread row is read ({below_y_before} vs {below_y_after})"
+    );
+}
+
+#[test]
+fn hovering_needs_you_keeps_auto_expanded_approval_open_without_bouncing() {
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut t1 = test_thread("t-appr-1", "proj-t3code", "First approval");
+    t1.status = "waiting".to_owned();
+    t1.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-a1".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: Some("2026-12-31T15:00:00Z".into()),
+    }));
+    let mut t2 = test_thread("t-appr-2", "proj-t3code", "Second approval");
+    t2.status = "waiting".to_owned();
+    t2.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-a2".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: Some("2026-12-31T15:01:00Z".into()),
+    }));
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.timelines.insert(
+        "t-appr-1".to_owned(),
+        vec![TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
+            id: "item-a1".to_owned(),
+            request_id: "req-a1".to_owned(),
+            request_kind: "command".to_owned(),
+            prompt: "/bin/zsh -lc 'cargo test --locked'".to_owned(),
+            reason: Some("Verify Hub tests".to_owned()),
+            status: "pending".to_owned(),
+            options: None,
+        }))],
+    );
+    state.timelines.insert(
+        "t-appr-2".to_owned(),
+        vec![TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
+            id: "item-a2".to_owned(),
+            request_id: "req-a2".to_owned(),
+            request_kind: "command".to_owned(),
+            prompt: "git status".to_owned(),
+            reason: None,
+            status: "pending".to_owned(),
+            options: None,
+        }))],
+    );
+
+    let key1 = "env-home/t-appr-1/req-a1";
+    let key2 = "env-home/t-appr-2/req-a2";
+    let collapse1 = format!("master-ask-collapse/{key1}");
+    let expand1 = format!("master-ask-expand/{key1}");
+    let collapse2 = format!("master-ask-collapse/{key2}");
+    let expand2 = format!("master-ask-expand/{key2}");
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert!(rt.find(&collapse1).is_some(), "first approval starts auto-expanded");
+    assert!(rt.find(&expand1).is_none());
+    assert!(rt.find(&expand2).is_some(), "second approval starts collapsed");
+    assert!(rt.find(&collapse2).is_none());
+
+    let needs_before = info(&rt, "master-needs-you-section").rect;
+    let collapse_btn = info(&rt, &collapse1).rect;
+    let lower_x = collapse_btn[0] + collapse_btn[2] * 0.5;
+    let lower_y = collapse_btn[1] + collapse_btn[3] * 0.5;
+
+    // 1. Moving the pointer into the lower half of the expanded first approval (where Hide /
+    //    approval buttons sit) must freeze Needs You WITHOUT collapsing the card or shifting height.
+    rt.pointer_move(lower_x, lower_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    assert!(
+        rt.find(&collapse1).is_some() && rt.find(&expand1).is_none(),
+        "hovering Needs You must not collapse the already-expanded first approval"
+    );
+    let needs_after = info(&rt, "master-needs-you-section").rect;
+    assert!(
+        (needs_after[3] - needs_before[3]).abs() < 0.5,
+        "hovering Needs You must not change its height (before={needs_before:?}, after={needs_after:?})"
+    );
+    // Moving slightly within that same lower region must stay stably hovered (no collapse/expand bounce).
+    rt.pointer_move(lower_x + 1.0, lower_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    assert!(rt.find(&collapse1).is_some());
+
+    // 2. Resolving the first approval while still hovered keeps the second approval collapsed so it
+    //    never auto-expands under the user's pointer. Move pointer to the top header of Needs You
+    //    so shrinking the resolved card to its 44px "Handled" placeholder keeps the pointer inside.
+    let needs_top_x = needs_after[0] + 24.0;
+    let needs_top_y = needs_after[1] + 14.0;
+    rt.pointer_move(needs_top_x, needs_top_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    rt.update(|s, _| {
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == "t-appr-1") {
+            t.status = "idle".to_owned();
+            t.pending_runtime_request = None;
+        }
+        if let Some(items) = s.timelines.get_mut("t-appr-1") {
+            items.clear();
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("master-ask-resolved/{key1}")).is_some());
+    assert!(
+        rt.find(&expand2).is_some() && rt.find(&collapse2).is_none(),
+        "newly promoted approval must stay collapsed while Needs You is hover-frozen"
+    );
+
+    // 3. Leaving Needs You clears hover-freeze and lets the newly promoted approval auto-expand.
+    rt.pointer_move(4.0, 4.0);
+    super::harness::settle(&mut rt);
+    assert!(!rt.state.master_feed.needs_you_hover_frozen);
+    assert!(rt.find(&collapse2).is_some() && rt.find(&expand2).is_none());
+
+    // 4. Re-hovering keeps the second approval expanded, and clicking Hide still collapses it.
+    let collapse2_rect = info(&rt, &collapse2).rect;
+    rt.pointer_move(
+        collapse2_rect[0] + collapse2_rect[2] * 0.5,
+        collapse2_rect[1] + collapse2_rect[3] * 0.5,
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    assert!(rt.find(&collapse2).is_some());
+    rt.click(&collapse2);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(&expand2).is_some() && rt.find(&collapse2).is_none(),
+        "explicit Hide click must still collapse an approval while hovered"
+    );
+}
+
+#[test]
+fn hovering_needs_you_does_not_collapse_docked_sheet_approval_or_expand_late_hydration() {
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+
+    // Thread 1 has a pending approval whose timeline item has not hydrated yet.
+    let mut t1 = test_thread("t-unhydrated", "proj-t3code", "Unhydrated approval");
+    t1.status = "waiting".to_owned();
+    t1.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-u1".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: Some("2026-12-31T15:00:00Z".into()),
+    }));
+    state.threads.push(t1);
+
+    // Thread 2 is a remote hydrated approval opened in the docked right-hand sheet, which renders
+    // `render_needs_you_card(..., in_sheet = true)`.
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote =
+        crate::app::other_servers::OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "Backend API".to_owned(),
+        workspace_root: "/srv/api".to_owned(),
+        ..Default::default()
+    }];
+    let mut t2 = test_thread("t-sheet-appr", "proj-remote", "Sheet approval");
+    t2.status = "waiting".to_owned();
+    t2.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-s2".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: Some("2026-12-31T15:01:00Z".into()),
+    }));
+    remote.threads = vec![t2];
+    remote.live.timelines.insert(
+        "t-sheet-appr".to_owned(),
+        vec![TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
+            id: "item-s2".to_owned(),
+            request_id: "req-s2".to_owned(),
+            request_kind: "command".to_owned(),
+            prompt: "cargo clippy --locked".to_owned(),
+            reason: None,
+            status: "pending".to_owned(),
+            options: None,
+        }))],
+    );
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let key1 = "env-home/t-unhydrated/req-u1";
+    let key2 = "env-remote/t-sheet-appr/req-s2";
+    let mut rt = sized(state, 1600.0, 900.0);
+    rt.update(|s, _| s.master_peek_thread("env-remote".to_owned(), "t-sheet-appr".to_owned()));
+    super::harness::settle(&mut rt);
+    assert!(
+        rt.find(&format!("master-ask-sheet-collapse/{key2}")).is_some(),
+        "docked sheet approval starts expanded"
+    );
+
+    // Hover Needs You on the left while t-unhydrated is not yet hydrated.
+    let needs_rect = info(&rt, "master-needs-you-section").rect;
+    rt.pointer_move(needs_rect[0] + 24.0, needs_rect[1] + 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    assert!(
+        rt.find(&format!("master-ask-sheet-collapse/{key2}")).is_some(),
+        "hovering Needs You on the left must not collapse the approval card inside the docked sheet"
+    );
+
+    // If t-unhydrated finishes hydrating while hovered, it must stay collapsed instead of expanding
+    // under the cursor, and the already-expanded remote approval stays open.
+    rt.update(|s, _| {
+        s.timelines.insert(
+            "t-unhydrated".to_owned(),
+            vec![TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
+                id: "item-u1".to_owned(),
+                request_id: "req-u1".to_owned(),
+                request_kind: "command".to_owned(),
+                prompt: "echo hydrated".to_owned(),
+                reason: None,
+                status: "pending".to_owned(),
+                options: None,
+            }))],
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(&format!("master-ask-expand/{key1}")).is_some()
+            && rt.find(&format!("master-ask-collapse/{key1}")).is_none(),
+        "late-hydrating approval must stay collapsed while Needs You is hovered"
+    );
+    assert!(
+        rt.find(&format!("master-ask-collapse/{key2}")).is_some(),
+        "already-expanded approval must stay open when an earlier card hydrates while hovered"
+    );
+}
+
+#[test]
+fn hub_new_work_surfaces_immediately_at_top_even_when_stream_hovered_filtered_or_skewed() {
+    use crate::protocol::iso8601_utc_from_epoch_ms;
+
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    // Client clock lags server clock by 90s; server-originated rows sit ahead of local time.
+    state.server_clock_offset_ms = Some(90_000);
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let server_now_ms = state.adjusted_epoch_ms();
+
+    let hub = test_thread("t-hub", "proj-t3code", "Hub");
+    state.threads.push(hub);
+    state.set_master_thread("t-hub".to_owned());
+    state.timelines.insert(
+        "t-hub".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "hub-u1".to_owned(),
+            message_id: "hub-u1".to_owned(),
+            text: "Track active work".to_owned(),
+            attachments: Vec::new(),
+            timestamp: iso8601_utc_from_epoch_ms(server_now_ms - 120_000),
+            automation: None,
+        }],
+    );
+
+    // Seed enough existing rows so `hub-scroll` overflows and can scroll down.
+    for i in 0..16 {
+        let tid = format!("t-old-{i:02}");
+        let ts_ms = server_now_ms - 5_000 - (i as i64) * 10_000;
+        let mut thr = test_thread(&tid, "proj-t3code", &format!("Existing thread {i:02}"));
+        thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(ts_ms).into());
+        thr.last_visited_at = Some(iso8601_utc_from_epoch_ms(ts_ms + 1_000).into());
+        state.threads.push(thr);
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-old-{i:02}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid,
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-old-{i:02}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: ts_ms,
+            after_master_msg_id: Some("hub-u1".to_owned()),
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    let mut rt = sized(state, 1280.0, 560.0);
+
+    // 1. Freeze row order as if pointer is resting on the Hub stream.
+    rt.update(|s, _| s.set_master_stream_hovered(true));
+    assert!(rt.state.master_feed.stream_hover_frozen);
+
+    // 2. An externally arriving running thread must surface IMMEDIATELY at the bottom (newest end,
+    //    right above the composer) even while stream is hovered, while existing frozen rows keep
+    //    their relative order even if an older row's timestamp jumps ahead.
+    rt.update(|s, _| {
+        if let Some(older) = s
+            .master_feed
+            .entries
+            .iter_mut()
+            .find(|e| e.thread_id == "t-old-02")
+        {
+            older.happened_ms = server_now_ms - 1_000;
+        }
+        let mut ext = test_thread("t-ext-live", "proj-t3code", "External new work");
+        ext.status = "running".to_owned();
+        ext.active_run_id = Some("run-ext-live".into());
+        ext.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(server_now_ms - 500).into());
+        s.apply_event(ClientEvent::ThreadUpdated(Box::new(ext)));
+    });
+    settle_frames(&mut rt, 4);
+    let targets = rt.state.master_triage_targets();
+    assert_eq!(
+        targets.last().map(|(_, t, _)| t.as_str()),
+        Some("t-ext-live"),
+        "newly arrived running work must appear immediately at the bottom even while stream is hovered; got {targets:?}"
+    );
+    let pos_old00 = targets
+        .iter()
+        .position(|(_, t, _)| t == "t-old-00")
+        .expect("t-old-00 present");
+    let pos_old02 = targets
+        .iter()
+        .position(|(_, t, _)| t == "t-old-02")
+        .expect("t-old-02 present");
+    assert!(
+        pos_old02 < pos_old00,
+        "frozen existing rows must keep their relative chronological order while hovered ({pos_old02} vs {pos_old00})"
+    );
+
+    // 3. Even when scrolled up, hovered, and filtered to a custom source (`GitHub`),
+    //    launching `+ New work` in the background must immediately unfreeze, show at the bottom
+    //    (using server-adjusted time so it beats `t-old-00` despite +90s clock skew), and scroll
+    //    `hub-scroll` back to the bottom.
+    rt.update(|s, tx| {
+        s.set_hub_from(HubFrom::Source("github".to_owned()));
+        tx.scroll_to_y(HUB_SCROLL_KEY, 0.0);
+    });
+    settle_frames(&mut rt, 24);
+    assert!(
+        rt.scroll_offset_f64(HUB_SCROLL_KEY).map_or(f64::INFINITY, |(_, y)| y) < 2.0,
+        "precondition: hub-scroll should be scrolled up to top"
+    );
+    rt.update(|s, _| s.set_master_stream_hovered(true));
+
+    let proj_id = rt.state.projects[0].id.clone();
+    let mut launched_tid = String::new();
+    rt.update(|s, tx| {
+        let draft = MasterLaunchDraft {
+            env_id: Some("env-home".to_owned()),
+            project_id: Some(proj_id.clone()),
+            no_project: false,
+            use_worktree: false,
+            base_ref: None,
+            model_selection: Some(ModelSelection::new("codex", "gpt-5.4")),
+            runtime_mode: Some("full-access".to_owned()),
+            interaction_mode: Some("default".to_owned()),
+            batch_models: Vec::new(),
+        };
+        assert!(s.launch_work_from_master(
+            draft,
+            "Fresh background work".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            tx,
+        ));
+        launched_tid = s
+            .threads
+            .iter()
+            .find(|t| t.title == "Fresh background work")
+            .expect("optimistic thread inserted")
+            .id
+            .clone();
+    });
+    settle_frames(&mut rt, 24);
+
+    assert!(
+        !rt.state.master_feed.stream_hover_frozen,
+        "background launch from Hub must unfreeze hover order"
+    );
+    assert_eq!(
+        rt.state.hub_from(),
+        HubFrom::Everything,
+        "background launch while filtered to a custom source must switch back so the new thread is visible"
+    );
+    let after_targets = rt.state.master_triage_targets();
+    assert_eq!(
+        after_targets.last().map(|(_, t, _)| t.as_str()),
+        Some(launched_tid.as_str()),
+        "newly launched work must sort at the bottom after recent server-clock rows; got {after_targets:?}"
+    );
+    assert!(
+        rt.scroll_offset_f64(HUB_SCROLL_KEY).map_or(0.0, |(_, y)| y) > 100.0
+            && !rt.state.master.away_from_newest,
+        "background launch from Hub must scroll hub-scroll back to the newest row at the bottom, got {:?}",
+        rt.scroll_offset_f64(HUB_SCROLL_KEY)
+    );
+    assert!(
+        rt.find(&format!("master-row/env-home/{launched_tid}")).is_some(),
+        "newly launched row must be rendered on screen immediately"
+    );
+}
+
+#[test]
+fn hub_pooled_server_new_work_preserves_running_status_across_pre_turn_idle_updates() {
+    use crate::protocol::iso8601_utc_from_epoch_ms;
+
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.master_feed.entries.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let (bridge_remote, rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Studio".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.live.server_clock_offset_ms = Some(60_000);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "r3".to_owned(),
+        workspace_root: "/srv/r3".to_owned(),
+        ..Default::default()
+    }];
+    let remote_now_ms = crate::app::master_feed::now_epoch_ms() + 60_000;
+    let mut existing = test_thread("r-existing", "proj-remote", "Recent remote work");
+    existing.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(remote_now_ms - 5_000).into());
+    remote.threads.push(existing);
+    state.other_servers.list_mut().push(remote);
+    state.seed_master_stream_for_env("env-remote");
+
+    let mut rt = mount_sized(state, 1280.0, 800.0);
+    let mut launched_tid = String::new();
+    rt.update(|s, tx| {
+        let draft = MasterLaunchDraft {
+            env_id: Some("env-remote".to_owned()),
+            project_id: Some("proj-remote".to_owned()),
+            no_project: false,
+            use_worktree: true,
+            base_ref: Some("origin/main".to_owned()),
+            model_selection: Some(ModelSelection::new("codex", "gpt-5.4")),
+            runtime_mode: Some("full-access".to_owned()),
+            interaction_mode: Some("default".to_owned()),
+            batch_models: Vec::new(),
+        };
+        assert!(s.launch_work_from_master(
+            draft,
+            "Remote new work".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            tx,
+        ));
+    });
+    while let Ok(cmd) = rx_remote.try_recv() {
+        if let ClientCommand::LaunchThread(req) = cmd {
+            launched_tid = req.thread_id.expect("remote launch thread id");
+        }
+    }
+    assert!(!launched_tid.is_empty());
+
+    // Immediately visible at bottom of Hub (beating `r-existing` despite +60s remote clock offset).
+    let targets = rt.state.master_triage_targets();
+    assert_eq!(
+        targets.last().map(|(e, t, _)| (e.as_str(), t.as_str())),
+        Some(("env-remote", launched_tid.as_str())),
+        "remote background launch must surface immediately at bottom; got {targets:?}"
+    );
+
+    // 1. Intermediate `idle` ThreadUpdated while `launchThread` is still in flight (worktree setup)
+    //    must keep `"starting"` and must NOT stamp a bogus `latest_run_completed_at` / Finished row.
+    let mut idle_shell = test_thread(&launched_tid, "proj-remote", "Remote new work");
+    idle_shell.status = "idle".to_owned();
+    idle_shell.latest_run_completed_at = None;
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadUpdated(Box::new(idle_shell.clone())),
+    );
+    let after_idle = rt
+        .state
+        .thread_in_env("env-remote", &launched_tid)
+        .expect("remote thread present");
+    assert_eq!(after_idle.status, "starting");
+    assert!(after_idle.latest_run_completed_at.is_none());
+    assert!(
+        rt.state
+            .is_thread_running_for_hq("env-remote", after_idle)
+    );
+
+    // 2. After `ThreadLaunched`, a second pre-turn `idle` update within the 3s grace window still
+    //    preserves `"starting"` so the Running badge does not flicker to idle/done.
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadLaunched(launched_tid.clone()),
+    );
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadUpdated(Box::new(idle_shell)),
+    );
+    let after_launched = rt
+        .state
+        .thread_in_env("env-remote", &launched_tid)
+        .expect("remote thread present");
+    assert_eq!(after_launched.status, "starting");
+    assert!(after_launched.latest_run_completed_at.is_none());
+
+    // 3. Once the server reports `"running"` and later `"completed"`, the thread transitions
+    //    cleanly to done.
+    let mut running_shell = test_thread(&launched_tid, "proj-remote", "Remote new work");
+    running_shell.status = "running".to_owned();
+    running_shell.active_run_id = Some("run-remote-1".into());
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadUpdated(Box::new(running_shell)),
+    );
+    let mut done_shell = test_thread(&launched_tid, "proj-remote", "Remote new work");
+    done_shell.status = "completed".to_owned();
+    done_shell.latest_run_id = Some("run-remote-1".into());
+    done_shell.latest_run_completed_at =
+        Some(iso8601_utc_from_epoch_ms(remote_now_ms + 5_000).into());
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadUpdated(Box::new(done_shell)),
+    );
+    let after_done = rt
+        .state
+        .thread_in_env("env-remote", &launched_tid)
+        .expect("remote thread present");
+    assert_eq!(after_done.status, "completed");
+    assert!(!rt.state.is_thread_running_for_hq("env-remote", after_done));
+}
+
+#[test]
+fn hub_row_descriptions_survive_memory_warning_lru_eviction_and_reconnect() {
+    let (mut state, rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.threads.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_520_000_000i64;
+    // 1. Seed 26 unread finished threads (exceeding BOTH the old 6-row cap and the 24-page LRU),
+    //    plus 1 Read row, 1 still-running Launched row, and 1 reconciled row not in `entries`.
+    for i in 0..26usize {
+        let tid = format!("t-unread-{i:02}");
+        let mut thr = test_thread(&tid, "proj-t3code", &format!("Task {i:02}"));
+        thr.latest_run_id = Some(format!("run-{i:02}").into());
+        thr.latest_run_completed_at = Some("2026-12-30T19:00:00Z".into());
+        thr.updated_at = "2026-12-30T19:00:00Z".to_owned();
+        if i == 25 {
+            // Visited before the latest completion so `reconcile_thread` surfaces it even with no
+            // journal entry in `master_feed.entries`.
+            thr.last_visited_at = Some("2026-12-30T18:50:00Z".into());
+        }
+        state.threads.push(thr);
+        if i < 25 {
+            state.master_feed.entries.push(MasterFeedEntry {
+                id: format!("ev-u-{i:02}"),
+                env_id: "env-home".to_owned(),
+                thread_id: tid,
+                kind: MasterFeedKind::Finished {
+                    run_id: Some(format!("run-{i:02}")),
+                    count: 1,
+                    group_id: None,
+                    group_name: None,
+                },
+                happened_ms: now_ms - (26 - i as i64) * 10_000,
+                after_master_msg_id: None,
+                disclosed_to_master: false,
+                superseded: false,
+                dismissed: false,
+            });
+        }
+        // `t-unread-25` has NO journal entry and surfaces solely via `reconcile_thread`.
+    }
+
+    let mut read_thr = test_thread("t-read-skip", "proj-t3code", "Already read");
+    read_thr.latest_run_id = Some("run-read".into());
+    read_thr.latest_run_completed_at = Some("2026-12-30T18:50:00Z".into());
+    read_thr.last_visited_at = Some("2026-12-30T18:55:00Z".into());
+    state.threads.push(read_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read-skip".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read-skip".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-read".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 5_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut running_thr = test_thread("t-running-skip", "proj-t3code", "Still working");
+    running_thr.status = "running".to_owned();
+    running_thr.active_run_id = Some("run-active".into());
+    running_thr.latest_run_id = Some("run-active".into());
+    running_thr.latest_run_started_at = Some("2026-12-30T19:01:00Z".into());
+    state.threads.push(running_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-running-skip".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-running-skip".to_owned(),
+        kind: MasterFeedKind::Launched {
+            run_id: Some("run-active".to_owned()),
+            batch_id: None,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 1_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    while rx.try_recv().is_ok() {}
+    state.prefetch_recent_master_previews();
+
+    // Collect every queued + in-flight preview by delivering each `PrefetchThreadSnapshot` as it drains.
+    let mut fetched: Vec<String> = Vec::new();
+    let mut seq = 10u64;
+    loop {
+        let mut batch = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let ClientCommand::PrefetchThreadSnapshot(tid) = cmd {
+                batch.push(tid);
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        for tid in batch {
+            fetched.push(tid.clone());
+            seq += 1;
+            let page = Arc::new(CachedThreadPage {
+                snapshot_sequence: seq,
+                items: vec![TimelineItem::AssistantMessage {
+                    id: format!("m-{tid}"),
+                    message_id: format!("m-{tid}"),
+                    text: format!("Completed summary for {tid} cleanly."),
+                    streaming: false,
+                    timestamp: "2026-12-30T19:00:00Z".to_owned(),
+                    meta: None,
+                }],
+                ..CachedThreadPage::default()
+            });
+            state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+                environment_id: "env-home".to_owned(),
+                thread_id: tid,
+                page,
+            });
+        }
+    }
+
+    assert_eq!(
+        fetched.len(),
+        27,
+        "all 26 unread rows plus the read row within the 32-row budget must prefetch"
+    );
+    assert!(
+        fetched[..26].contains(&"t-unread-25".to_owned()),
+        "reconciled row not in master_feed.entries must still prefetch in the unread pass"
+    );
+    assert_eq!(
+        fetched.last().map(String::as_str),
+        Some("t-read-skip"),
+        "Read rows must prefetch after all Unread/Decide rows so urgent rows keep priority"
+    );
+    assert!(
+        !fetched.contains(&"t-running-skip".to_owned()),
+        "running Launched rows must not prefetch or poison preview_prefetched before completion"
+    );
+    // 27 pages stored -> LRU cap of 24 evicted the oldest 3 from `cached_thread_pages`.
+    assert_eq!(state.cached_thread_pages.len(), 24);
+    assert!(
+        !state.cached_thread_pages.contains_key(&fetched[0]),
+        "oldest cached page must be LRU-evicted past 24"
+    );
+    // Yet its takeaway MUST still be preserved in `takeaway_cache`!
+    assert_eq!(
+        state
+            .master_feed
+            .cached_takeaway("env-home", &fetched[0])
+            .and_then(|c| c.assistant.as_deref()),
+        Some(format!("Completed summary for {} cleanly.", fetched[0]).as_str()),
+        "LRU-evicted thread must retain its lightweight Hub description"
+    );
+
+    // 2. Render Hub, then fire a macOS low-memory warning (`handle_memory_warning`).
+    let mut rt = sized(state, 1200.0, 900.0);
+    assert!(
+        shows_text(&rt, "Completed summary for t-unread-25 cleanly."),
+        "newest row description must render before memory warning"
+    );
+    let mut tx = rune::Tx::default();
+    let _ = rt.state.handle_memory_warning(&mut tx);
+    assert!(rt.state.cached_thread_pages.is_empty());
+    assert!(!rt.state.timelines.contains_key("t-unread-25"));
+    settle_frames(&mut rt, 1);
+    assert!(
+        shows_text(&rt, "Completed summary for t-unread-25 cleanly."),
+        "Hub row descriptions must NOT disappear after handle_memory_warning"
+    );
+
+    // 3. Simulate disconnect + same-env reconnect: cached takeaways stay visible with zero redundant
+    //    prefetches for unchanged runs, while a thread that had no takeaway yet can prefetch now.
+    let mut missing_thr = test_thread("t-after-reconnect", "proj-t3code", "Needs fetch after drop");
+    missing_thr.latest_run_id = Some("run-drop".into());
+    missing_thr.latest_run_completed_at = Some("2026-12-30T19:02:00Z".into());
+    rt.state.threads.push(missing_thr);
+    rt.state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-after-reconnect".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-after-reconnect".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-drop".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 500,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    while rx.try_recv().is_ok() {}
+    // Queue preview, then drop socket before it finishes.
+    rt.state.prefetch_recent_master_previews();
+    let mut dropped_cmds = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let ClientCommand::PrefetchThreadSnapshot(tid) = cmd {
+            dropped_cmds.push(tid);
+        }
+    }
+    assert_eq!(dropped_cmds, vec!["t-after-reconnect".to_owned()]);
+    rt.state.apply_event(ClientEvent::WsStatus(false));
+    rt.state.apply_event(ClientEvent::WsStatus(true));
+    let mut retried_after_reconnect = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let ClientCommand::PrefetchThreadSnapshot(tid) = cmd {
+            retried_after_reconnect.push(tid);
+        }
+    }
+    assert_eq!(
+        retried_after_reconnect,
+        vec!["t-after-reconnect".to_owned()],
+        "WsStatus reconnect must re-prefetch interrupted previews without re-fetching cached ones"
+    );
+    settle_frames(&mut rt, 1);
+    assert!(
+        shows_text(&rt, "Completed summary for t-unread-25 cleanly."),
+        "cached descriptions must survive disconnect/reconnect intact"
+    );
+}
+
+#[test]
+fn hub_preview_prefetch_recovers_from_failure_running_snapshot_and_stale_offscreen_timeline() {
+    let (mut state, rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.threads.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_520_000_000i64;
+    let mut thr = test_thread("t-recover", "proj-t3code", "Recovering task");
+    thr.latest_run_id = Some("run-1".into());
+    thr.latest_run_completed_at = Some("2026-12-30T19:00:00Z".into());
+    state.threads.push(thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-rec-1".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-recover".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    // 1. Thread was previously peeked while running, leaving a `[UserMessage]`-only off-screen
+    //    `timelines` entry at sequence 10 with no assistant reply yet.
+    state.timelines.insert(
+        "t-recover".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "u-1".to_owned(),
+            message_id: "u-1".to_owned(),
+            text: "Please check build".to_owned(),
+            attachments: Vec::new(),
+            timestamp: "2026-12-30T18:59:00Z".to_owned(),
+            automation: None,
+        }],
+    );
+    state.thread_sequences.insert("t-recover".to_owned(), 10);
+
+    // Must STILL prefetch because `[UserMessage]` alone has no assistant takeaway!
+    while rx.try_recv().is_ok() {}
+    state.prefetch_recent_master_previews();
+    assert!(
+        matches!(
+            rx.try_recv().ok(),
+            Some(ClientCommand::PrefetchThreadSnapshot(ref id)) if id == "t-recover"
+        ),
+        "non-empty UserMessage-only timeline must not block preview prefetch"
+    );
+
+    // 2. First prefetch fails transiently -> must retry instead of poisoning `preview_prefetched`.
+    state.apply_event(ClientEvent::ThreadPrefetchFailed("t-recover".to_owned()));
+    assert!(
+        matches!(
+            rx.try_recv().ok(),
+            Some(ClientCommand::PrefetchThreadSnapshot(ref id)) if id == "t-recover"
+        ),
+        "failed non-waiting Hub preview prefetch must retry"
+    );
+
+    // 3. Retry succeeds with sequence 15 (> 10) -> must replace stale off-screen `timelines` entry
+    //    and populate the Hub row takeaway immediately.
+    let mut run_ids_1 = HashMap::new();
+    run_ids_1.insert("a-1".to_owned(), "run-1".to_owned());
+    state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+        environment_id: "env-home".to_owned(),
+        thread_id: "t-recover".to_owned(),
+        page: Arc::new(CachedThreadPage {
+            snapshot_sequence: 15,
+            items: vec![
+                TimelineItem::UserMessage {
+                    id: "u-1".to_owned(),
+                    message_id: "u-1".to_owned(),
+                    text: "Please check build".to_owned(),
+                    attachments: Vec::new(),
+                    timestamp: "2026-12-30T18:59:00Z".to_owned(),
+                    automation: None,
+                },
+                TimelineItem::AssistantMessage {
+                    id: "a-1".to_owned(),
+                    message_id: "a-1".to_owned(),
+                    text: "Run 1 build is green.".to_owned(),
+                    streaming: false,
+                    timestamp: "2026-12-30T19:00:00Z".to_owned(),
+                    meta: None,
+                },
+            ],
+            run_ids: run_ids_1,
+            ..CachedThreadPage::default()
+        }),
+    });
+    assert_eq!(
+        state.thread_sequences.get("t-recover"),
+        Some(&10),
+        "hydrated off-screen timeline cursor must stay at 10 for gap-free incremental resume"
+    );
+    let mut rt = sized(state, 1200.0, 800.0);
+    assert!(shows_text(&rt, "Run 1 build is green."));
+
+    // 4. Hydrate run-1 into `timelines`, then finish a coalesced 2nd run (`run-2`) off-screen:
+    //    must prefetch `run-2` and display the new run's takeaway instead of stale `run-1`.
+    rt.state.timelines.insert(
+        "t-recover".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-1".to_owned(),
+            message_id: "a-1".to_owned(),
+            text: "Run 1 build is green.".to_owned(),
+            streaming: false,
+            timestamp: "2026-12-30T19:00:00Z".to_owned(),
+            meta: None,
+        }],
+    );
+    rt.state.timeline_run_ids.insert(
+        "t-recover".to_owned(),
+        HashMap::from([("a-1".to_owned(), "run-1".to_owned())]),
+    );
+    if let Some(t) = rt.state.threads.iter_mut().find(|t| t.id == "t-recover") {
+        t.latest_run_id = Some("run-2".into());
+        t.latest_run_completed_at = Some("2026-12-30T19:05:00Z".into());
+    }
+    while rx.try_recv().is_ok() {}
+    rt.state.record_master_work_news(
+        &crate::app::work_news::EnvThreadKey::new("env-home", "t-recover"),
+        crate::app::work_news::Why::Finished,
+    );
+    assert!(
+        matches!(
+            rx.try_recv().ok(),
+            Some(ClientCommand::PrefetchThreadSnapshot(ref id)) if id == "t-recover"
+        ),
+        "coalesced repeat finish must prefetch the new run's takeaway"
+    );
+
+    let mut run_ids_2 = HashMap::new();
+    run_ids_2.insert("a-2".to_owned(), "run-2".to_owned());
+    rt.state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+        environment_id: "env-home".to_owned(),
+        thread_id: "t-recover".to_owned(),
+        page: Arc::new(CachedThreadPage {
+            snapshot_sequence: 22,
+            items: vec![TimelineItem::AssistantMessage {
+                id: "a-2".to_owned(),
+                message_id: "a-2".to_owned(),
+                text: "Run 2 deployed cleanly.".to_owned(),
+                streaming: false,
+                timestamp: "2026-12-30T19:05:00Z".to_owned(),
+                meta: None,
+            }],
+            run_ids: run_ids_2,
+            ..CachedThreadPage::default()
+        }),
+    });
+    settle_frames(&mut rt, 1);
+    assert!(shows_text(&rt, "Run 2 deployed cleanly."));
+    assert!(!shows_text(&rt, "Run 1 build is green."));
+
+    // 5. Rolling back the run clears the stale cached takeaway so deleted replies never linger.
+    rt.state.timelines.insert(
+        "t-recover".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-2".to_owned(),
+            message_id: "a-2".to_owned(),
+            text: "Run 2 deployed cleanly.".to_owned(),
+            streaming: false,
+            timestamp: "2026-12-30T19:05:00Z".to_owned(),
+            meta: None,
+        }],
+    );
+    rt.state.timeline_run_ids.insert(
+        "t-recover".to_owned(),
+        HashMap::from([("a-2".to_owned(), "run-2".to_owned())]),
+    );
+    rt.state.apply_event(ClientEvent::ThreadRunRemoved {
+        thread_id: "t-recover".to_owned(),
+        run_id: "run-2".to_owned(),
+        user_message_id: None,
+    });
+    assert!(
+        rt.state
+            .master_feed
+            .cached_takeaway("env-home", "t-recover")
+            .is_none(),
+        "rollback must remove stale cached takeaway"
+    );
+}
+
+#[test]
+fn hub_dock_divider_drags_clamps_cancels_resets_and_preserves_width_across_resizes() {
+    let drag_div = |rt: &mut Runtime<AppState>, x_offset: f32, dx: f32| {
+        let r = info(rt, "hub-dock-div").rect;
+        let x = r[0] + x_offset;
+        let y = r[1] + r[3] * 0.5;
+        rt.pointer_down(x, y);
+        for step in 1..=4 {
+            let part = step as f32 / 4.0;
+            rt.pointer_move(x + dx * part, y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(x + dx, y);
+        settle_frames(rt, 10);
+    };
+
+    let (state, _sent) = hub_with_a_pr_thread();
+    let mut rt = sized(state, 1600.0, 860.0);
+    rt.click("master-row-peek/env-home/t-pr");
+    settle_frames(&mut rt, 60);
+    assert!(shows(&rt, "hub-dock-div"));
+    assert_eq!(rt.state.persisted.hub_dock_width, None);
+
+    let stage_w = info(&rt, "master-home-stage-root").rect[2];
+    let default_w = AppState::default_docked_hub_width(stage_w);
+    let layer_key = format!("master-sheet-layer/{}", rt.state.master_feed.sheet_stack[0].id);
+
+    let measure = |rt: &Runtime<AppState>| {
+        let stream = info(rt, "master-home-stream-col").rect;
+        let (sheet, _) = rt.presented(&layer_key).expect("docked sheet");
+        (stream, sheet)
+    };
+
+    // 1. Default split and resize cursor on hover (including right overhang over sheet edge).
+    let (stream0, sheet0) = measure(&rt);
+    assert!((stream0[2] - default_w).abs() < 1.0, "default stream width: {stream0:?}");
+    assert!(
+        ((stream0[0] + stream0[2] + 1.0) - sheet0[0]).abs() < 1.0,
+        "1px seam between stream ({stream0:?}) and sheet ({sheet0:?})"
+    );
+    let div0 = info(&rt, "hub-dock-div").rect;
+    assert!(div0[2] >= 7.0, "hit target must be easy to grab: {div0:?}");
+    rt.pointer_move(div0[0] + div0[2] - 1.0, div0[1] + div0[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), rune::Cursor::ResizeColumn);
+
+    // 2. Plain click on the divider without dragging does not freeze the responsive default.
+    let cx = div0[0] + div0[2] * 0.5;
+    let cy = div0[1] + div0[3] * 0.5;
+    rt.pointer_down(cx, cy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(cx, cy);
+    // Advance past the double-click interval before starting the next drag at the same point.
+    settle_frames(&mut rt, 45);
+    assert_eq!(rt.state.persisted.hub_dock_width, None);
+    assert!(!rt.state.master_feed.hub_dock_resizing);
+
+    // 3. Drag right to widen Hub stream and narrow the docked sheet in lockstep.
+    drag_div(&mut rt, div0[2] * 0.5, 160.0);
+    let expected_wide = (default_w + 160.0).round();
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(expected_wide));
+    assert!(!rt.state.master_feed.hub_dock_resizing);
+    let (stream1, sheet1) = measure(&rt);
+    assert!((stream1[2] - expected_wide).abs() < 1.0, "{stream1:?}");
+    assert!(
+        ((stream1[0] + stream1[2] + 1.0) - sheet1[0]).abs() < 1.0,
+        "seam stays flush after widen: {stream1:?} vs {sheet1:?}"
+    );
+    assert!(
+        (sheet1[2] - (stage_w - expected_wide - 1.0)).abs() < 1.0,
+        "sheet width tracks drag: {sheet1:?}"
+    );
+
+    // 4. Dragging from the right edge of the 7pt hit target works (not occluded by the sheet).
+    let div_w = info(&rt, "hub-dock-div").rect[2];
+    drag_div(&mut rt, div_w - 1.0, -60.0);
+    let expected_mid = expected_wide - 60.0;
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(expected_mid));
+    assert!((measure(&rt).0[2] - expected_mid).abs() < 1.0);
+
+    // 5. Drag far left and far right clamp to minimum Hub and minimum sheet widths.
+    drag_div(&mut rt, div_w * 0.5, -2000.0);
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(crate::app::HUB_DOCK_MIN_W));
+    assert!((measure(&rt).0[2] - crate::app::HUB_DOCK_MIN_W).abs() < 1.0);
+
+    drag_div(&mut rt, div_w * 0.5, 2000.0);
+    let max_hub_w = AppState::max_docked_hub_width(stage_w);
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(max_hub_w));
+    let (stream_max, sheet_min) = measure(&rt);
+    assert!((stream_max[2] - max_hub_w).abs() < 1.0);
+    assert!(
+        (sheet_min[2] - crate::app::HUB_DOCK_MIN_SHEET_W).abs() < 1.0,
+        "sheet must keep its minimum width: {sheet_min:?}"
+    );
+
+    // 6. Escape mid-drag cancels the resize, restores the previous width, and keeps the sheet open.
+    let r = info(&rt, "hub-dock-div").rect;
+    let sx = r[0] + r[2] * 0.5;
+    let sy = r[1] + r[3] * 0.5;
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx - 150.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.hub_dock_resizing);
+    assert!((measure(&rt).0[2] - (max_hub_w - 150.0)).abs() < 1.0);
+    press(&mut rt, Key::Escape);
+    settle_frames(&mut rt, 10);
+    assert!(!rt.state.master_feed.hub_dock_resizing);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1, "cancel drag must not close sheet");
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(max_hub_w));
+    assert!((measure(&rt).0[2] - max_hub_w).abs() < 1.0);
+
+    // 7. Double-click resets back to the responsive default width.
+    let r = info(&rt, "hub-dock-div").rect;
+    let dx = r[0] + r[2] * 0.5;
+    let dy = r[1] + r[3] * 0.5;
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    settle_frames(&mut rt, 10);
+    assert_eq!(rt.state.persisted.hub_dock_width, None);
+    assert!((measure(&rt).0[2] - default_w).abs() < 1.0);
+
+    // 8. A narrower docked window clamps visibly without losing the saved width, and dragging
+    //    starts from the visible edge rather than jumping from the unseen saved width.
+    let (mut narrow_state, _sent2) = hub_with_a_pr_thread();
+    narrow_state.sidebar.set_open(false);
+    narrow_state.persisted.hub_dock_width = Some(760.0);
+    let mut rt_narrow = sized(narrow_state, 1100.0, 860.0);
+    rt_narrow.click("master-row-peek/env-home/t-pr");
+    settle_frames(&mut rt_narrow, 60);
+    let narrow_stage_w = info(&rt_narrow, "master-home-stage-root").rect[2];
+    let narrow_max_w = AppState::max_docked_hub_width(narrow_stage_w);
+    assert!(narrow_max_w < 760.0);
+    assert_eq!(rt_narrow.state.persisted.hub_dock_width, Some(760.0));
+    assert!(
+        (info(&rt_narrow, "master-home-stream-col").rect[2] - narrow_max_w).abs() < 1.0,
+        "clamped to narrow window while keeping saved width"
+    );
+    let ndiv_w = info(&rt_narrow, "hub-dock-div").rect[2];
+    drag_div(&mut rt_narrow, ndiv_w * 0.5, -40.0);
+    assert_eq!(rt_narrow.state.persisted.hub_dock_width, Some(narrow_max_w - 40.0));
+    assert!(
+        (info(&rt_narrow, "master-home-stream-col").rect[2] - (narrow_max_w - 40.0)).abs() < 1.0
+    );
+}
+
+#[test]
+fn hub_docked_and_narrow_rows_never_overflow_card_or_bleed_under_scrollbar() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.sidebar.set_open(false);
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-core".to_owned(),
+        title: "orders-core-rs".to_owned(),
+        workspace_root: "/tmp/orders-core-rs".to_owned(),
+        ..Default::default()
+    });
+    state.projects.push(ProjectShell {
+        id: "proj-mkt".to_owned(),
+        title: "orders-market-service".to_owned(),
+        workspace_root: "/tmp/orders-market-service".to_owned(),
+        ..Default::default()
+    });
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = state.adjusted_epoch_ms();
+
+    // 1. Crowded Decide row with long title, long repo, and two alert PRs.
+    let mut decide_thr = test_thread(
+        "t-decide",
+        "proj-core",
+        "Verify quote slippage guardrails across multi-hop routes",
+    );
+    decide_thr.latest_run_completed_at = Some("2026-12-30T18:55:00Z".to_owned().into());
+    for (num, repo) in [(3094, "acme/orders-core-rs"), (3095, "acme/orders-core-rs")] {
+        decide_thr
+            .pull_requests
+            .push(crate::protocol::ThreadPullRequestLink {
+                host: "github.com".to_owned(),
+                repository: repo.to_owned(),
+                number: num,
+                url: format!("https://github.com/{repo}/pull/{num}"),
+                ..Default::default()
+            });
+    }
+    state.threads.push(decide_thr);
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/orders-core-rs".to_owned(),
+        number: 3094,
+        title: "Slippage guardrails".to_owned(),
+        url: "https://github.com/acme/orders-core-rs/pull/3094".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("failing".to_owned()),
+        ..Default::default()
+    });
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/orders-core-rs".to_owned(),
+        number: 3095,
+        title: "Multi-hop fallback".to_owned(),
+        url: "https://github.com/acme/orders-core-rs/pull/3095".to_owned(),
+        state: "open".to_owned(),
+        review_decision: Some("changes-requested".to_owned()),
+        ..Default::default()
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-decide-pr".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-decide".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/orders-core-rs".to_owned(),
+            number: 3094,
+            change: PrFlipKind::ChecksFailed,
+        },
+        happened_ms: now_ms - 120_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    // 2. Uncrowded Read row with a long repo name (must still show repo inside card bounds).
+    let mut read_thr = test_thread(
+        "t-read",
+        "proj-mkt",
+        "Audit market crawler memory baseline before release",
+    );
+    read_thr.latest_run_completed_at = Some("2026-12-30T18:57:00Z".to_owned().into());
+    read_thr.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    state.threads.push(read_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-read".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    // 3. Running thread peeked into the docked sheet on the right (`hub_w = 420pt` at 1080px).
+    let mut run_thr = test_thread("t-run", "proj-core", "Benchmark quote latency");
+    run_thr.status = "running".to_owned();
+    run_thr.active_run_id = Some("run-live".to_owned().into());
+    run_thr.latest_run_started_at = Some("2026-12-30T18:57:00Z".to_owned().into());
+    run_thr.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    state.threads.push(run_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-run".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-run".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-prev".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 180_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    // 4. Custom event row with live thread, URL, long source, repo, badge, and PR target.
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            source: Some("github-actions".to_owned()),
+            repo: Some("orders-perps-service".to_owned()),
+            pr: Some(4012),
+            badge: Some("Deploy failed".to_owned()),
+            thread_id: Some("t-read".to_owned()),
+            env_id: Some("env-home".to_owned()),
+            url: Some("https://github.com/acme/orders-perps-service/pull/4012".to_owned()),
+            happened_ms: Some(now_ms - 90_000),
+            summary: Some("Canary rollback triggered after p99 spike.".to_owned()),
+            ..hub_event(
+                "ci:4012",
+                "Canary health check failed on release candidate",
+                CustomEventLevel::Unread,
+            )
+        }],
+        None,
+    );
+    let custom_id = event_id(&state, "ci:4012");
+
+    // Open `t-run` so the Hub stream docks at default 420pt (`feed_w = 388pt`).
+    state.master_peek_thread("env-home".to_owned(), "t-run".to_owned());
+    let mut rt = sized(state, 1080.0, 860.0);
+    settle_frames(&mut rt, 10);
+    assert!(shows(&rt, "hub-dock-div"), "1080px collapsed-sidebar Hub must dock the sheet");
+
+    let assert_row_children_within_bounds = |rt: &Runtime<AppState>, hit_key: &str, label: &str| {
+        let hit = info(rt, hit_key).rect;
+        let dock_div = info(rt, "hub-dock-div").rect;
+        assert!(
+            hit[0] + hit[2] <= dock_div[0] - 12.0,
+            "{label}: row card {hit:?} must sit inside the scroll gutter left of hub-dock-div {dock_div:?}"
+        );
+        for el in rt.elements() {
+            let cy = el.rect[1] + el.rect[3] * 0.5;
+            if el.rect[2] > 0.0
+                && el.rect[3] > 0.0
+                && el.rect[3] <= hit[3] + 1.0
+                && el.rect[1] >= hit[1] - 0.5
+                && el.rect[1] + el.rect[3] <= hit[1] + hit[3] + 0.5
+                && cy >= hit[1] + 1.0
+                && cy <= hit[1] + hit[3] - 1.0
+                && el.rect[0] >= hit[0] - 0.5
+                && el.rect[0] < dock_div[0]
+            {
+                assert!(
+                    el.rect[0] + el.rect[2] <= hit[0] + hit[2] + 0.5,
+                    "{label}: child {:?} ({:?}, text={:?}) overflows row card {:?}",
+                    el.key,
+                    el.rect,
+                    el.text,
+                    hit
+                );
+            }
+        }
+    };
+
+    // At rest in default docked mode (420pt):
+    // - Crowded Decide row collapses to 1 PR pill, sheds repo, keeps title legible, and keeps
+    //   both Line 1 and Line 2 strictly inside `master-row-hit`.
+    assert!(rt.find("master-row-pr/env-home/t-decide/3094").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-decide/3095").is_none());
+    assert!(rt.find("master-row-cta/env-home/t-decide").is_some());
+    assert!(info(&rt, "master-row-title/env-home/t-decide").rect[2] > 40.0);
+    assert_row_children_within_bounds(&rt, "master-row-hit/env-home/t-decide", "docked decide rest");
+    assert_row_children_within_bounds(&rt, "master-row-hit/env-home/t-read", "docked read rest");
+    assert_row_children_within_bounds(&rt, "master-row-hit/env-home/t-run", "docked running rest");
+    assert_row_children_within_bounds(
+        &rt,
+        &format!("master-custom-hit/{custom_id}"),
+        "docked custom rest",
+    );
+    assert!(
+        shows_text(&rt, "orders-market-service"),
+        "uncrowded Read row must still display its repo name"
+    );
+
+    // Hover the Decide thread row in docked mode: Line 2 hover dock replaces the CTA so nothing
+    // overflows past the card or under the scrollbar, while Line 1 metadata stays intact.
+    let decide_hit = info(&rt, "master-row-hit/env-home/t-decide").rect;
+    rt.pointer_move(decide_hit[0] + 40.0, decide_hit[1] + decide_hit[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-row-dock/env-home/t-decide").is_some());
+    assert!(rt.find("master-row-cta/env-home/t-decide").is_none());
+    assert!(rt.find("master-row-meta/env-home/t-decide").is_some());
+    assert_row_children_within_bounds(&rt, "master-row-hit/env-home/t-decide", "docked decide hover");
+
+    // Hover the custom event row in docked mode: compact hover dock fits cleanly on Line 2.
+    let custom_hit = info(&rt, &format!("master-custom-hit/{custom_id}")).rect;
+    rt.pointer_move(custom_hit[0] + 40.0, custom_hit[1] + custom_hit[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    assert!(rt.find(&format!("master-custom-dock/{custom_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-meta/{custom_id}")).is_some());
+    assert_row_children_within_bounds(
+        &rt,
+        &format!("master-custom-hit/{custom_id}"),
+        "docked custom hover",
+    );
+
+    // Dragged to minimum docked width (`HUB_DOCK_MIN_W = 320pt`, `feed_w = 288pt`):
+    // icon-only compact hover controls and Line 1 pills still fit strictly inside the card.
+    rt.state.persisted.hub_dock_width = Some(crate::app::HUB_DOCK_MIN_W);
+    settle_frames(&mut rt, 60);
+    let min_stream = info(&rt, "master-stream/hub-scroll").rect;
+    assert!(
+        min_stream[2] <= crate::app::HUB_DOCK_MIN_W - 32.0 + 0.5,
+        "min-docked stream container must settle to 288pt without expanding: {min_stream:?}"
+    );
+
+    let min_decide = info(&rt, "master-row-hit/env-home/t-decide").rect;
+    rt.pointer_move(min_decide[0] + 40.0, min_decide[1] + min_decide[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-row-dock/env-home/t-decide").is_some());
+    assert!(rt.find("master-row-settle/env-home/t-decide").is_some());
+    assert_row_children_within_bounds(
+        &rt,
+        "master-row-hit/env-home/t-decide",
+        "min-docked 320pt decide hover",
+    );
+
+    let min_custom = info(&rt, &format!("master-custom-hit/{custom_id}")).rect;
+    rt.pointer_move(min_custom[0] + 40.0, min_custom[1] + min_custom[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    assert!(rt.find(&format!("master-custom-dock/{custom_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-resolve/{custom_id}")).is_some());
+    assert_row_children_within_bounds(
+        &rt,
+        &format!("master-custom-hit/{custom_id}"),
+        "min-docked 320pt custom hover",
+    );
+}
+
+#[test]
+fn hub_decide_rows_mark_read_on_view_keep_pills_and_clear_read_protection() {
+    use crate::client::ClientCommand;
+    use crate::hub_events::{CustomEventInput, CustomEventLevel};
+    use crate::protocol::{
+        PullRequestEntry, ThreadChange, ThreadPullRequestLink, TimelineItem, epoch_ms_now,
+        iso8601_utc_from_epoch_ms,
+    };
+
+    let has_unread_dot_pip = |rt: &Runtime<AppState>, gutter_key: &str| -> bool {
+        let gutter = info(rt, gutter_key).rect;
+        rt.elements().into_iter().any(|e| {
+            e.key.as_deref() != Some(gutter_key)
+                && e.rect[0] >= gutter[0] - 0.5
+                && e.rect[0] + e.rect[2] <= gutter[0] + gutter[2] + 0.5
+                && e.rect[1] >= gutter[1] - 0.5
+                && e.rect[1] + e.rect[3] <= gutter[1] + gutter[3] + 0.5
+                && (4.0..=8.0).contains(&e.rect[2])
+                && (4.0..=8.0).contains(&e.rect[3])
+        })
+    };
+
+    let (mut state, _rx) = live();
+    let now_ms = epoch_ms_now();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.threads.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-core".to_owned(),
+        title: "orders-core-rs".to_owned(),
+        workspace_root: "/tmp/orders-core-rs".to_owned(),
+        ..Default::default()
+    });
+
+    // 1. Thread with PR #4087 (changes requested) and PR #4082 (ready).
+    let mut t_pr = test_thread("t-pr", "proj-core", "Order router refactor");
+    t_pr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 3_600_000).into());
+    t_pr.pull_requests = vec![
+        ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/orders-core-rs".to_owned(),
+            number: 4087,
+            url: "https://github.com/acme/orders-core-rs/pull/4087".to_owned(),
+            ..Default::default()
+        },
+        ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/orders-core-rs".to_owned(),
+            number: 4082,
+            url: "https://github.com/acme/orders-core-rs/pull/4082".to_owned(),
+            ..Default::default()
+        },
+    ];
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/orders-core-rs".to_owned(),
+        number: 4087,
+        title: "Fix hop rounding".to_owned(),
+        url: "https://github.com/acme/orders-core-rs/pull/4087".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("passing".to_owned()),
+        review_decision: Some("changes-requested".to_owned()),
+        mergeability: "mergeable".to_owned(),
+        ..Default::default()
+    });
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/orders-core-rs".to_owned(),
+        number: 4082,
+        title: "Add route cache".to_owned(),
+        url: "https://github.com/acme/orders-core-rs/pull/4082".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("passing".to_owned()),
+        review_decision: Some("approved".to_owned()),
+        mergeability: "mergeable".to_owned(),
+        ..Default::default()
+    });
+    state.timelines.insert(
+        "t-pr".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-pr".to_owned(),
+            message_id: "a-pr".to_owned(),
+            text: "Updated router math and pushed PR #4087.".to_owned(),
+            streaming: false,
+            timestamp: iso8601_utc_from_epoch_ms(now_ms - 3_600_000),
+            meta: None,
+        }],
+    );
+
+    // 2. Ordinary unread thread to test scoped `Clear read` leaves viewed Decide rows alone.
+    let mut t_plain = test_thread("t-plain", "proj-core", "Clean up logs");
+    t_plain.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_800_000).into());
+
+    // 3. Previously visited thread that later failed (needs_attention -> Failed Decide).
+    let mut t_fail = test_thread("t-fail", "proj-core", "Nightly indexer");
+    t_fail.status = "failed".to_owned();
+    t_fail.last_error = Some("OOM killed".into());
+    t_fail.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 7_200_000).into());
+    t_fail.updated_at = iso8601_utc_from_epoch_ms(now_ms - 900_000);
+
+    // 4. Thread with actionable plan ready.
+    let mut t_plan = test_thread("t-plan", "proj-core", "Shard snapshot storage");
+    t_plan.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 600_000).into());
+    t_plan.has_actionable_proposed_plan = Some(true);
+
+    state.threads.extend([t_pr, t_plain, t_fail, t_plan]);
+
+    // 5. Remote pooled server Decide thread.
+    let (remote_bridge, remote_rx) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-vps".to_owned(), "VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.tracks_visits = true;
+    remote.auth.authenticated = true;
+    remote.auth.scopes = Some(vec!["orchestration:operate".to_owned()]);
+    remote.bridge = Some(remote_bridge);
+    let mut r_pr = test_thread("r-pr", "proj-rem", "Remote PR changes");
+    r_pr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_200_000).into());
+    r_pr.pull_requests = vec![ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/remote-svc".to_owned(),
+        number: 99,
+        url: "https://github.com/acme/remote-svc/pull/99".to_owned(),
+        ..Default::default()
+    }];
+    remote.live.pull_requests.push(PullRequestEntry {
+        repository: "acme/remote-svc".to_owned(),
+        number: 99,
+        title: "Remote fix".to_owned(),
+        url: "https://github.com/acme/remote-svc/pull/99".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("passing".to_owned()),
+        review_decision: Some("changes-requested".to_owned()),
+        mergeability: "mergeable".to_owned(),
+        ..Default::default()
+    });
+    remote.threads.push(r_pr);
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-vps".to_owned(),
+        label: "VPS".to_owned(),
+        base_url: "http://env-vps.example.test".to_owned(),
+        bearer_token: "token-vps".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    state.master_feed.entries.extend([
+        MasterFeedEntry {
+            id: "ev-pr-4087".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-pr".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/orders-core-rs".to_owned(),
+                number: 4087,
+                change: PrFlipKind::ChangesRequested,
+            },
+            happened_ms: now_ms - 3_500_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+        MasterFeedEntry {
+            id: "ev-plain".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-plain".to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some("run-plain".to_owned()),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms - 1_800_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+        MasterFeedEntry {
+            id: "ev-fail".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-fail".to_owned(),
+            kind: MasterFeedKind::Failed {
+                run_id: Some("run-fail".to_owned()),
+            },
+            happened_ms: now_ms - 900_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+        MasterFeedEntry {
+            id: "ev-plan".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-plan".to_owned(),
+            kind: MasterFeedKind::PlanReady {
+                run_id: Some("run-plan".to_owned()),
+            },
+            happened_ms: now_ms - 600_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+        MasterFeedEntry {
+            id: "ev-rem-99".to_owned(),
+            env_id: "env-vps".to_owned(),
+            thread_id: "r-pr".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/remote-svc".to_owned(),
+                number: 99,
+                change: PrFlipKind::ChangesRequested,
+            },
+            happened_ms: now_ms - 1_100_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+    ]);
+
+    // 6. Custom Decide event in `Needs you`.
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            key: Some("gh:decide-501".to_owned()),
+            level: CustomEventLevel::Decide,
+            source: Some("github".to_owned()),
+            title: Some("PR #501: CI failed".to_owned()),
+            summary: Some("clippy failed on linux".to_owned()),
+            badge: Some("CI failed".to_owned()),
+            repo: Some("acme/orders-core-rs".to_owned()),
+            pr: Some(501),
+            happened_ms: Some(now_ms - 300_000),
+            ..Default::default()
+        }],
+        None,
+    );
+    let custom_decide_id = event_id(&state, "gh:decide-501");
+
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = sized(state, 1440.0, 900.0);
+
+    // Before viewing: all Decide rows show unread dots and CTAs.
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-home/t-pr"));
+    assert!(rt.find("master-row-cta/env-home/t-pr").is_some());
+    assert!(rt.find("master-row-takeaway/env-home/t-pr").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-pr/4087").is_some());
+    assert!(rt.find("master-row-pr-ready/env-home/t-pr").is_some());
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-home/t-fail"));
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-home/t-plan"));
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-vps/r-pr"));
+    assert!(has_unread_dot_pip(
+        &rt,
+        &format!("master-custom-dot/{custom_decide_id}")
+    ));
+    assert!(rt.find(&format!("master-custom-cta/{custom_decide_id}")).is_some());
+    assert_eq!(rt.state.master_feed.unread_decide_custom_count(), 1);
+    let needs_before = rt.state.hub_needs_count();
+
+    // Peek `t-pr`: immediately marks it read while peeked AND after closing the sheet,
+    // clearing the dot and Open #4087 CTA while keeping the calmed preview subline, PR pills & Clear-read protection.
+    rt.click("master-row-hit/env-home/t-pr");
+    settle_frames(&mut rt, 30);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-pr")));
+    assert!(!has_unread_dot_pip(&rt, "master-row-dot/env-home/t-pr"));
+    assert!(rt.find("master-row-cta/env-home/t-pr").is_none());
+    assert!(rt.find("master-row-takeaway/env-home/t-pr").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-pr/4087").is_some());
+    assert!(rt.find("master-row-pr-ready/env-home/t-pr").is_some());
+
+    // Even in the narrow docked stream beside the open sheet, an unread Decide row (`r-pr`)
+    // must keep Line 1 left clean of Line 1 metadata and Line 2 preview clear of its `Open #99` CTA.
+    let rem_peek = info(&rt, "master-row-peek/env-vps/r-pr").rect;
+    let rem_meta = info(&rt, "master-row-meta/env-vps/r-pr").rect;
+    let rem_takeaway = info(&rt, "master-row-takeaway/env-vps/r-pr").rect;
+    let rem_cta = info(&rt, "master-row-cta/env-vps/r-pr").rect;
+    assert!(
+        rem_peek[0] + rem_peek[2] <= rem_meta[0] + 0.5,
+        "left region {rem_peek:?} must not overlap metadata {rem_meta:?} in docked view"
+    );
+    assert!(
+        rem_takeaway[0] + rem_takeaway[2] <= rem_cta[0] + 0.5,
+        "line 2 takeaway {rem_takeaway:?} must not overlap CTA {rem_cta:?} in docked view"
+    );
+
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 30);
+    let pr_row = rt
+        .state
+        .project_hq_stream()
+        .bands
+        .into_iter()
+        .flat_map(|b| b.rows)
+        .find(|r| r.thread_id == "t-pr")
+        .expect("t-pr row");
+    assert_eq!(pr_row.level, HqRowLevel::Read);
+    assert_eq!(pr_row.decide_reason, Some(HqDecideReason::ChangesRequested));
+    assert!(
+        rt.find("master-clear-read/tail").is_none(),
+        "viewed Decide row must stay protected from Clear read"
+    );
+
+    // Peek `t-plain`, `t-fail`, and `t-plan`: all mark read visually, while `Clear read` only clears `t-plain`.
+    for tid in ["t-plain", "t-fail", "t-plan"] {
+        rt.click(&format!("master-row-hit/env-home/{tid}"));
+        settle_frames(&mut rt, 2);
+        rt.state.close_all_master_sheets();
+        settle_frames(&mut rt, 30);
+        assert!(
+            !has_unread_dot_pip(&rt, &format!("master-row-dot/env-home/{tid}")),
+            "{tid} must clear unread dot once viewed"
+        );
+    }
+    assert!(rt.find("master-row-cta/env-home/t-fail").is_none());
+    assert!(rt.find("master-event-impl/env-home/t-plan").is_none());
+    assert!(rt.find("master-clear-read/tail").is_some());
+    rt.click("master-clear-read/tail");
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-row/env-home/t-plain").is_none());
+    assert!(
+        rt.find("master-row/env-home/t-pr").is_some()
+            && rt.find("master-row/env-home/t-fail").is_some()
+            && rt.find("master-row/env-home/t-plan").is_some(),
+        "Clear read must preserve viewed Decide rows (PR alert, Failed, Plan ready)"
+    );
+
+    // A brand-new PR alert after the last visit pops `t-pr` back to unread Decide with dot & Open CTA,
+    // and clicking `Open #4087` marks it read again without needing to peek the thread separately.
+    let later_ms = epoch_ms_now() + 5_000;
+    rt.update(|s, _| {
+        s.pull_requests
+            .iter_mut()
+            .find(|p| p.number == 4087)
+            .expect("PR #4087")
+            .checks_state = Some("failing".to_owned());
+        s.master_feed.entries.push(MasterFeedEntry {
+            id: "ev-pr-4087-ci".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-pr".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/orders-core-rs".to_owned(),
+                number: 4087,
+                change: PrFlipKind::ChecksFailed,
+            },
+            happened_ms: later_ms,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+        s.master_feed.bump();
+    });
+    settle_frames(&mut rt, 2);
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-home/t-pr"));
+    assert!(rt.find("master-row-cta/env-home/t-pr").is_some());
+
+    rt.click("master-row-cta/env-home/t-pr");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/orders-core-rs#4087"))
+    );
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 30);
+    assert!(
+        !has_unread_dot_pip(&rt, "master-row-dot/env-home/t-pr"),
+        "opening PR via Open #4087 CTA must clear the Decide unread dot"
+    );
+    assert!(rt.find("master-row-cta/env-home/t-pr").is_none());
+
+    // Remote pooled server Decide thread: clicking its PR pill marks it read and syncs Visit remotely.
+    rt.click("master-row-pr/env-vps/r-pr/99");
+    settle_frames(&mut rt, 2);
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 30);
+    assert!(!has_unread_dot_pip(&rt, "master-row-dot/env-vps/r-pr"));
+    assert!(rt.find("master-row-cta/env-vps/r-pr").is_none());
+    let sent_remote: Vec<ClientCommand> = remote_rx.try_iter().collect();
+    assert!(
+        sent_remote.iter().any(|c| matches!(
+            c,
+            ClientCommand::ChangeThread {
+                thread_id,
+                change: ThreadChange::Visit { .. },
+                ..
+            } if thread_id == "r-pr"
+        )),
+        "opening remote Decide PR pill must sync Visit to remote server"
+    );
+
+    // Custom Decide event in `Needs you`: clicking it clears its unread dot & CTA while keeping it
+    // in `Needs you` (and preserving `hub_needs_count()` and its PR pill) until resolved.
+    rt.click(&format!("master-custom-hit/{custom_decide_id}"));
+    settle_frames(&mut rt, 2);
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 30);
+    assert_eq!(rt.state.master_feed.unread_decide_custom_count(), 1);
+    assert_eq!(rt.state.hub_needs_count(), needs_before);
+    assert!(rt.find(&format!("master-custom-row/{custom_decide_id}")).is_some());
+    assert!(!has_unread_dot_pip(
+        &rt,
+        &format!("master-custom-dot/{custom_decide_id}")
+    ));
+    assert!(rt.find(&format!("master-custom-cta/{custom_decide_id}")).is_none());
+    assert!(rt.find(&format!("master-custom-pr/{custom_decide_id}")).is_some());
+
+    // Re-pushing a Decide update on the same key resurfaces its unread dot & CTA.
+    rt.update(|s, _| {
+        s.push_hub_custom_events(
+            vec![CustomEventInput {
+                key: Some("gh:decide-501".to_owned()),
+                level: CustomEventLevel::Decide,
+                source: Some("github".to_owned()),
+                title: Some("PR #501: CI failed again".to_owned()),
+                summary: Some("tests failed on macos".to_owned()),
+                badge: Some("CI failed".to_owned()),
+                repo: Some("acme/orders-core-rs".to_owned()),
+                pr: Some(501),
+                happened_ms: Some(later_ms + 1_000),
+                ..Default::default()
+            }],
+            None,
+        );
+    });
+    settle_frames(&mut rt, 2);
+    assert!(has_unread_dot_pip(
+        &rt,
+        &format!("master-custom-dot/{custom_decide_id}")
+    ));
+    assert!(rt.find(&format!("master-custom-cta/{custom_decide_id}")).is_some());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_mark_unread_via_context_menu_sheet_header_and_shortcuts() {
+    let (mut state, rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.switch_tab(WorkspaceTab::Master);
+    state.sidebar.set_open(false);
+
+    let now_ms = crate::app::master_feed::now_epoch_ms();
+    state.projects.push(ProjectShell {
+        id: "proj-r3".to_owned(),
+        title: "r3".to_owned(),
+        workspace_root: "/repo/r3".to_owned(),
+        ..Default::default()
+    });
+
+    let mut read_thr = test_thread("t-read", "proj-r3", "Audit quote routing latency");
+    read_thr.latest_run_completed_at = Some("2026-12-30T18:57:00Z".to_owned().into());
+    read_thr.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    let mut run_thr = test_thread("t-run", "proj-r3", "Settle threads in filtered feed");
+    run_thr.status = "running".to_owned();
+    run_thr.active_run_id = Some("run-live".to_owned().into());
+    run_thr.latest_run_started_at = Some("2026-12-30T18:57:30Z".to_owned().into());
+    run_thr.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    state.threads.push(read_thr);
+    state.threads.push(run_thr);
+
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-read".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-run".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-run".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-prev".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 120_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            source: Some("deploy".to_owned()),
+            summary: Some("All healthchecks green".to_owned()),
+            happened_ms: Some(now_ms - 30_000),
+            ..hub_event(
+                "deploy:staging",
+                "Staging deploy succeeded",
+                CustomEventLevel::Unread,
+            )
+        }],
+        None,
+    );
+    let custom_id = state
+        .master_feed
+        .custom_events
+        .iter()
+        .find(|e| e.key.as_deref() == Some("deploy:staging"))
+        .unwrap()
+        .id
+        .clone();
+
+    let drain_changes = |rx: &std::sync::mpsc::Receiver<ClientCommand>| {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let ClientCommand::ChangeThread {
+                command_id,
+                thread_id,
+                change,
+            } = cmd
+            {
+                out.push((command_id, thread_id, change));
+            }
+        }
+        out
+    };
+    let row_level = |s: &AppState, env: &str, tid: &str| {
+        s.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|b| b.rows)
+            .find(|r| r.env_id == env && r.thread_id == tid)
+            .map(|r| r.level)
+    };
+    let custom_level = |s: &AppState, id: &str| {
+        s.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|b| b.custom_events)
+            .find(|r| r.id == id)
+            .map(|r| r.level)
+    };
+
+    let mut rt = sized(state, 1280.0, 820.0);
+    settle_frames(&mut rt, 6);
+    let _ = drain_changes(&rx_home);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Read));
+
+    // 1. Right-click context menu on a Read Hub thread row marks it unread, then read.
+    super::harness::right_click(&mut rt, "master-row-hit/env-home/t-read");
+    assert_eq!(
+        rt.state.master_feed.context_menu_target,
+        Some(("env-home".to_owned(), "t-read".to_owned()))
+    );
+    let menu = rt.popup_menu().expect("Hub thread context menu");
+    let mark_item = menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread item on Hub thread context menu");
+    assert_eq!(mark_item.title, "Mark unread");
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    assert!(rt.state.master_feed.context_menu_target.is_none());
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, "t-read");
+    assert_eq!(changes[0].2, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Unread));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked thread unread"));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    super::harness::right_click(&mut rt, "master-row-hit/env-home/t-read");
+    let menu = rt.popup_menu().expect("Hub thread context menu while unread");
+    let mark_item = menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-read item on Hub thread context menu");
+    assert_eq!(mark_item.title, "Mark read");
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(
+        changes[0].2,
+        crate::protocol::ThreadChange::Visit { opened: false, .. }
+    ));
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Read));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked thread read"));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // Running already-read thread must NOT expose Mark unread in context menu.
+    super::harness::right_click(&mut rt, "master-row-hit/env-home/t-run");
+    let run_menu = rt.popup_menu().expect("Hub running thread context menu");
+    assert!(
+        run_menu.entries().iter().all(|e| !matches!(
+            e,
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread"
+        )),
+        "busy read thread must not offer Mark unread"
+    );
+    super::harness::dismiss_popup(&mut rt);
+
+    // 2. Peek thread into Hub sheet: header button `master-sheet-unread` toggles unread/read
+    //    in place without closing the sheet, and flips the docked Hub row immediately.
+    rt.click("master-row-hit/env-home/t-read");
+    settle_frames(&mut rt, 10);
+    let _ = drain_changes(&rx_home);
+    assert!(rt.find("master-sheet-unread").is_some());
+    assert!(shows_text(&rt, "Mark unread"));
+
+    rt.click("master-sheet-unread");
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].2, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Unread));
+    assert!(!rt.state.master_feed.sheet_stack.is_empty(), "sheet stays open");
+    assert!(shows_text(&rt, "Mark read"));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // 3. Keyboard shortcut `⇧⌘U` works on Hub even while the sheet's composer is focused,
+    //    ignores key repeat, and stays in sync with Command Palette.
+    rt.update(|s, tx| {
+        s.composer.focused = true;
+        tx.focus("composer-input", false);
+    });
+    settle_frames(&mut rt, 2);
+    let cmd_shift_u = super::harness::key_ev(rune::Key::Command('u'), true, true, false);
+    rt.repeat_key(cmd_shift_u.clone());
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        row_level(&rt.state, "env-home", "t-read"),
+        Some(HqRowLevel::Unread),
+        "repeat ⇧⌘U must not toggle"
+    );
+
+    let item = rt
+        .state
+        .palette_items()
+        .into_iter()
+        .find(|it| it.id == "cmd-mark-unread")
+        .expect("Hub palette mark-unread item while unread");
+    assert_eq!(item.title, "Mark thread read");
+    assert_eq!(item.shortcut, Some("⇧⌘U"));
+
+    rt.key(cmd_shift_u.clone());
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(
+        changes[0].2,
+        crate::protocol::ThreadChange::Visit { .. }
+    ));
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Read));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // Single-key `u` works on an open sheet when text input is not focused.
+    rt.update(|s, tx| {
+        s.composer.focused = false;
+        s.master.input.focused = false;
+        tx.blur();
+    });
+    settle_frames(&mut rt, 2);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("u".into())));
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].2, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Unread));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // Peeking the running read thread hides `master-sheet-unread`.
+    rt.click("master-row-hit/env-home/t-run");
+    settle_frames(&mut rt, 6);
+    let _ = drain_changes(&rx_home);
+    assert!(rt.find("master-sheet-unread").is_none());
+
+    // 4. Base-stream keyboard triage: close sheet without re-focusing composer, focus `t-read`,
+    //    verify `u` & `⇧⌘U` & menu hint.
+    rt.update(|s, tx| {
+        s.clear_master_sheets_without_focus();
+        s.pending_focus_key = None;
+        s.composer.focused = false;
+        s.master.input.focused = false;
+        s.master_feed.focused_row_key = Some(("env-home".to_owned(), "t-read".to_owned()));
+        s.master_feed.bump();
+        tx.blur();
+    });
+    settle_frames(&mut rt, 4);
+
+    super::harness::right_click(&mut rt, "master-row-hit/env-home/t-read");
+    let focused_menu = rt.popup_menu().expect("focused Hub row menu");
+    let focused_mark = focused_menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread entry on focused Hub row");
+    assert_eq!(focused_mark.title, "Mark read");
+    assert_eq!(focused_mark.key_equivalent, "mod+shift+u".parse().ok());
+    super::harness::dismiss_popup(&mut rt);
+
+    rt.key(rune::KeyEvent::from(rune::Key::Text("u".into())));
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(
+        changes[0].2,
+        crate::protocol::ThreadChange::Visit { .. }
+    ));
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Read));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    rt.key(cmd_shift_u.clone());
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].2, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Unread));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // 5. Custom Hub event row: right-click context menu, `u` / `⇧⌘U`, and `hub-event-unread` button.
+    let custom_hit = format!("master-custom-hit/{custom_id}");
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Unread));
+    super::harness::right_click(&mut rt, &custom_hit);
+    let ev_menu = rt.popup_menu().expect("custom event context menu");
+    let ev_mark = ev_menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread entry on custom event menu");
+    assert_eq!(ev_mark.title, "Mark read");
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Read));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked event read"));
+
+    super::harness::right_click(&mut rt, &custom_hit);
+    let ev_menu2 = rt.popup_menu().expect("custom event context menu while read");
+    let ev_mark2 = ev_menu2
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread entry on read custom event menu");
+    assert_eq!(ev_mark2.title, "Mark unread");
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Unread));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked event unread"));
+
+    // Open custom event sheet (marks it read), then click `hub-event-unread` to mark it unread again.
+    rt.click(&custom_hit);
+    settle_frames(&mut rt, 6);
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Read));
+    assert!(rt.find("hub-event-unread").is_some());
+    rt.click("hub-event-unread");
+    settle_frames(&mut rt, 4);
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Unread));
+
+    // `⇧⌘U` while custom event sheet is open toggles it back to read.
+    rt.key(cmd_shift_u);
+    settle_frames(&mut rt, 4);
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Read));
+}
+
+#[test]
+fn hub_mark_unread_remote_server_thread_via_context_menu_sheet_and_shortcut() {
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.switch_tab(WorkspaceTab::Master);
+    state.sidebar.set_open(false);
+
+    let (bridge_remote, rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.tracks_visits = true;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "acme-api".to_owned(),
+        workspace_root: "/srv/acme-api".to_owned(),
+        ..Default::default()
+    }];
+    let mut r_done = test_thread("r-done", "proj-remote", "Check live prod versions");
+    r_done.latest_run_completed_at = Some("2026-12-30T18:57:00Z".to_owned().into());
+    r_done.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    remote.threads = vec![r_done];
+    remote.mark_way_synced();
+    state
+        .persisted
+        .saved_environments
+        .push(crate::storage::SavedEnvironment {
+            id: "env-remote".to_owned(),
+            label: "Prod VPS".to_owned(),
+            base_url: "http://env-remote.example.test".to_owned(),
+            bearer_token: "token-remote".to_owned(),
+            managed_local: false,
+            paired_over_https: false,
+        });
+    state.other_servers.list_mut().push(remote);
+
+    let now_ms = crate::app::master_feed::now_epoch_ms();
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-remote-done".to_owned(),
+        env_id: "env-remote".to_owned(),
+        thread_id: "r-done".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-r1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 45_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let drain_remote = |rx: &std::sync::mpsc::Receiver<ClientCommand>| {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let ClientCommand::ChangeThread {
+                thread_id, change, ..
+            } = cmd
+            {
+                out.push((thread_id, change));
+            }
+        }
+        out
+    };
+    let row_level = |s: &AppState| {
+        s.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|b| b.rows)
+            .find(|r| r.env_id == "env-remote" && r.thread_id == "r-done")
+            .map(|r| r.level)
+    };
+
+    let mut rt = sized(state, 1280.0, 820.0);
+    settle_frames(&mut rt, 6);
+    let _ = drain_remote(&rx_remote);
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Read));
+
+    // 1. Right-click remote thread row in Hub -> Mark unread sends `ThreadChange::MarkUnread`.
+    super::harness::right_click(&mut rt, "master-row-hit/env-remote/r-done");
+    let menu = rt.popup_menu().expect("remote Hub row menu");
+    assert!(menu.entries().iter().any(|e| matches!(
+        e,
+        rune::PopupEntry::Item(it) if it.id() == "mark-unread" && it.title == "Mark unread"
+    )));
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    let remote_cmds = drain_remote(&rx_remote);
+    assert_eq!(remote_cmds.len(), 1);
+    assert_eq!(remote_cmds[0].0, "r-done");
+    assert_eq!(remote_cmds[0].1, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Unread));
+
+    // 2. Peek remote thread (marks it visited -> Read), then click `master-sheet-unread` -> Unread.
+    rt.click("master-row-hit/env-remote/r-done");
+    settle_frames(&mut rt, 8);
+    let _ = drain_remote(&rx_remote);
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Read));
+    assert!(rt.find("master-sheet-unread").is_some());
+
+    rt.click("master-sheet-unread");
+    settle_frames(&mut rt, 4);
+    let remote_cmds = drain_remote(&rx_remote);
+    assert_eq!(remote_cmds.len(), 1);
+    assert_eq!(remote_cmds[0].1, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Unread));
+
+    // 3. `⇧⌘U` while remote thread sheet is open toggles it back to Read.
+    let cmd_shift_u = super::harness::key_ev(rune::Key::Command('u'), true, true, false);
+    rt.key(cmd_shift_u);
+    settle_frames(&mut rt, 4);
+    let remote_cmds = drain_remote(&rx_remote);
+    assert_eq!(remote_cmds.len(), 1);
+    assert!(matches!(
+        remote_cmds[0].1,
+        crate::protocol::ThreadChange::Visit { .. }
+    ));
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Read));
+}
+
+#[test]
+fn hub_pr_sheets_highlight_exact_custom_event_and_thread_rows_across_navigation() {
+    use super::harness::command;
+    use crate::protocol::{LatestVisibleMessage, epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _rx) = live();
+    let now_ms = epoch_ms_now();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.master_feed.custom_events.clear();
+    state.workflows.questions.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-core".to_owned(),
+        title: "orders-core-rs".to_owned(),
+        workspace_root: "/tmp/orders-core-rs".to_owned(),
+        ..Default::default()
+    });
+    state.projects.push(ProjectShell {
+        id: "proj-billing".to_owned(),
+        title: "billing-api".to_owned(),
+        workspace_root: "/tmp/billing-api".to_owned(),
+        ..Default::default()
+    });
+
+    // Background automation thread (`GitHub -> Hub`) that emits custom PR events AND a regular
+    // work thread (`t-order`) that owns PR #463 with ChangesRequested.
+    let mut t_gh = test_thread("t-gh-hub", "proj-core", "GitHub -> Hub");
+    t_gh.updated_at = iso8601_utc_from_epoch_ms(now_ms - 120_000);
+    t_gh.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 120_000).into());
+
+    let mut t_order = test_thread("t-order", "proj-billing", "Order router reads");
+    t_order.updated_at = iso8601_utc_from_epoch_ms(now_ms - 60_000);
+    t_order.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 60_000).into());
+    t_order
+        .pull_requests
+        .push(test_pr_link("acme/billing-api", 463));
+    t_order.latest_visible_message = Some(Box::new(LatestVisibleMessage {
+        role: "assistant".to_owned(),
+        text: "Reviewed PR #463 against reviewer feedback.".to_owned(),
+        updated_at: iso8601_utc_from_epoch_ms(now_ms - 60_000),
+    }));
+
+    state.threads.push(t_gh);
+    state.threads.push(t_order);
+
+    let make_pr_entry = |repo: &str, number: u64, title: &str, review: Option<&str>| {
+        PullRequestEntry {
+            project_id: "proj-core".to_owned(),
+            host: "github.com".to_owned(),
+            repository: repo.to_owned(),
+            number,
+            title: title.to_owned(),
+            url: format!("https://github.com/{repo}/pull/{number}"),
+            state: "open".to_owned(),
+            head_branch: format!("feat/{number}"),
+            base_branch: "main".to_owned(),
+            updated_at: iso8601_utc_from_epoch_ms(now_ms - 30_000),
+            checks_state: Some("passing".to_owned()),
+            review_decision: review.map(str::to_owned),
+            mergeability: "mergeable".to_owned(),
+            additions: 18,
+            deletions: 4,
+            ..Default::default()
+        }
+    };
+    state.pull_requests.push(make_pr_entry(
+        "acme/orders-core-rs",
+        3855,
+        "Can merge #3855",
+        Some("approved"),
+    ));
+    state.pull_requests.push(make_pr_entry(
+        "acme/orders-core-rs",
+        3871,
+        "Can merge #3871",
+        Some("approved"),
+    ));
+    state.pull_requests.push(make_pr_entry(
+        "acme/billing-api",
+        463,
+        "Order router reads",
+        Some("changes-requested"),
+    ));
+
+    // Seed thread rows + three custom GitHub PR events (two distinct events on PR #3871 to verify
+    // source-event disambiguation, all referencing `t-gh-hub` as `via GitHub -> Hub`).
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-order-pr".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-order".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/billing-api".to_owned(),
+            number: 463,
+            change: PrFlipKind::ChangesRequested,
+        },
+        happened_ms: now_ms - 55_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-gh-hub-done".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-gh-hub".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: None,
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 115_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    state.push_hub_custom_events(
+        vec![
+            CustomEventInput {
+                key: Some("gh:3855".to_owned()),
+                level: CustomEventLevel::Unread,
+                source: Some("github".to_owned()),
+                title: Some("Can merge #3855".to_owned()),
+                badge: Some("Ready".to_owned()),
+                repo: Some("acme/orders-core-rs".to_owned()),
+                pr: Some(3855),
+                happened_ms: Some(now_ms - 40_000),
+                ..Default::default()
+            },
+            CustomEventInput {
+                key: Some("gh:3871-ready".to_owned()),
+                level: CustomEventLevel::Unread,
+                source: Some("github".to_owned()),
+                title: Some("Can merge #3871".to_owned()),
+                badge: Some("Ready".to_owned()),
+                repo: Some("acme/orders-core-rs".to_owned()),
+                pr: Some(3871),
+                happened_ms: Some(now_ms - 30_000),
+                ..Default::default()
+            },
+            CustomEventInput {
+                key: Some("gh:3871-review".to_owned()),
+                level: CustomEventLevel::Unread,
+                source: Some("github".to_owned()),
+                title: Some("New approval on #3871".to_owned()),
+                badge: Some("Approved".to_owned()),
+                repo: Some("acme/orders-core-rs".to_owned()),
+                pr: Some(3871),
+                happened_ms: Some(now_ms - 20_000),
+                ..Default::default()
+            },
+        ],
+        Some(crate::app::HubEventOrigin {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-gh-hub".to_owned(),
+            message_id: Some("m-gh-1".to_owned()),
+            run_id: None,
+            default_suppress_thread_row: false,
+            allow_alert: false,
+        }),
+    );
+    let ev_3855 = event_id(&state, "gh:3855");
+    let ev_3871 = event_id(&state, "gh:3871-ready");
+    let ev_3871_dup = event_id(&state, "gh:3871-review");
+
+    state.switch_tab(WorkspaceTab::Master);
+    state.sidebar.set_open(true);
+    let mut rt = sized(state, 1600.0, 900.0);
+    let sel_fill = crate::ui::theme::selection_fill(&crate::ui::theme::t3_kit(true));
+
+    let hit_3855 = format!("master-custom-hit/{ev_3855}");
+    let hit_3871 = format!("master-custom-hit/{ev_3871}");
+    let hit_3871_dup = format!("master-custom-hit/{ev_3871_dup}");
+    let hit_order = "master-row-hit/env-home/t-order";
+    let hit_gh_hub = "master-row-hit/env-home/t-gh-hub";
+
+    // At rest, no Hub row is highlighted.
+    for key in [&hit_3855, &hit_3871, &hit_3871_dup] {
+        assert_eq!(info(&rt, key).fill, rune::Color::TRANSPARENT, "{key} at rest");
+    }
+    assert_eq!(info(&rt, hit_order).fill, rune::Color::TRANSPARENT);
+    assert_eq!(info(&rt, hit_gh_hub).fill, rune::Color::TRANSPARENT);
+
+    let park_pointer = |rt: &mut Runtime<AppState>| {
+        rt.pointer_move(1400.0, 400.0);
+        settle_frames(rt, 30);
+    };
+
+    // 1. Clicking a GitHub custom PR row expands the docked PR sheet and highlights ONLY that row.
+    rt.click(&hit_3855);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert!(shows(&rt, "hub-dock-div"));
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/orders-core-rs#3855"))
+    );
+    assert_eq!(info(&rt, &hit_3855).fill, sel_fill, "active PR custom event must highlight");
+    assert_eq!(info(&rt, &hit_3871).fill, rune::Color::TRANSPARENT);
+    assert_eq!(info(&rt, &hit_3871_dup).fill, rune::Color::TRANSPARENT);
+    assert_eq!(info(&rt, hit_order).fill, rune::Color::TRANSPARENT);
+    assert_eq!(
+        info(&rt, hit_gh_hub).fill,
+        rune::Color::TRANSPARENT,
+        "background source thread row must not falsely highlight for custom event PRs"
+    );
+
+    // 2. Clicking a second GitHub PR row replaces the sheet laterally and moves the highlight.
+    rt.click(&hit_3871);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(info(&rt, &hit_3871).fill, sel_fill, "newly active PR custom event must highlight");
+    assert_eq!(info(&rt, &hit_3855).fill, rune::Color::TRANSPARENT);
+    assert_eq!(
+        info(&rt, &hit_3871_dup).fill,
+        rune::Color::TRANSPARENT,
+        "sibling custom event on the same PR #3871 must not double-highlight"
+    );
+
+    // 3. Clicking the sibling custom event's PR pill for the same PR #3871 shifts the highlight to it.
+    rt.click(&format!("master-custom-pr/{ev_3871_dup}"));
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &hit_3871_dup).fill, sel_fill);
+    assert_eq!(info(&rt, &hit_3871).fill, rune::Color::TRANSPARENT);
+
+    // 4. Cmd+[ navigation history restores the previously highlighted custom event row.
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &hit_3871).fill, sel_fill);
+    assert_eq!(info(&rt, &hit_3871_dup).fill, rune::Color::TRANSPARENT);
+
+    // 5. Clicking `Open #463` CTA on Thread row `t-order` highlights `t-order` while PR #463 is expanded.
+    rt.click("master-row-cta/env-home/t-order");
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/billing-api#463"))
+    );
+    assert_eq!(
+        info(&rt, hit_order).fill,
+        sel_fill,
+        "thread row must highlight when its PR is expanded via Open #N CTA"
+    );
+    assert_eq!(info(&rt, &hit_3871).fill, rune::Color::TRANSPARENT);
+
+    // 6. Esc pops PR #463 back to #3871 and restores highlight on `ev_3871`.
+    press(&mut rt, Key::Escape);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &hit_3871).fill, sel_fill);
+    assert_eq!(info(&rt, hit_order).fill, rune::Color::TRANSPARENT);
+
+    // 7. Clicking `#463 changes` pill directly on `t-order` after closing sheets highlights `t-order`.
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &hit_3871).fill, rune::Color::TRANSPARENT);
+    rt.click("master-row-pr/env-home/t-order/463");
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(
+        info(&rt, hit_order).fill,
+        sel_fill,
+        "thread row must highlight when its PR pill opens the PR sheet"
+    );
+
+    // 8. Peeking `t-order` as a thread sheet and stacking PR #463 on top keeps `t-order` highlighted.
+    rt.click(hit_order);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, hit_order).fill, sel_fill);
+    rt.click("master-row-pr/env-home/t-order/463");
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert_eq!(
+        info(&rt, hit_order).fill,
+        sel_fill,
+        "thread row must stay highlighted when its PR sheet stacks over its thread sheet"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_folded_events_and_receipt_rows_highlight_while_expanded() {
+    use crate::protocol::{epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    let now = epoch_ms_now();
+    state.sidebar.set_open(true);
+
+    // Add 3 folded events on `t-pr` PR #7 (newest visible, 2 earlier behind disclosure).
+    let about = |key: &str, title: &str, minutes: i64| CustomEventInput {
+        repo: Some("acme/api".to_owned()),
+        pr: Some(7),
+        happened_ms: Some(now - minutes * 60_000),
+        ..hub_event(key, title, CustomEventLevel::Unread)
+    };
+    state.push_hub_custom_events(
+        vec![
+            about("fold:1", "Earliest comment", 30),
+            about("fold:2", "Middle comment", 20),
+            about("fold:3", "Latest comment", 10),
+            CustomEventInput {
+                key: Some("rcpt:pr99".to_owned()),
+                level: CustomEventLevel::Receipt,
+                source: Some("github".to_owned()),
+                title: Some("Merged #99".to_owned()),
+                repo: Some("acme/api".to_owned()),
+                pr: Some(99),
+                happened_ms: Some(now - 5_000),
+                ..Default::default()
+            },
+        ],
+        None,
+    );
+    // Also add a merged linked-thread receipt so `Open PR` on a linked-thread receipt is verified.
+    let mut t_merged = test_thread("t-merged", "proj-api", "Shipped feature");
+    t_merged.settled_at = Some(iso8601_utc_from_epoch_ms(now - 2_000).into());
+    state.threads.push(t_merged);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-merged-88".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-merged".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/api".to_owned(),
+            number: 88,
+            change: PrFlipKind::Merged,
+        },
+        happened_ms: now - 2_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let fold_1 = event_id(&state, "fold:1");
+    let fold_3 = event_id(&state, "fold:3");
+    let rcpt_99 = event_id(&state, "rcpt:pr99");
+
+    let mut rt = sized(state, 1600.0, 900.0);
+    let sel_fill = crate::ui::theme::selection_fill(&crate::ui::theme::t3_kit(true));
+
+    let row_hit = "master-row-hit/env-home/t-pr";
+    let fold_1_key = format!("hub-folded/{fold_1}");
+    let fold_3_key = format!("hub-folded/{fold_3}");
+
+    let park_pointer = |rt: &mut Runtime<AppState>| {
+        rt.pointer_move(1400.0, 400.0);
+        settle_frames(rt, 30);
+    };
+
+    // 1. Clicking the visible folded sub-row highlights that sub-row without washing out its parent.
+    rt.click(&fold_3_key);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &fold_3_key).fill, sel_fill);
+    assert_eq!(info(&rt, row_hit).fill, rune::Color::TRANSPARENT);
+
+    // 2. Clicking `Open #7` inside the folded event sheet keeps that folded sub-row highlighted.
+    rt.click("hub-event-pr");
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_top_sheet_pr(), Some(("env-home", "acme/api#7")));
+    assert_eq!(info(&rt, &fold_3_key).fill, sel_fill);
+    assert_eq!(info(&rt, row_hit).fill, rune::Color::TRANSPARENT);
+
+    // 3. Expand earlier folded events, select `fold:1`, then collapse the fold: parent row lights up
+    //    so the hidden open folded event still has a visible indicator in the stream.
+    rt.click("master-row-fold/env-home/t-pr");
+    settle_frames(&mut rt, 20);
+    rt.click(&fold_1_key);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &fold_1_key).fill, sel_fill);
+    assert_eq!(info(&rt, &fold_3_key).fill, rune::Color::TRANSPARENT);
+    assert_eq!(info(&rt, row_hit).fill, rune::Color::TRANSPARENT);
+
+    rt.click("master-row-fold/env-home/t-pr");
+    settle_frames(&mut rt, 20);
+    park_pointer(&mut rt);
+    assert!(rt.find(&fold_1_key).is_none());
+    assert_eq!(
+        info(&rt, row_hit).fill,
+        sel_fill,
+        "parent thread row must highlight when its open folded event is collapsed"
+    );
+
+    // 4. Open per-band receipts and verify both custom PR receipt and linked-thread merged PR receipt highlight.
+    rt.click("master-receipt-toggle/tail");
+    settle_frames(&mut rt, 20);
+    let rcpt_custom_key = format!("master-receipt-peek/tail/custom:{rcpt_99}");
+    let rcpt_merged_peek = "master-receipt-peek/tail/ev-merged-88";
+    let rcpt_merged_open = "master-receipt-open/tail/ev-merged-88";
+
+    rt.click(&rcpt_custom_key);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_top_sheet_pr(), Some(("env-home", "acme/api#99")));
+    assert_eq!(info(&rt, &rcpt_custom_key).fill, sel_fill);
+    assert_eq!(info(&rt, rcpt_merged_peek).fill, rune::Color::TRANSPARENT);
+
+    rt.click(rcpt_merged_open);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_top_sheet_pr(), Some(("env-home", "acme/api#88")));
+    assert_eq!(info(&rt, rcpt_merged_peek).fill, sel_fill);
+    assert_eq!(info(&rt, &rcpt_custom_key).fill, rune::Color::TRANSPARENT);
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_sheet_two_stage_esc_and_unfocused_jk_navigation_for_local_and_remote_sheets() {
+    use crate::app::{OtherServer, Reach};
+    use crate::protocol::ProjectShell;
+
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t1 = test_thread("t-loc-1", "proj-t3code", "Local first thread");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t2 = test_thread("t-loc-2", "proj-t3code", "Local second thread");
+    t2.latest_run_completed_at = Some("2026-12-30T05:01:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.timelines.insert("t-loc-1".to_owned(), Vec::new());
+    state.timelines.insert("t-loc-2".to_owned(), Vec::new());
+
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Remote Box".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-rem".to_owned(),
+        title: "remote-repo".to_owned(),
+        workspace_root: "/srv/remote-repo".to_owned(),
+        ..Default::default()
+    }];
+    let mut r1 = test_thread("t-rem-1", "proj-rem", "Remote third thread");
+    r1.latest_run_completed_at = Some("2026-12-30T05:02:00Z".to_owned().into());
+    remote.threads = vec![r1];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Remote Box".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, (env, tid)) in [
+        ("env-home", "t-loc-1"),
+        ("env-home", "t-loc-2"),
+        ("env-remote", "t-rem-1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: env.to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1360.0, 860.0);
+
+    // 1. Native local-env thread sheet flow: click row -> input focused -> type draft -> 1st Esc
+    //    blurs input while staying in sheet & keeping row highlighted.
+    rt.click("master-row-peek/env-home/t-loc-2");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("draft".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.composer.text, "draft");
+
+    // 1st Esc blurs native composer, preserves draft, keeps sheet open, highlights `t-loc-2`.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(!rt.state.composer.focused);
+    assert!(!rt.state.pending_focus_composer);
+    assert!(rt.state.pending_focus_key.is_none());
+    assert_eq!(rt.state.composer.text, "draft");
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+
+    // `k` and `[` step up to `t-loc-1` WITHOUT re-focusing composer and keep `focused_row_key` synced.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-1")));
+    assert!(!rt.state.composer.focused, "k step must keep local composer unfocused");
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-1".to_owned()))
+    );
+    assert!(rt.state.composer.text.is_empty());
+
+    // `]` steps down to `t-loc-2` unfocused, then `j` crosses local -> remote (`t-rem-1`) unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("]".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(!rt.state.composer.focused, "] step must keep local composer unfocused");
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-rem-1")));
+    assert!(
+        !rt.state.master_feed.is_sheet_reply_focused() && !rt.state.composer.focused,
+        "j step into remote sheet must keep reply input unfocused"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem-1".to_owned()))
+    );
+
+    // `[` crosses remote -> local (`t-loc-2`): `was_chat_composer_visible` must NOT auto-focus!
+    rt.key(rune::KeyEvent::from(rune::Key::Text("[".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(
+        !rt.state.composer.focused,
+        "stepping remote -> local must keep native composer unfocused"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+
+    // `r` focuses native composer cleanly; typing appends; 1st Esc blurs; 2nd Esc closes sheet
+    // keeping `t-loc-2` highlighted and Ask Hub unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("r".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("!".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.composer.text, "draft!");
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(!rt.state.composer.focused);
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+
+    // `k` immediately navigates Hub list without typing into Ask Hub; 3rd Esc clears highlight.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master.input.text.is_empty());
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-1".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.focused_row_key.is_none());
+    assert!(!rt.state.master.input.focused);
+
+    // 2. Remote-env thread sheet (`master-sheet-reply-input`) full two-stage Esc + j/k + r flow.
+    rt.click("master-row-peek/env-remote/t-rem-1");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-rem-1")));
+    assert!(rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Text("ping".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state
+            .master_feed
+            .sheet_stack
+            .last()
+            .map(|l| l.reply_input.text.as_str()),
+        Some("ping")
+    );
+
+    // 1st Esc blurs remote reply input, stays in sheet, highlights `t-rem-1`.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-rem-1")));
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem-1".to_owned()))
+    );
+
+    // `r` refocuses remote reply input and typing continues.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("r".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Text("?".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state
+            .master_feed
+            .sheet_stack
+            .last()
+            .map(|l| l.reply_input.text.as_str()),
+        Some("ping?")
+    );
+
+    // 1st Esc blurs -> `k` steps to local `t-loc-2` unfocused -> `j` steps back to `t-rem-1` unfocused
+    // -> 2nd Esc closes remote sheet keeping `t-rem-1` highlighted & Ask Hub unfocused -> `k`
+    // navigates Hub -> 3rd Esc clears highlight.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(!rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-rem-1")));
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem-1".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.focused_row_key.is_none());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_sheet_keyboard_settle_and_snooze_keep_next_sheet_unfocused_for_rapid_triage() {
+    use crate::app::{OtherServer, Reach};
+    use crate::protocol::ProjectShell;
+
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    for (tid, title, ts) in [
+        ("t-tri-1", "Triage thread 1", "2026-12-30T05:00:00Z"),
+        ("t-tri-2", "Triage thread 2", "2026-12-30T05:01:00Z"),
+        ("t-tri-4", "Triage thread 4", "2026-12-30T05:03:00Z"),
+    ] {
+        let mut t = test_thread(tid, "proj-t3code", title);
+        t.latest_run_completed_at = Some(ts.to_owned().into());
+        state.threads.push(t);
+        state.timelines.insert(tid.to_owned(), Vec::new());
+    }
+
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Remote".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-rem".to_owned(),
+        title: "rem-repo".to_owned(),
+        workspace_root: "/srv/rem".to_owned(),
+        ..Default::default()
+    }];
+    let mut r3 = test_thread("t-tri-3", "proj-rem", "Remote triage thread 3");
+    r3.latest_run_completed_at = Some("2026-12-30T05:02:00Z".to_owned().into());
+    remote.threads = vec![r3];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Remote".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, (env, tid)) in [
+        ("env-home", "t-tri-1"),
+        ("env-home", "t-tri-2"),
+        ("env-remote", "t-tri-3"),
+        ("env-home", "t-tri-4"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: env.to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1360.0, 860.0);
+    rt.click("master-row-peek/env-home/t-tri-1");
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.composer.focused);
+
+    // 1st Esc enters unfocused sheet triage mode on `t-tri-1`.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.composer.focused);
+
+    // Keyboard `e` settles `t-tri-1` and advances to local `t-tri-2` WITHOUT re-focusing composer.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-tri-1").unwrap().is_settled());
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-tri-2")));
+    assert!(!rt.state.composer.focused, "keyboard e must keep next local sheet unfocused");
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-tri-2".to_owned()))
+    );
+
+    // Keyboard `e` again settles `t-tri-2` and advances to remote `t-tri-3` unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-tri-2").unwrap().is_settled());
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-tri-3")));
+    assert!(
+        !rt.state.master_feed.is_sheet_reply_focused() && !rt.state.composer.focused,
+        "keyboard e into remote sheet must keep reply input unfocused"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-tri-3".to_owned()))
+    );
+
+    // Keyboard `s` -> pick 1h snoozes `t-tri-3` and advances to local `t-tri-4` unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("s".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.popup_menu().is_some());
+    rt.resolve_popup(Some("snooze:1h")).unwrap();
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_in_env("env-remote", "t-tri-3").unwrap().is_snoozed());
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-tri-4")));
+    assert!(!rt.state.composer.focused, "keyboard s preset must keep next sheet unfocused");
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-tri-4".to_owned()))
+    );
+
+    // Keyboard `e` on the final card settles it and closes back to Hub without focusing Ask Hub.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-tri-4").unwrap().is_settled());
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.composer.focused && !rt.state.master.input.focused);
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_sheet_stacked_layers_non_composer_sheets_and_running_agent_esc_safety() {
+    use crate::client::ClientCommand;
+    use crate::hub_events::{CustomEventInput, CustomEventLevel};
+    use crate::protocol::ResolvedThreadPr;
+
+    let (mut state, rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t1 = test_thread("t-stk-1", "proj-t3code", "Primary running thread");
+    t1.status = "running".to_owned();
+    t1.active_run_id = Some("run-live-1".into());
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t2 = test_thread("t-stk-2", "proj-t3code", "Stacked child thread");
+    t2.latest_run_completed_at = Some("2026-12-30T05:01:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.timelines.insert("t-stk-1".to_owned(), Vec::new());
+    state.timelines.insert("t-stk-2".to_owned(), Vec::new());
+    state.thread_diffs.insert(
+        "t-stk-1".to_owned(),
+        "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n".to_owned(),
+    );
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, tid) in ["t-stk-1", "t-stk-2"].into_iter().enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            key: Some("deploy:99".to_owned()),
+            level: CustomEventLevel::Unread,
+            source: Some("deploy".to_owned()),
+            title: Some("Canary deployed".to_owned()),
+            summary: Some("All pods healthy".to_owned()),
+            happened_ms: Some(now_ms + 2_000),
+            ..Default::default()
+        }],
+        None,
+    );
+    let custom_id = state.master_feed.custom_events[0].id.clone();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1360.0, 860.0);
+    while rx_home.try_recv().is_ok() {}
+
+    // 1. Running agent in a native Hub thread sheet: Esc blurs then pops and NEVER arms esc_stop
+    //    or sends StopThread.
+    rt.click("master-row-peek/env-home/t-stk-1");
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.composer.focused);
+    assert!(!rt.state.can_esc_stop());
+    assert!(!rt.state.esc_stop_armed());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.composer.focused);
+    assert!(!rt.state.esc_stop_armed());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.esc_stop_armed());
+    assert!(
+        !rx_home
+            .try_iter()
+            .any(|cmd| matches!(cmd, ClientCommand::StopThread(_))),
+        "two-stage Esc inside a Hub thread sheet must never stop a running agent"
+    );
+
+    // 2. Stacked thread sheets [L1: t-stk-1, L2: t-stk-2]:
+    //    1st Esc blurs L2 -> 2nd Esc pops L2 to L1 (L1 unfocused, focused_row_key on t-stk-1)
+    //    -> 3rd Esc pops L1 to Hub (t-stk-1 highlighted, Ask Hub unfocused) -> 4th Esc clears.
+    rt.click("master-row-peek/env-home/t-stk-1");
+    settle_frames(&mut rt, 3);
+    rt.update(|s, tx| {
+        s.push_master_sheet_thread("env-home".to_owned(), "t-stk-2".to_owned());
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert!(rt.state.composer.focused);
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert!(!rt.state.composer.focused);
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-stk-1")));
+    assert!(!rt.state.composer.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-stk-1".to_owned()))
+    );
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-stk-1".to_owned()))
+    );
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.focused_row_key.is_none());
+
+    // 3. Non-composer sheets (Diff, PR, Recap, CustomEvent) all still pop on 1st Esc.
+    // 3a. Local Diff sheet: pressing `r` must not corrupt reply_input.focused; 1st Esc pops to Hub
+    //     keeping `t-stk-1` highlighted & Ask Hub unfocused.
+    rt.update(|s, tx| {
+        s.master_peek_diff("env-home".to_owned(), "t-stk-1".to_owned());
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.is_master_sheet_input_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Text("r".into())));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-stk-1".to_owned()))
+    );
+
+    // 3b. Stacked PR sheet over Layer 1 thread: 1st Esc pops PR to Layer 1 unfocused; 2nd pops L1.
+    let sample_pr = ResolvedThreadPr {
+        project_id: "proj-t3code".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/core-rs".to_owned(),
+        number: 777,
+        url: "https://github.com/acme/core-rs/pull/777".to_owned(),
+        state: Some("open".to_owned()),
+        is_draft: false,
+        title: Some("Sample PR".to_owned()),
+        head_branch: Some("feat/test".to_owned()),
+        base_branch: Some("main".to_owned()),
+        checks_state: Some("passing".to_owned()),
+        review_decision: None,
+        mergeability: None,
+        rebase_required: None,
+        additions: Some(10),
+        deletions: Some(2),
+    };
+    rt.click("master-row-peek/env-home/t-stk-1");
+    settle_frames(&mut rt, 3);
+    rt.update(|s, tx| {
+        s.push_master_sheet_pr("env-home".to_owned(), Some("t-stk-1".to_owned()), sample_pr);
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-stk-1")));
+    assert!(!rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 3c. Recap sheet pops on 1st Esc.
+    rt.update(|s, tx| {
+        s.master_peek_recap();
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 3d. CustomEvent sheet pops on 1st Esc.
+    rt.update(|s, tx| {
+        s.master_peek_custom_event(&custom_id);
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_sheet_esc_dismisses_trigger_menus_popovers_and_dictation_before_blurring() {
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t1 = test_thread("t-inner-1", "proj-t3code", "Inner dismissals thread");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.timelines.insert("t-inner-1".to_owned(), Vec::new());
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-inner-1".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-inner-1".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-inner-1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: 1_798_607_500_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.switch_tab(WorkspaceTab::Master);
+
+    // Narrow enough that Thread Details opens as a popover (`!thread_card_fits`).
+    let mut rt = sized(state, 900.0, 800.0);
+    rt.click("master-row-peek/env-home/t-inner-1");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-inner-1")));
+    assert!(rt.state.composer.focused);
+
+    // 1. `/` slash trigger menu dismisses on 1st Esc while keeping composer focused & sheet open.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("/".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.detect_composer_trigger().is_some());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.detect_composer_trigger().is_none());
+    assert!(rt.state.composer.focused, "dismissing `/` menu must keep composer focused");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+
+    // 2. `@` trigger menu dismisses on 1st Esc while keeping composer focused.
+    rt.update(|s, _| {
+        s.composer = crate::composer_md::new_edit("");
+        s.composer.focused = true;
+        s.composer_menu_dismissed_text = None;
+    });
+    settle_frames(&mut rt, 1);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("@".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.detect_composer_trigger().is_some());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.detect_composer_trigger().is_none());
+    assert!(rt.state.composer.focused, "dismissing `@` menu must keep composer focused");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+
+    // 3. Thread card popover dismisses before blurring composer.
+    rt.update(|s, _| {
+        s.thread_card_fits.set(false);
+        s.thread_card_popover = true;
+    });
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.thread_card_popover);
+    assert!(rt.state.composer.focused, "closing thread card popover must keep composer focused");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+
+    // 4. Active composer dictation stops before blurring composer.
+    rt.update(|s, _| {
+        s.begin_dictation(1);
+    });
+    assert!(rt.state.speech_listening && !rt.state.dictating_master());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.speech_listening);
+    assert!(rt.state.composer.focused, "stopping dictation must keep composer focused");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+
+    // 5. Active IME preedit is reserved for the input method: Escape must NOT blur or close sheet.
+    rt.ime(rune::Ime::Preedit("に".into(), None, vec![]));
+    settle_frames(&mut rt, 1);
+    assert!(rt.state.composer.preedit().is_some());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.composer.preedit().is_some());
+    assert!(
+        rt.state.composer.focused,
+        "Escape during active IME preedit must keep composer focused"
+    );
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    rt.ime(rune::Ime::Preedit(String::new(), None, vec![]));
+    settle_frames(&mut rt, 1);
+    assert!(rt.state.composer.preedit().is_none());
+
+    // 6. Now next Esc blurs composer (stays in sheet), and final Esc closes sheet.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.composer.focused);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-inner-1".to_owned()))
+    );
+    assert!(rt.duplicate_keys().is_empty());
 }

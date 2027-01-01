@@ -43,6 +43,25 @@ pub(super) enum TokenRotationSource<'a> {
     Pooled(&'a str),
 }
 
+/// Preserves optimistic `"starting"` runtime status across intermediate `idle` shell/thread updates
+/// while a pooled server's `launchThread` RPC or post-launch grace window is still active.
+fn reconcile_pooled_optimistic_status(
+    live: &mut EnvironmentSessionData,
+    thread: &mut ThreadShell,
+) {
+    if thread.is_working_or_waiting() || thread.is_archived() || thread.deleted_at.is_some() {
+        live.optimistic_running_threads.remove(&thread.id);
+    } else if live.in_flight_launches.contains_key(&thread.id) {
+        thread.set_optimistic_runtime_status("starting");
+    } else if let Some(sent_at) = live.optimistic_running_threads.get(&thread.id).copied() {
+        if sent_at.elapsed() < Duration::from_millis(3000) {
+            thread.set_optimistic_runtime_status("starting");
+        } else {
+            live.optimistic_running_threads.remove(&thread.id);
+        }
+    }
+}
+
 /// Shared `ShellLoaded` merge that preserves local draft threads and in-flight launches across both
 /// focused and pooled environments.
 pub(super) fn merge_shell_threads(
@@ -2020,6 +2039,7 @@ impl AppState {
                         )
                     })
                     .then(|| page.items.clone());
+                let takeaway_page = std::sync::Arc::clone(&page);
                 let seq = page.snapshot_sequence;
                 let prev_seq = server
                     .live
@@ -2055,6 +2075,12 @@ impl AppState {
                         }
                     }
                 }
+                self.record_thread_takeaway_from_items(
+                    id,
+                    &thread_id,
+                    &takeaway_page.items,
+                    takeaway_page.shell_hint.as_deref(),
+                );
                 self.finish_master_waiting_prefetch(id, &thread_id);
                 if let Some(scan_items) = hub_scan_items {
                     let _ = self.scan_thread_hub_events_in_slice(id, &thread_id, &scan_items, true);
@@ -2089,6 +2115,7 @@ impl AppState {
                         loaded_earlier_pages: 0,
                     },
                 );
+                self.record_thread_takeaway_from_env_slice(id, &thread_id);
                 let _ = self.scan_thread_hub_events_in_env(id, &thread_id, false);
                 return;
             }
@@ -2347,6 +2374,12 @@ impl AppState {
                 server.live.draft_thread_pr_links.remove(&tid);
                 server.live.forked_worktree_pending.remove(&tid);
                 server.live.in_flight_launches.remove(&tid);
+                if server.live.optimistic_running_threads.contains_key(&tid) {
+                    server
+                        .live
+                        .optimistic_running_threads
+                        .insert(tid.clone(), Instant::now());
+                }
                 server.live.background_launched_threads.remove(&tid);
                 return;
             }
@@ -2697,6 +2730,9 @@ impl AppState {
                     &mut server.live.draft_threads,
                     &server.live.in_flight_launches,
                 );
+                for thr in &mut server.threads {
+                    reconcile_pooled_optimistic_status(&mut server.live, thr);
+                }
                 server.live.older_settled = list.older_settled;
                 server.live.older_settled_loading = false;
                 server.live.older_settled_exhausted = false;
@@ -2714,6 +2750,7 @@ impl AppState {
             }
             ClientEvent::ThreadUpdated(mut thread) => {
                 let thread_id = thread.id.clone();
+                server.live.draft_threads.remove(&thread_id);
                 let mut was_active = false;
                 let mut prev_completed_at: Option<Box<str>> = None;
                 if let Some(prev) = server.threads.iter().find(|t| t.id == thread_id) {
@@ -2724,6 +2761,7 @@ impl AppState {
                         &mut thread.pull_requests,
                     );
                 }
+                reconcile_pooled_optimistic_status(&mut server.live, &mut thread);
                 if was_active
                     && !thread.is_working_or_waiting()
                     && !thread.needs_attention()
@@ -2739,8 +2777,10 @@ impl AppState {
                         .as_deref()
                         .and_then(crate::protocol::parse_iso8601_utc_ms)
                         .unwrap_or(0);
+                    let adj_ms = super::master_feed::now_epoch_ms()
+                        .saturating_add(server.live.server_clock_offset_ms.unwrap_or(0));
                     let ts = crate::protocol::iso8601_utc_from_epoch_ms(
-                        super::master_feed::now_epoch_ms().max(prev_ms.saturating_add(1)),
+                        adj_ms.max(prev_ms.saturating_add(1)),
                     );
                     thread.latest_run_completed_at = Some(ts.into_boxed_str());
                 }
@@ -2794,6 +2834,7 @@ impl AppState {
                             &mut thread.pull_requests,
                         );
                     }
+                    reconcile_pooled_optimistic_status(&mut server.live, thread);
                     let patch_omitted_completed = patch
                         .get("latestRunCompletedAt")
                         .and_then(|v| v.as_str())
@@ -2809,9 +2850,10 @@ impl AppState {
                                 .as_deref()
                                 .is_none_or(str::is_empty))
                     {
+                        let adj_ms = super::master_feed::now_epoch_ms()
+                            .saturating_add(server.live.server_clock_offset_ms.unwrap_or(0));
                         let ts = crate::protocol::iso8601_utc_from_epoch_ms(
-                            super::master_feed::now_epoch_ms()
-                                .max(prev_completed_ms.saturating_add(1)),
+                            adj_ms.max(prev_completed_ms.saturating_add(1)),
                         );
                         thread.latest_run_completed_at = Some(ts.into_boxed_str());
                     }
@@ -2928,18 +2970,20 @@ impl AppState {
             self.master_feed.bump();
             return;
         }
-        if let Some((srv_id, tid)) = unbind_master
-            && self
+        if let Some((srv_id, tid)) = unbind_master {
+            self.master_feed.forget_thread(&srv_id, &tid);
+            if self
                 .persisted
                 .master_threads
                 .get(&srv_id)
                 .map(String::as_str)
                 == Some(tid.as_str())
-        {
-            self.persisted.master_threads.remove(&srv_id);
-            self.save_persisted();
-            self.dock_badge_cache_key = None;
-            self.sync_dock_badge();
+            {
+                self.persisted.master_threads.remove(&srv_id);
+                self.save_persisted();
+                self.dock_badge_cache_key = None;
+                self.sync_dock_badge();
+            }
         }
         if let Some(msg) = error_banner_msg {
             self.set_error_banner(msg);
@@ -3058,7 +3102,9 @@ impl AppState {
         thread.is_in_inbox()
             && !thread.is_working_or_waiting()
             && !thread.needs_attention()
-            && self.finished_after_last_visit_elsewhere(server, thread) == Some(true)
+            && (self.finished_after_last_visit_elsewhere(server, thread) == Some(true)
+                || (!server.tracks_visits()
+                    && server.live.thread_completed_unseen.contains(&thread.id)))
     }
 
     /// Threads on other servers for the Dock badge, by the same rule as the open server's.
@@ -3407,25 +3453,39 @@ impl AppState {
     }
 
     /// Marks a thread on another server as visited so peeking it from HQ immediately demotes it
-    /// to read and syncs the visit timestamp to that server.
+    /// to read and syncs the visit timestamp to that server (covering any pending Hub alert).
     pub fn mark_thread_visited_elsewhere(&mut self, server_id: &str, thread_id: &str) {
+        let min_seen_ms = self.latest_hub_decide_event_ms(server_id, thread_id);
         let now_ms = self.adjusted_epoch_ms();
         let wall_now_ms = crate::protocol::epoch_ms_now();
         let Some(server) = self.other_servers.get_mut(server_id) else {
             return;
         };
         let tracks_visits = server.tracks_visits();
+        let remote_now_ms =
+            wall_now_ms.saturating_add(server.live.server_clock_offset_ms.unwrap_or(0));
+        server.live.thread_completed_unseen.remove(thread_id);
         let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else {
             return;
         };
         let finished_ms = thread
-            .latest_run_completed_at
-            .as_deref()
+            .latest_result_completed_at()
+            .or(thread.latest_run_completed_at.as_deref())
             .and_then(crate::protocol::parse_iso8601_utc_ms)
             .unwrap_or(0);
         let woke_ms = thread.snooze_woke_at_ms(wall_now_ms).unwrap_or(0);
-        let at =
-            crate::protocol::iso8601_utc_from_epoch_ms(now_ms.max(finished_ms).max(woke_ms));
+        let prev_ms = thread
+            .last_visited_at
+            .as_deref()
+            .and_then(crate::protocol::parse_iso8601_utc_ms)
+            .unwrap_or(0);
+        let at_ms = now_ms
+            .max(remote_now_ms)
+            .max(finished_ms)
+            .max(woke_ms)
+            .max(min_seen_ms.unwrap_or(0))
+            .max(prev_ms);
+        let at = crate::protocol::iso8601_utc_from_epoch_ms(at_ms);
         thread.last_visited_at = Some(Box::<str>::from(at.as_str()));
         if server.can_organize()
             && let Some(bridge) = &server.bridge
@@ -3450,5 +3510,59 @@ impl AppState {
         }
         self.master_feed.bump();
         self.sync_dock_badge();
+    }
+
+    /// Marks a thread on another connected server unread, optimistically updating local read
+    /// state and sending `thread.mark-unread` when the remote server tracks visits.
+    pub fn mark_thread_unread_elsewhere(&mut self, server_id: &str, thread_id: &str) -> bool {
+        self.close_thread_context_menu();
+        let env = super::master_feed::norm_env_id(server_id);
+        let can_mark = self
+            .other_servers
+            .get(&env)
+            .and_then(|o| o.thread(thread_id))
+            .is_some_and(|t| self.can_mark_unread_in_env(&env, t));
+        if !can_mark {
+            return false;
+        }
+        let Some(server) = self.other_servers.get_mut(&env) else {
+            return false;
+        };
+        let tracks_visits = server.tracks_visits();
+        let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let is_side_chat = thread.is_side_chat();
+        if tracks_visits {
+            if let Some(finished) = super::read_state::result_completed_ms(thread) {
+                thread.last_visited_at = Some(
+                    crate::protocol::iso8601_utc_from_epoch_ms(finished - 1).into_boxed_str(),
+                );
+            }
+            if let Some(bridge) = &server.bridge {
+                let command_id = Uuid::new_v4().to_string();
+                let change = ThreadChange::MarkUnread;
+                server
+                    .sent
+                    .insert(command_id.clone(), (thread_id.to_owned(), change.clone()));
+                bridge.send(ClientCommand::ChangeThread {
+                    command_id,
+                    thread_id: thread_id.to_owned(),
+                    change,
+                });
+            }
+        } else {
+            server.live.thread_completed_unseen.insert(thread_id.to_owned());
+            self.persisted.thread_last_visited_at.remove(thread_id);
+            self.save_persisted();
+        }
+        self.master_feed.bump();
+        self.sync_dock_badge();
+        self.set_notice_banner(if is_side_chat {
+            "Marked side chat unread"
+        } else {
+            "Marked thread unread"
+        });
+        true
     }
 }

@@ -28,6 +28,7 @@ pub(crate) fn line_comment_card(
     s: &AppState,
     view: &OpenPullRequestView,
     comment: &LineComment,
+    text_w: f32,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -71,7 +72,7 @@ pub(crate) fn line_comment_card(
     card.child(head).child(pr_markdown_memo(
         format!("pr-md/line/{}", comment.id),
         comment.body.text.trim(),
-        656.0,
+        text_w,
         k,
     ))
 }
@@ -159,6 +160,7 @@ pub(crate) fn review_button(
     s: &AppState,
     view: &OpenPullRequestView,
     gate: &PrGate,
+    compact: bool,
     k: &Kit,
 ) -> Option<El> {
     let waiting = s.pr_reviews.comments(&view.key).len();
@@ -172,14 +174,15 @@ pub(crate) fn review_button(
         format!("Finish review ({waiting})")
     } else if started {
         "Finish review".to_owned()
-    } else if gate.verdicts == [ReviewVerdict::Comment] {
-        "Comment…".to_owned()
     } else {
-        // "Review PR" beside it has an agent do it.
-        "Write review…".to_owned()
+        "Review".to_owned()
     };
+    let mut button = Button::new(label);
+    if compact {
+        button = button.control_size(ControlSize::Small);
+    }
     Some(
-        Button::new(label)
+        button
             .variant(if started { ButtonVariant::Contrast } else { ButtonVariant::Outline })
             .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.open_pr_review(None);
@@ -195,7 +198,7 @@ pub(crate) fn more_button(gate: &PrGate, compact: bool, k: &Kit) -> Option<El> {
     if gate.verdicts.is_empty() && !gate.can_close {
         return None;
     }
-    let key = if compact { "pr-view-more" } else { "pr-page-more" };
+    let key = "pr-page-more";
     let mut button = IconButton::new(&ICON_MORE_HORIZONTAL)
         .variant(IconButtonVariant::GhostMuted)
         .label("More actions")
@@ -224,7 +227,7 @@ pub(crate) fn reopen_button(
     let busy = view.action_busy.is_some();
     gate.can_reopen.then(|| {
         if compact {
-            small_button("pr-view-reopen", label, ButtonVariant::Outline)
+            small_button("pr-page-reopen", label, ButtonVariant::Outline)
                 .disabled(busy)
                 .on_press(press)
                 .build(k)

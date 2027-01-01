@@ -16,7 +16,7 @@ use rune::Tx;
 use uuid::Uuid;
 
 use super::composer_state::derive_title_seed;
-use super::master_feed::{MasterComposerMode, MasterLaunchDraft, norm_env_id};
+use super::master_feed::{HubFrom, MasterComposerMode, MasterLaunchDraft, norm_env_id};
 use super::requests::QuestionDraft;
 use super::threads::OptimisticThreadSpec;
 use super::{AppState, InFlightLaunch, WorkspaceTab};
@@ -25,7 +25,7 @@ use crate::client::{
 };
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, ThreadGroup, ThreadShell, TimelineItem,
-    is_runtime_request_pending, now_iso8601_utc, single_line_title,
+    is_runtime_request_pending, iso8601_utc_from_epoch_ms, single_line_title,
 };
 
 impl AppState {
@@ -542,6 +542,9 @@ impl AppState {
                 .unwrap_or_else(|| "Parallel batch".to_owned()),
         });
         let anchor = self.latest_master_turn_anchor();
+        let target_now_ms = self.adjusted_epoch_ms_for_env(&target_env);
+        let home_env = self.home_master_env_id();
+        let launch_ms = target_now_ms.max(self.adjusted_epoch_ms_for_env(&home_env));
         let mut first_id: Option<String> = None;
 
         for (idx, ms) in models.into_iter().enumerate() {
@@ -579,7 +582,7 @@ impl AppState {
                     background: bg,
                 });
             } else {
-                let now = now_iso8601_utc();
+                let now = iso8601_utc_from_epoch_ms(target_now_ms);
                 let thr = ThreadShell {
                     id: tid.clone(),
                     project_id: project.id.clone(),
@@ -664,6 +667,7 @@ impl AppState {
                 group.as_ref().map(|g| g.id.clone()),
                 group.as_ref().map(|g| g.name.clone()),
                 anchor.clone(),
+                launch_ms,
             );
         }
 
@@ -671,7 +675,12 @@ impl AppState {
             self.remember_last_project(&target_env, &project.id);
         }
         self.master_feed.focused_row_key = None;
+        self.master_feed.stream_hover_frozen = false;
+        self.master_feed.frozen_row_order.clear();
         self.master_feed.composer_mode = MasterComposerMode::Master;
+        if !open_after && matches!(self.master_feed.from, HubFrom::Source(_)) {
+            self.master_feed.from = HubFrom::Everything;
+        }
         self.master_feed.bump();
         if open_after && let Some(fid) = first_id {
             if is_focused {
@@ -683,6 +692,7 @@ impl AppState {
             }
             self.apply_pending_layout_effects(tx);
         } else {
+            self.scroll_to_newest_in_hub(tx);
             let env_label = self.env_label_for(&target_env);
             let msg = if is_batch {
                 format!("Started parallel batch on {env_label}")
@@ -944,6 +954,7 @@ impl AppState {
     ) -> bool {
         let env = norm_env_id(env_id);
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         let was_focused = self
             .master_feed
             .focused_row_key
@@ -993,6 +1004,7 @@ impl AppState {
     pub fn unsnooze_from_master(&mut self, env_id: &str, thread_id: &str) {
         let env = norm_env_id(env_id);
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         if norm_env_id(&self.environment.environment_id) == env {
             self.unsnooze_thread(thread_id);
         } else {
@@ -1067,13 +1079,54 @@ impl AppState {
         thread_id: Option<&str>,
         tx: &mut Tx,
     ) {
+        self.open_pr_from_master_inner(env_id, repository, number, thread_id, None, tx);
+    }
+
+    pub fn open_pr_from_master_event(
+        &mut self,
+        env_id: &str,
+        repository: &str,
+        number: u64,
+        thread_id: Option<&str>,
+        source_event_id: &str,
+        tx: &mut Tx,
+    ) {
+        self.open_pr_from_master_inner(
+            env_id,
+            repository,
+            number,
+            thread_id,
+            Some(source_event_id),
+            tx,
+        );
+    }
+
+    fn open_pr_from_master_inner(
+        &mut self,
+        env_id: &str,
+        repository: &str,
+        number: u64,
+        thread_id: Option<&str>,
+        source_event_id: Option<&str>,
+        tx: &mut Tx,
+    ) {
         self.master_feed.close_pr_picker();
         let env = norm_env_id(env_id);
         let resolved = self.resolve_master_pr_link(&env, repository, number, thread_id);
-        if self.is_master_page_active() && !super::in_popout_window(tx) {
-            self.push_master_sheet_pr(env, thread_id.map(str::to_owned), resolved);
+        if self.is_master_page_active() {
+            self.push_master_sheet_pr_with_event(
+                env,
+                thread_id.map(str::to_owned),
+                resolved,
+                source_event_id.map(str::to_owned),
+            );
             self.focus_active_master_composer_in_window(tx);
             return;
+        }
+        if let Some(tid) = thread_id
+            && self.thread_in_env(&env, tid).is_some()
+        {
+            self.mark_hub_thread_viewed(&env, tid);
         }
         self.open_full_pr_from_master(&env, resolved, tx);
     }
@@ -1097,11 +1150,7 @@ impl AppState {
         };
         self.switch_tab(WorkspaceTab::PullRequests);
         self.open_thread_pr_in_env(None, target_env, pr);
-        if super::in_popout_window(tx) {
-            tx.focus_window("main");
-        } else {
-            self.apply_pending_layout_effects(tx);
-        }
+        self.apply_pending_layout_effects(tx);
     }
 
     /// Opens a work thread on either the focused server or a pooled server in `WorkspaceTab::Chat`.
@@ -1117,17 +1166,13 @@ impl AppState {
         } else {
             self.open_thread_elsewhere(&env, thread_id);
         }
-        if super::in_popout_window(tx) {
-            tx.focus_window("main");
-        } else {
-            self.apply_pending_layout_effects(tx);
-        }
+        self.apply_pending_layout_effects(tx);
     }
 
     /// Opens the thread that owns a restricted `SecretRequest` directly in the main chat view
     /// (bypassing right-panel routing for side chats/subagents so it never loops back into a
-    /// restricted pane), targeting the thread's actual `env_id`, clearing any active HQ sheet or
-    /// chatbox, and focusing `"main"` when invoked from a detached HQ HUD pop-out window.
+    /// restricted pane), targeting the thread's actual `env_id`, and clearing any active HQ sheet or
+    /// chatbox.
     pub fn open_secret_owning_thread(&mut self, env_id: &str, thread_id: &str, tx: &mut Tx) {
         self.master_feed.close_pr_picker();
         self.seed_nav_history_for_master_exit();
@@ -1145,11 +1190,7 @@ impl AppState {
         } else {
             self.open_thread_elsewhere(&env, thread_id);
         }
-        if super::in_popout_window(tx) {
-            tx.focus_window("main");
-        } else {
-            self.apply_pending_layout_effects(tx);
-        }
+        self.apply_pending_layout_effects(tx);
     }
 
     /// Attaches a stream card's thread to the Master composer after validating peer-link trust

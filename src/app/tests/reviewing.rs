@@ -79,7 +79,7 @@ fn page(viewer: serde_json::Value) -> (Runtime<AppState>, Receiver<ClientCommand
     state.open_pull_request_entry(&entry);
     let mut rt = runtime(state);
     detail_is(&mut rt, "abc", "open", viewer);
-    rt.update(|s, _| s.set_pr_page_tab(PrViewTab::Files));
+    rt.update(|s, _| s.set_pr_view_tab(PrViewTab::Files));
     diff_is(&mut rt, PATCH);
     rt.update(|s, _| s.active_pr_view.as_mut().expect("a view").set_diff_collapsed_all(false));
     settle(&mut rt);
@@ -525,7 +525,7 @@ fn the_buttons_fit_the_smallest_window() {
     state.connection = connected_state();
     state.pr_page_detail_open = true;
     let rt = sized(state, 940.0, 620.0);
-    for key in ["pr-page/agent", "pr-page-approve", "pr-page-review", "pr-page-more"] {
+    for key in ["pr-page-merge", "pr-page-approve", "pr-page-review", "pr-page-more", "pr-thread-send"] {
         let (x, y, w, h) = harness::rect_of(&rt, key).unwrap_or_else(|| panic!("{key}"));
         assert!(x >= 0.0 && x + w <= 940.0 && y + h <= 620.0, "{key} at {x} {w}");
     }

@@ -1059,7 +1059,7 @@ pub(crate) fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
                         tx.focus(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
                     } else if s.is_master_model_picker_target(id) {
                         s.master.input.focused = true;
-                        tx.focus(s.master_input_key_for(tx), false);
+                        tx.focus(crate::app::MASTER_INPUT_KEY, false);
                     } else {
                         tx.focus(format!("side-chat-input/{id}"), false);
                     }
@@ -1235,7 +1235,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         })
         .on_key_preview(|s: &mut AppState, ev, tx| {
             // Dismiss an open composer autocomplete popover (`@`, `/`, `$`, `#`) before letting
-            // Escape pop an HQ Slide-Over Sheet or fall through to global window handlers.
+            // Escape blur or pop an HQ Slide-Over Sheet or fall through to global window handlers.
             if ev.key == Key::Escape
                 && s.composer.preedit().is_none()
                 && !s.model_picker_open
@@ -1246,8 +1246,10 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             }
             // Rune normally consumes Escape by blurring a focused text area before
             // the window handler runs. Give the empty composer the same two presses,
-            // and let Escape inside a focused-server HQ Slide-Over Sheet close popovers
-            // or pop the sheet cleanly even when draft text has been typed.
+            // and let Escape inside a focused-server HQ Slide-Over Sheet run the window
+            // handler (dismissing popovers/dictation first, then blurring the composer
+            // while keeping the sheet open and Hub row highlighted) even when draft text
+            // has been typed.
             if ev.key == Key::Escape
                 && s.composer.preedit().is_none()
                 && (s.composer.text.trim().is_empty()
@@ -1800,7 +1802,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
     let composer_active_on_screen = s.is_chat_composer_on_screen()
         || (in_hub_sheet
             && s.active_modal == crate::app::ActiveModal::None
-            && !s.is_master_new_work_popup_visible(false)
+            && !s.is_master_new_work_popup_visible()
             && s.renaming_thread.is_none());
     let has_keyboard = s.composer.focused
         && composer_active_on_screen

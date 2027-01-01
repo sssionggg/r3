@@ -130,7 +130,7 @@ fn a_request_brings_the_guide_and_shows_only_the_users_words() {
     let (thread, first) = next_message(&sent);
     assert_eq!(thread, A);
     assert!(first.starts_with("Hide the usage button\n"), "the user's words come first");
-    assert!(first.contains("r3-ui") && first.contains("rail-usage"), "how to do it, and the keys");
+    assert!(first.contains("r3-ui") && first.contains("nav-automations"), "how to do it, and the keys");
     assert!(!first.contains("Audit WebSocket"), "what is on screen is described, not quoted");
     assert!(rt.state.custom.is_linked(A));
     settle(&mut rt);
@@ -172,7 +172,7 @@ fn a_reply_changes_the_window_once_it_is_finished_and_undo_brings_it_back() {
     assert!(!rt.state.is_dark_theme(), "a light canvas makes a light r3");
     assert!(!shows(&rt, "toolbar-diff") && shows(&rt, "toolbar-thread-title"));
     assert_eq!(info(&rt, "timeline-content").rect[2], 820.0);
-    assert_eq!(info(&rt, "nav-rail").opacity, 0.8);
+    assert_eq!(info(&rt, "nav-bar").opacity, 0.8);
     assert_eq!(rt.state.custom.threads.changes["m1#0"], Fate::Applied);
 
     click(&mut rt, "ui-change/m1#0/undo");
@@ -315,7 +315,7 @@ fn one_shortcut_leads_back_from_anywhere() {
 
     toggle_all(&mut rt);
     assert_eq!(info(&rt, "rail-shell").fill, shipped);
-    assert!(shows(&rt, "nav-rail") && shows(&rt, "palette-toggle"));
+    assert!(shows(&rt, "nav-bar") && shows(&rt, "palette-toggle"));
 
     // Also over a dialog, and Settings itself is always whole.
     rt.state.open_customize_settings();
@@ -476,7 +476,7 @@ fn what_asks_for_a_decision_cant_be_hidden_or_changed() {
 fn rules_reach_every_part_of_the_window() {
     let (state, _sent) = live();
     let mut rt = runtime(state);
-    let (usage, title) = (info(&rt, "rail-usage").rect, info(&rt, "toolbar-thread-title"));
+    let (auto, title) = (info(&rt, "nav-automations").rect, info(&rt, "toolbar-thread-title"));
     let size = |rt: &Runtime<AppState>, key: &str| info(rt, key).text_style.unwrap().size;
     let was = size(&rt, "toolbar-thread-title");
     apply(
@@ -484,10 +484,10 @@ fn rules_reach_every_part_of_the_window() {
         r##"{"rules":{
             "rows":{"match":"thread/*","set":{"fill":"#123456","radius":3}},
             "title":{"match":"toolbar-thread-title","set":{"size":19,"text":"My thread","color":"#ffcc00"}},
-            "swap":{"match":"rail-usage","move":{"before":"rail-threads"}},
+            "swap":{"match":"nav-automations","move":{"before":"nav-prs"}},
             "header":{"match":"pinned-section-header","set":{"hide":true}},
             "card":{"match":"composer-card","set":{"radius":2,"fill":"raised"}},
-            "far":{"match":"toolbar-nav-div","move":{"last":"nav-rail"}}}}"##,
+            "far":{"match":"toolbar-nav-div","move":{"last":"nav-bar"}}}}"##,
     );
     let painted = rt
         .elements()
@@ -502,15 +502,15 @@ fn rules_reach_every_part_of_the_window() {
     assert_eq!(now.text.as_deref(), Some("My thread"));
     assert_eq!((size(&rt, "toolbar-thread-title"), was < 19.0), (19.0, true));
     assert_ne!(now.text_color, title.text_color);
-    assert!(info(&rt, "rail-usage").rect[1] < info(&rt, "rail-threads").rect[1]);
-    assert!(info(&rt, "rail-usage").rect[1] < usage[1], "it moved up");
-    assert!(info(&rt, "toolbar-nav-div").rect[0] < 52.0, "from the toolbar into the rail");
+    assert!(info(&rt, "nav-automations").rect[0] < info(&rt, "nav-prs").rect[0]);
+    assert!(info(&rt, "nav-automations").rect[0] < auto[0], "it moved left in the top bar");
+    assert!(info(&rt, "toolbar-nav-div").rect[1] < 48.0, "in the top bar");
     assert!(rt.state.custom.look.unmet().is_empty(), "{:?}", rt.state.custom.look.unmet());
 
     // A press still does what it did.
-    click(&mut rt, "rail-usage");
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
-    click(&mut rt, "rail-threads");
+    click(&mut rt, "nav-automations");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Automations);
+    click(&mut rt, "nav-hub");
     click(&mut rt, &format!("thread/{B}"));
     assert_eq!(rt.state.selected_thread.as_deref(), Some(B));
 }
@@ -539,17 +539,20 @@ fn a_panel_shows_in_every_place_and_the_page_makes_room() {
             assert!(rt.state.apply_ui_change(A, "p#0", &probe(&format!("\"{name}\""))));
             if slot == crate::custom::spec::Slot::Page {
                 rt.state.open_panel_page("probe");
+            } else if slot == crate::custom::spec::Slot::HubBand {
+                rt.state.switch_tab(WorkspaceTab::Master);
             }
             settle(&mut rt);
             let place = format!("{name} with the rail {rail}");
-            if name == "rail" && *rail == "hidden" {
-                assert!(!shows(&rt, "panel/probe"), "{place}");
-                continue;
-            }
             let [x, y, w, h] = info(&rt, "panel/probe").rect;
             assert!(w > 8.0 && h > 8.0, "{place}: {w} by {h}");
             assert!(x >= 0.0 && y >= 0.0 && x + w <= 1360.5 && y + h <= 860.5, "{place}: {x} {y} {w} {h}");
-            if slot != crate::custom::spec::Slot::Page {
+            if slot == crate::custom::spec::Slot::HubBand {
+                let [cx, cy, cw, ch] = info(&rt, "master-home-composer-wrap").rect;
+                let apart = x + w <= cx + 0.5 || cx + cw <= x + 0.5 || y + h <= cy + 0.5 || cy + ch <= y + 0.5;
+                assert!(apart, "{place} is over the Hub composer");
+                assert!(cw > 400.0, "{place} leaves room to write in Hub: {cw}");
+            } else if slot != crate::custom::spec::Slot::Page {
                 let [cx, cy, cw, ch] = info(&rt, "composer-card").rect;
                 let apart = x + w <= cx + 0.5 || cx + cw <= x + 0.5 || y + h <= cy + 0.5 || cy + ch <= y + 0.5;
                 assert!(apart || name.starts_with("float"), "{place} is over the composer");
@@ -563,17 +566,17 @@ fn a_panel_shows_in_every_place_and_the_page_makes_room() {
 fn panels_go_beside_and_in_place_of_elements() {
     let (state, _sent) = live();
     let mut rt = runtime(state);
-    let usage = info(&rt, "rail-usage").rect;
-    assert!(rt.state.apply_ui_change(A, "p#0", &probe(r#"{"replace":"rail-usage"}"#)));
+    let auto = info(&rt, "nav-automations").rect;
+    assert!(rt.state.apply_ui_change(A, "p#0", &probe(r#"{"replace":"nav-automations"}"#)));
     settle(&mut rt);
-    assert!(!shows(&rt, "rail-usage"));
-    assert_eq!(info(&rt, "panel/probe").rect[1], usage[1]);
+    assert!(!shows(&rt, "nav-automations"));
+    assert_eq!(info(&rt, "panel/probe").rect[0], auto[0]);
 
     assert!(rt.state.apply_ui_change(A, "p#1", &probe(r#"{"before":"composer-card"}"#)));
     settle(&mut rt);
     let (panel, card) = (info(&rt, "panel/probe").rect, info(&rt, "composer-card").rect);
     assert!(panel[1] + panel[3] <= card[1] + 0.5 && panel[1] > 400.0, "{panel:?} above {card:?}");
-    assert!(shows(&rt, "rail-usage"), "what it stood in for is back");
+    assert!(shows(&rt, "nav-automations"), "what it stood in for is back");
 
     assert!(!rt.state.apply_ui_change(A, "p#2", &probe(r#"{"replace":"composer-user-input-panel"}"#)));
 }
@@ -613,11 +616,11 @@ fn a_page_of_its_own_opens_acts_and_goes_away() {
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert_eq!(rt.state.selected_thread.as_deref(), Some(B));
 
-    click(&mut rt, "rail-page/standup");
+    click(&mut rt, "nav-page/standup");
     rt.state.undo_ui_change();
     settle(&mut rt);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat, "a page that is gone isn't left open");
-    assert!(!shows(&rt, "rail-page/standup"));
+    assert!(!shows(&rt, "nav-page/standup"));
 }
 
 #[test]
@@ -637,7 +640,7 @@ fn a_panel_that_breaks_says_so_and_takes_nothing_else_down() {
     rt.state.selected_thread = None;
     settle(&mut rt);
     assert!(says(&rt, "probe has a problem"));
-    assert!(shows(&rt, "nav-rail"));
+    assert!(shows(&rt, "nav-bar"));
 
     // One that can't run at all isn't taken up in the first place.
     for bad in ["module.exports = {", "while (true) {}", "module.exports = { render() { return fetch('https://a.b'); } };"] {
@@ -954,7 +957,11 @@ fn typing_goes_to_the_composer_again_after_a_panels_field() {
     };
     // Whether another page takes its place, or the panel itself goes away.
     into_field(&mut rt);
-    click(&mut rt, "rail-threads");
+    rt.update(|s, tx| {
+        s.switch_tab(WorkspaceTab::Chat);
+        s.apply_pending_layout_effects(tx);
+    });
+    settle(&mut rt);
     assert!(!rt.state.custom.is_typing());
     rt.state.composer.focused = false;
     assert!(!rt.state.is_any_text_input_focused());
@@ -1063,16 +1070,16 @@ fn pointing_at_an_element_names_it_in_the_message() {
     say(&mut state, "/ui Quieter, please");
     let mut rt = runtime(state);
     click(&mut rt, "custom-pick-start");
-    let rect = info(&rt, "rail-usage").rect;
+    let rect = info(&rt, "nav-automations").rect;
     rt.pointer_move(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
     settle(&mut rt);
-    assert_eq!(rt.state.custom.picked.as_ref().map(|(key, _)| key.as_str()), Some("rail-usage"));
+    assert_eq!(rt.state.custom.picked.as_ref().map(|(key, _)| key.as_str()), Some("nav-automations"));
     click_rect(&mut rt, rect);
     settle(&mut rt);
     assert!(!rt.state.custom.picking);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat, "it wasn't pressed");
     let words = crate::composer_md::to_markdown(&rt.state.composer);
-    assert!(words.starts_with("/ui ") && words.contains("rail-usage"), "{words}");
+    assert!(words.starts_with("/ui ") && words.contains("nav-automations"), "{words}");
 
     click(&mut rt, "custom-pick-start");
     press(&mut rt, Key::Escape, rune::Mods::default());
@@ -1080,7 +1087,8 @@ fn pointing_at_an_element_names_it_in_the_message() {
 }
 
 /// Each of r3's debug scenes that shows elements an agent may be asked to change.
-const MAPPED: [&str; 21] = [
+const MAPPED: [&str; 22] = [
+    "master-home",
     "chat-electron-parity",
     "ux-parity",
     "right-panel",
@@ -1132,10 +1140,256 @@ fn the_map_is_right() {
         return;
     }
     let there: HashSet<&str> = map.lines().map(str::trim_start).collect();
+    let expected = screen::active_map();
     let gone: Vec<&str> =
-        screen::MAP.lines().map(str::trim_start).filter(|key| !there.contains(key)).collect();
+        expected.lines().map(str::trim_start).filter(|key| !there.contains(key)).collect();
     assert!(gone.is_empty(), "the map names elements that aren't there any more: {gone:?}");
     for key in ["sidebar-shell", "user-bubble", "composer-card", "right-panel-root", "toolbar"] {
-        assert!(screen::MAP.lines().any(|line| line.trim_start() == key), "{key}");
+        assert!(expected.lines().any(|line| line.trim_start() == key), "{key}");
     }
+}
+
+#[test]
+fn hub_band_and_top_bar_page_buttons_render_and_avoid_duplication() {
+    let (state, _sent) = live();
+    let mut rt = runtime(state);
+    // Empty when no hub-band panels exist.
+    let k = crate::ui::theme::t3_kit(true);
+    assert!(crate::ui::custom::place::hub_band(&rt.state, &k).is_none());
+    assert!(crate::ui::custom::place::top_bar_page_buttons(&rt.state, &k).is_empty());
+
+    // Add both a hub-band panel and a page panel.
+    let patch = r#"{
+        "name": "Hub band + page",
+        "panels": {
+            "kpi": { "place": "hub-band", "title": "Deploy KPI" },
+            "standup": { "place": "page", "title": "Standup", "icon": "spark" }
+        }
+    }"#;
+    let mut change = crate::custom::spec::Change::parse(patch).unwrap();
+    change.sources.insert("kpi".to_owned(), PROBE.to_owned());
+    change.sources.insert("standup".to_owned(), PROBE.to_owned());
+    assert!(rt.state.apply_ui_change(A, "hb#0", &change));
+    rt.state.switch_tab(WorkspaceTab::Master);
+    settle(&mut rt);
+
+    // Fallback anchoring mounts hub-band inside Hub automatically when not explicitly mounted.
+    assert!(shows(&rt, "hub-band"));
+    assert!(shows(&rt, "panel/kpi"));
+
+    // Explicit host mounting via place::hub_band + place::top_bar_page_buttons works and anchored() does NOT duplicate.
+    let mut explicit_rt = Runtime::new(
+        rt.state,
+        |s: &AppState, _| {
+            let k = crate::ui::custom::begin(s, true);
+            let shell = rune::col()
+                .key("rail-shell")
+                .w_full()
+                .h_full()
+                .child(
+                    rune::row()
+                        .key("nav-bar")
+                        .children(crate::ui::custom::place::top_bar_page_buttons(s, &k)),
+                )
+                .children(crate::ui::custom::place::hub_band(s, &k))
+                .child(rune::col().key("master-home-stream-col").w_full().grow(1.0));
+            let mut layers = Vec::new();
+            crate::ui::custom::finish(s, shell, &mut layers, &k)
+        },
+        (960.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    explicit_rt.poll = Some(crate::poll);
+    settle(&mut explicit_rt);
+
+    let kpi_count = explicit_rt
+        .elements()
+        .iter()
+        .filter(|e| e.key.as_deref() == Some("panel/kpi") && !e.exiting)
+        .count();
+    assert_eq!(kpi_count, 1, "explicit place::hub_band must not be duplicated by anchored()");
+    assert!(shows(&explicit_rt, "nav-page/standup"));
+    click(&mut explicit_rt, "nav-page/standup");
+    assert_eq!(explicit_rt.state.active_tab, WorkspaceTab::Panel);
+    assert_eq!(explicit_rt.state.custom.page.as_deref(), Some("standup"));
+}
+
+#[test]
+fn in_hub_element_picking_stays_on_hub_and_populates_master_input() {
+    let (mut state, _sent) = live();
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = runtime(state);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+
+    rt.state.start_picking();
+    settle(&mut rt);
+    let rect = info(&rt, "nav-automations").rect;
+    rt.pointer_move(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.custom.picked.as_ref().map(|(key, _)| key.as_str()),
+        Some("nav-automations")
+    );
+    click_rect(&mut rt, rect);
+    settle(&mut rt);
+
+    assert!(!rt.state.custom.picking);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master, "picking in Hub must not switch to Chat");
+    let words = crate::composer_md::to_markdown(&rt.state.master.input);
+    assert_eq!(words, "/ui nav-automations ");
+    assert!(rt.state.master.input.focused);
+}
+
+#[test]
+fn hub_master_thread_ui_request_auto_applies_local_and_remote_without_leaving_hub() {
+    // 1. Focused (local) Hub master thread.
+    let (mut state, sent) = live();
+    state.set_master_thread(A.to_owned());
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = runtime(state);
+    rt.state.master.input = crate::composer_md::new_edit("/ui Warm paper");
+    rt.update(|s, tx| assert!(s.submit_master_message(tx)));
+    let (thread, prompt) = next_message(&sent);
+    assert_eq!(thread, A);
+    assert!(is_request(&prompt) && prompt.contains("r3-ui") && prompt.contains("hub-band"));
+    assert!(rt.state.custom.is_linked(A));
+
+    answer(&mut rt.state, A, "hub-m1", demo::PAPER, false);
+    settle(&mut rt);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master, "applying /ui must keep Hub open");
+    assert_eq!(rt.state.custom.threads.changes["hub-m1#0"], Fate::Applied);
+    assert!(!rt.state.custom.doc.is_plain());
+
+    // 2. Remote Home Master thread stored in `other_servers`.
+    let remote_env = "env-remote-home".to_owned();
+    let remote_tid = "thr-remote-master".to_owned();
+    let (bridge, _rrx) = crate::client::ServerBridge::recording();
+    let mut other = crate::app::OtherServer::new(remote_env.clone(), "Remote".to_owned());
+    other.reach = crate::app::Reach::Live;
+    other.bridge = Some(bridge);
+    other.projects.push(ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "Remote Workspace".to_owned(),
+        workspace_root: "/remote".to_owned(),
+        ..Default::default()
+    });
+    other.threads.push(ThreadShell {
+        id: remote_tid.clone(),
+        project_id: "proj-remote".to_owned(),
+        title: "Hub".to_owned(),
+        status: "idle".to_owned(),
+        ..ThreadShell::default()
+    });
+    rt.state.persisted.environment_catalog.push(crate::storage::CatalogEnvironment {
+        environment_id: remote_env.clone(),
+        label: "Remote".to_owned(),
+        machine_kind: Some("linux".to_owned()),
+        is_local: false,
+        enabled: true,
+        pinned: false,
+        routes: vec![crate::app::env_catalog::make_direct_route(
+            "http://192.168.1.99:3773",
+            "tok-remote".to_owned(),
+            false,
+            false,
+        )],
+    });
+    rt.state.other_servers.list_mut().push(other);
+    rt.state.persisted.primary_master_env_id = Some(remote_env.clone());
+    rt.state.persisted.master_threads.insert(remote_env.clone(), remote_tid.clone());
+    rt.state.master.input = crate::composer_md::new_edit("/ui Add status bar");
+    rt.update(|s, tx| assert!(s.submit_master_message(tx)));
+    assert!(rt.state.custom.is_linked(&remote_tid));
+
+    rt.state
+        .other_servers
+        .get_mut_pub(&remote_env)
+        .unwrap()
+        .live
+        .timelines
+        .entry(remote_tid.clone())
+        .or_default()
+        .push(TimelineItem::AssistantMessage {
+            id: "item-rm1".to_owned(),
+            message_id: "rm1".to_owned(),
+            text: demo::STATUS_BAR.to_owned(),
+            streaming: false,
+            timestamp: "now".to_owned(),
+            meta: None,
+        });
+    settle(&mut rt);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(rt.state.custom.threads.changes.get("rm1#0").copied(), Some(Fate::Applied));
+    assert!(rt.state.custom.doc.spec.panels.contains_key("status"));
+}
+
+#[test]
+fn hub_ui_preview_bar_toggles_before_after_inspect_and_undo_and_stays_protected() {
+    let (mut state, _sent) = live();
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = Runtime::new(
+        state,
+        |s: &AppState, _| {
+            let k = crate::ui::custom::begin(s, true);
+            let shell = rune::col()
+                .key("rail-shell")
+                .w_full()
+                .h_full()
+                .children(crate::ui::custom::card::hub_ui_preview_bar(s, &k))
+                .child(rune::row().key("hub-header").w(200.0).h(32.0));
+            let mut layers = Vec::new();
+            crate::ui::custom::finish(s, shell, &mut layers, &k)
+        },
+        (960.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(crate::poll);
+    settle(&mut rt);
+
+    // Hidden when plain, not typing /ui, and not picking.
+    assert!(!shows(&rt, "ui-preview-bar"));
+
+    // Shown when typing `/ui` in Hub composer.
+    rt.state.master.input = crate::composer_md::new_edit("/ui make it warmer");
+    settle(&mut rt);
+    assert!(shows(&rt, "ui-preview-bar"));
+    assert!(says(&rt, "Approvals, secrets & merge locked"));
+    assert!(!shows(&rt, "ui-preview-undo"), "no history yet");
+
+    // Apply a theme + wide hide rule (which must NOT hide the protected preview bar!).
+    rt.state.master.input = crate::composer_md::new_edit("");
+    apply(
+        &mut rt,
+        r##"{"name":"Warm hub","theme":{"name":"Warm","canvas":"#f6efe2"},
+            "rules":{"hdr":{"match":"hub-header","set":{"fill":"#224466"}},
+                     "allBtns":{"match":{"role":"button"},"set":{"hide":true}}}}"##,
+    );
+    assert!(shows(&rt, "ui-preview-bar"), "protected preview bar ignores role=button hide rules");
+    assert!(shows(&rt, "ui-preview-before"));
+    assert!(shows(&rt, "ui-preview-after"));
+    assert!(shows(&rt, "ui-preview-inspect"));
+    assert!(shows(&rt, "ui-preview-undo"));
+    assert_eq!(info(&rt, "hub-header").fill, rune::Color::srgb(0x224466));
+
+    // Before / After toggles `s.custom.off` live.
+    click(&mut rt, "ui-preview-before");
+    assert!(rt.state.custom.off);
+    assert_ne!(info(&rt, "hub-header").fill, rune::Color::srgb(0x224466));
+    assert!(shows(&rt, "ui-preview-bar"), "bar stays visible in Before mode so user can toggle back");
+
+    click(&mut rt, "ui-preview-after");
+    assert!(!rt.state.custom.off);
+    assert_eq!(info(&rt, "hub-header").fill, rune::Color::srgb(0x224466));
+
+    // Inspect keys toggles `s.custom.picking`.
+    click(&mut rt, "ui-preview-inspect");
+    assert!(rt.state.custom.picking);
+    click(&mut rt, "ui-preview-inspect");
+    assert!(!rt.state.custom.picking);
+
+    // Undo reverts the change cleanly.
+    click(&mut rt, "ui-preview-undo");
+    assert!(rt.state.custom.doc.is_plain());
+    assert!(rt.state.custom.history.is_empty());
+    assert!(!shows(&rt, "ui-preview-bar"));
 }

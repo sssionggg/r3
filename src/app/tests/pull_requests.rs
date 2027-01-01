@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Nothing runs or merges on the way through pull requests and issues: ↩ and a press write a prompt,
-//! merging asks first, and the page works in a narrow window and from the keyboard.
+//! Navigation, explicit PR messages, merge confirmation, and narrow window layout.
 
 use std::sync::mpsc::Receiver;
 
@@ -108,10 +107,239 @@ fn disabled(rt: &Runtime<AppState>, key: &str) -> bool {
     element.unwrap_or_else(|| panic!("{key} is on screen")).disabled
 }
 
-// Starting agents
+#[test]
+fn status_groups_combine_ready_and_blocked_rows_and_keep_drafts_with_waiting() {
+    let mut state = AppState::new_with_fixtures();
+    let pr = |n| test_pr("proj-t3code", "acme/shop", n, &format!("Change {n}"));
+    let mut blocked = pr(1);
+    blocked.mergeability = "conflicting".to_owned();
+    let mut review = pr(2);
+    review.viewer_review_requested = true;
+    let mut waiting = pr(3);
+    waiting.checks_state = Some("pending".to_owned());
+    let mut draft = pr(4);
+    draft.is_draft = true;
+    let mut approved = pr(5);
+    approved.review_decision = Some("approved".to_owned());
+    let mut done = pr(7);
+    done.state = "merged".to_owned();
+    state.pull_requests = vec![blocked, review, waiting, draft, approved, pr(6), done].into();
+    state.switch_tab(WorkspaceTab::PullRequests);
+    let rt = mount_sized(state, 1360.0, 900.0);
+    let groups: Vec<_> = crate::ui::prs_issues_view::open_pr_sections(&rt.state)
+        .into_iter()
+        .map(|(_, prs)| prs.iter().map(|p| p.number).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(groups, [vec![1, 5, 6], vec![2], vec![3, 4]]);
+    for label in [
+        "Your move",
+        "To review",
+        "Waiting",
+        "Conflicts",
+        "Approved",
+        "Can merge",
+        "Draft",
+        "Done",
+    ] {
+        assert!(reads(&rt, label), "{label}");
+    }
+    assert!(rt.find("pr-row/acme/shop-7").is_none());
+}
 
 #[test]
-fn return_opens_the_thread_on_a_pull_request_that_no_agent_is_offered_for() {
+fn quoting_blockers_appends_editable_text_and_only_send_starts_a_thread_at_the_pr_head() {
+    let (mut rt, sent) = page(every_method(), 1360.0);
+    let mut loaded = detail(OTHER_PR, may_all());
+    loaded.mergeability = "conflicting".to_owned();
+    loaded.review_decision = Some("changes-requested".to_owned());
+    loaded.checks =
+        serde_json::from_value(json!([{ "name": "lint", "status": "failure" }])).unwrap();
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestDetailLoaded {
+            key: OTHER_PR.to_owned(),
+            detail: loaded,
+        },
+    );
+    assert!(reads(
+        &rt,
+        "No thread yet. Your message starts one on change."
+    ));
+    assert!(disabled(&rt, "pr-thread-send"));
+    assert!(disabled(&rt, "pr-page-merge"));
+    assert!(reads(&rt, "Merge opens when conflicts are resolved"));
+    click(&mut rt, "pr-thread-input");
+    type_in(&mut rt, "Look here first.");
+    settle(&mut rt);
+    command_click(&mut rt, "pr-blocker-add/conflicts");
+    click(&mut rt, "pr-blocker-add/checks");
+    click(&mut rt, "pr-blocker-add/changes-requested");
+    let input = &active(&rt).message_input;
+    assert!(input.focused);
+    assert!(
+        input
+            .text
+            .starts_with("Look here first.\nResolve the merge conflicts with main")
+    );
+    assert!(input.text.contains("lint") && input.text.contains("changes requested"));
+    assert_eq!(input.text.lines().count(), 4);
+    assert!(!disabled(&rt, "pr-thread-send"));
+    press(
+        &mut rt,
+        Key::Enter,
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    assert!(launches(&sent).is_empty());
+
+    // Replace all the suggestions. Preserve whitespace and Markdown exactly as edited.
+    let message = "  Check **only** this.\nNo push.  ";
+    rt.update(|s, _| {
+        s.active_pr_view.as_mut().unwrap().message_input = crate::composer_md::new_edit(message);
+    });
+    settle(&mut rt);
+    click(&mut rt, "pr-thread-send");
+    let requests = launches(&sent);
+    let [request] = requests.as_slice() else {
+        panic!("one new thread")
+    };
+    assert_eq!(request.initial_prompt.as_deref(), Some(message));
+    assert_eq!(request.project_id, "proj-t3code");
+    assert!(request.use_worktree);
+    assert_eq!(request.worktree_base_ref.as_deref(), Some("change"));
+    assert_eq!(request.link_pr.as_ref().unwrap().key(), OTHER_PR);
+    assert!(request.context_threads.is_empty());
+    assert!(active(&rt).message_input.text.is_empty());
+    assert!(rt.find("pr-page-open-agent").is_some());
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    command_click(&mut rt, "pr-thread-open");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(
+        rt.state.selected_thread.as_deref(),
+        request.thread_id.as_deref()
+    );
+    assert!(rt.state.composer.text.is_empty());
+    assert!(commands(&sent).iter().all(|cmd| !matches!(
+        cmd,
+        ClientCommand::SendMessage { .. } | ClientCommand::LaunchThread(_)
+    )));
+}
+
+#[test]
+fn drawer_sends_verbatim_to_the_named_thread_and_keeps_the_chat_draft() {
+    let (mut rt, sent) = drawer(may_all());
+    rt.on_key = Some(handle_key);
+    let mut loaded = detail(PR, may_all());
+    loaded.checks =
+        serde_json::from_value(json!([{ "name": "unit", "status": "failure" }])).unwrap();
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestDetailLoaded {
+            key: PR.to_owned(),
+            detail: loaded,
+        },
+    );
+    assert!(rt.find("pr-thread-bar").is_some());
+    assert!(reads(&rt, "Merge opens when checks pass"));
+    assert!(disabled(&rt, "pr-page-merge"));
+    rt.update(|s, _| {
+        s.composer = crate::composer_md::new_edit("Keep this draft");
+        let thread = s.thread_by_id_mut("thr-rune-port").unwrap();
+        thread.status = "running".to_owned();
+    });
+    settle(&mut rt);
+    click(&mut rt, "pr-blocker-add/checks");
+    assert!(active(&rt).message_input.focused);
+    type_in(&mut rt, " just look");
+    settle(&mut rt);
+    let edited = active(&rt).message_input.text.clone();
+    assert!(edited.ends_with(" just look"));
+    assert!(commands(&sent).iter().all(|cmd| !matches!(
+        cmd,
+        ClientCommand::SendMessage { .. } | ClientCommand::LaunchThread(_)
+    )));
+    click(&mut rt, "pr-thread-send");
+    let sent = commands(&sent);
+    assert_eq!(
+        sent.iter()
+            .filter(|c| matches!(c, ClientCommand::SendMessage { .. }))
+            .count(),
+        1
+    );
+    assert!(sent.iter().any(|c| matches!(c,
+        ClientCommand::SendMessage { thread_id, draft, .. } if thread_id == "thr-rune-port" && draft.text == edited)));
+    assert!(
+        !sent
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LaunchThread(_)))
+    );
+    assert_eq!(rt.state.composer.text, "Keep this draft");
+    assert!(active(&rt).message_input.text.is_empty());
+}
+
+#[test]
+fn pr_send_requires_text_and_permission_and_typing_does_not_navigate() {
+    let (mut rt, sent) = page(every_method(), 1360.0);
+    click(&mut rt, "pr-thread-input");
+    type_in(&mut rt, "  ");
+    settle(&mut rt);
+    assert!(disabled(&rt, "pr-thread-send"));
+    type_in(&mut rt, "jko");
+    press(&mut rt, Key::Enter, Mods::default());
+    type_in(&mut rt, "more");
+    settle(&mut rt);
+    assert_eq!(active(&rt).key, OTHER_PR);
+    assert_eq!(active(&rt).message_input.text, "  jko\nmore");
+    rt.update(|s, _| {
+        s.auth_session.authenticated = true;
+        s.auth_session.scopes = Some(vec!["orchestration:read".to_owned()]);
+        s.auth_session.permissions = None;
+    });
+    settle(&mut rt);
+    assert!(disabled(&rt, "pr-thread-send"));
+    rt.click("pr-thread-send");
+    settle(&mut rt);
+    assert!(launches(&sent).is_empty());
+    assert_eq!(active(&rt).message_input.text, "  jko\nmore");
+}
+
+#[test]
+fn required_reviews_and_drafts_explain_the_next_native_action() {
+    let (mut rt, sent) = page(every_method(), 1360.0);
+    let mut loaded = detail(OTHER_PR, may_all());
+    loaded.review_decision = Some("review-required".to_owned());
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestDetailLoaded {
+            key: OTHER_PR.to_owned(),
+            detail: loaded,
+        },
+    );
+    assert!(disabled(&rt, "pr-page-merge"));
+    assert!(reads(&rt, "Merge opens once approved"));
+    click(&mut rt, "pr-page-merge");
+    assert!(rt.state.pr_confirm_merge.is_none());
+    assert!(super::integrity::merges(&sent).is_empty());
+    let mut loaded = detail(OTHER_PR, may_all());
+    loaded.is_draft = true;
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestDetailLoaded {
+            key: OTHER_PR.to_owned(),
+            detail: loaded,
+        },
+    );
+    assert!(rt.find("pr-page-ready").is_some());
+    assert!(reads(&rt, "Mark ready"));
+    assert!(rt.find("pr-page-merge").is_none());
+}
+
+// Opening threads
+
+#[test]
+fn return_opens_a_linked_thread_without_writing_a_message() {
     let (mut rt, sent) = page(every_method(), 1360.0);
     let entry = rt.state.pull_requests.iter().find(|p| p.number == 415).cloned().expect("listed");
     rt.update(move |s, _| {
@@ -125,7 +353,7 @@ fn return_opens_the_thread_on_a_pull_request_that_no_agent_is_offered_for() {
         s.composer = crate::composer_md::new_edit("");
     });
     settle(&mut rt);
-    assert!(rt.find("pr-page-merge").is_some(), "it is ready, so no agent is offered");
+    assert!(rt.find("pr-page-merge").is_some());
     press(&mut rt, Key::Enter, Mods::default());
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-rune-port"));
@@ -137,7 +365,9 @@ fn return_opens_the_thread_on_a_pull_request_that_no_agent_is_offered_for() {
 fn an_issue_writes_its_prompt_in_a_new_thread_and_runs_nothing() {
     let (mut rt, sent) = issues_page(vec![issue("proj-t3code", "7", "open")]);
     let threads = rt.state.threads.len();
-    click(&mut rt, "issue-start/acme/shop/7");
+    assert!(rt.find("issue-start/acme/shop/7").is_none());
+    click(&mut rt, "issue-row/acme/shop-7");
+    click(&mut rt, "issue-start-thread");
 
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     let draft = rt.state.selected_thread.clone().expect("a new thread");
@@ -164,7 +394,8 @@ fn an_issue_runs_in_the_background_with_command_as_new_threads_are_set_to() {
         }
     });
     settle(&mut rt);
-    command_click(&mut rt, "issue-start/acme/shop/7");
+    click(&mut rt, "issue-row/acme/shop-7");
+    command_click(&mut rt, "issue-start-thread");
 
     let started = launches(&sent);
     let [request] = started.as_slice() else { panic!("one agent starts, not {}", started.len()) };
@@ -289,10 +520,10 @@ fn tabs_and_viewed_boxes_say_what_they_are_and_can_be_reached_with_the_keyboard(
 
     let (mut rt, _sent) = drawer(may_all());
     load_diff(&mut rt, PR, 3);
-    for tab in ["overview", "files", "checks", "commits"] {
-        assert!(focusable(&rt, &format!("pr-tab-{tab}")), "{tab}");
+    for tab in ["conversation", "files", "checks", "commits"] {
+        assert!(focusable(&rt, &format!("pr-page-tab/{tab}")), "{tab}");
     }
-    click(&mut rt, "pr-tab-files");
+    click(&mut rt, "pr-page-tab/files");
     assert!(focusable(&rt, "pr-file-viewed/0"));
     click(&mut rt, "pr-file-viewed/0");
     assert_eq!(checked(&rt, "pr-file-viewed/0"), Some(true));
@@ -326,17 +557,17 @@ fn the_drawer_asks_before_it_turns_auto_merge_on() {
     let (mut rt, sent) = drawer(may_all());
     waiting(&mut rt);
     assert!(reads(&rt, "Auto-merge"));
-    assert!(rt.find("pr-view-merge-method").is_some());
+    assert!(rt.find("pr-page/merge-method").is_some());
 
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
     assert_eq!(auto_merges(&sent), 0, "the first press only asks");
     assert!(reads(&rt, "Confirm auto-merge"));
-    assert!(rt.find("pr-view-merge-method").is_none(), "what is confirmed stays as it was read");
-    click(&mut rt, "pr-view-merge-cancel");
+    assert!(rt.find("pr-page/merge-method").is_none(), "what is confirmed stays as it was read");
+    click(&mut rt, "pr-page-merge-cancel");
     assert!(!reads(&rt, "Confirm auto-merge"));
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
     assert_eq!(auto_merges(&sent), 0, "cancelling starts over");
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
     assert_eq!(auto_merges(&sent), 1);
 }
 
@@ -344,9 +575,9 @@ fn the_drawer_asks_before_it_turns_auto_merge_on() {
 fn the_drawer_names_the_host_and_offers_one_approval() {
     let (mut rt, sent) = drawer(may_all());
     waiting(&mut rt);
-    assert_eq!(tip(&mut rt, "pr-view-approve"), "Approve this pull request on GitLab");
-    assert!(tip(&mut rt, "pr-view-merge").contains("GitLab"));
-    assert!(!disabled(&rt, "pr-view-approve"));
+    assert_eq!(tip(&mut rt, "pr-page-approve"), "Approve this pull request on GitLab");
+    assert!(tip(&mut rt, "pr-page-merge").contains("GitLab"));
+    assert!(!disabled(&rt, "pr-page-approve"));
 
     let mut loaded = detail(PR, may_all());
     loaded.provider = "gitlab".to_owned();
@@ -359,12 +590,12 @@ fn the_drawer_names_the_host_and_offers_one_approval() {
         listed.mergeability = "mergeable".to_owned();
     });
     settle(&mut rt);
-    assert!(disabled(&rt, "pr-view-approve"));
+    assert!(disabled(&rt, "pr-page-approve"));
     commands(&sent);
-    rt.click("pr-view-approve");
+    rt.click("pr-page-approve");
     settle(&mut rt);
     assert!(commands(&sent).is_empty(), "it is approved already");
-    assert_eq!(tip(&mut rt, "pr-view-merge"), "Merge this pull request on GitLab");
+    assert_eq!(tip(&mut rt, "pr-page-merge"), "Rebase and merge on GitLab");
 }
 
 fn load_diff(rt: &mut Runtime<AppState>, key: &str, lines: usize) {
@@ -380,40 +611,104 @@ fn load_diff(rt: &mut Runtime<AppState>, key: &str, lines: usize) {
 }
 
 #[test]
-fn a_diff_cut_off_in_the_drawer_opens_whole_on_the_page() {
-    let (mut rt, _sent) = drawer(may_all());
+fn unified_pr_diff_and_merge_menu_work_in_right_panel_and_hub_sheet() {
+    let reviewable_detail = || {
+        let mut loaded = detail(PR, may_all());
+        loaded.merge_capabilities = serde_json::from_value(every_method()).expect("settings");
+        if let Some(caps) = loaded.capabilities.as_mut() {
+            caps.review = Some(crate::protocol::PullRequestReviewCapabilities {
+                verdicts: vec![
+                    "comment".to_owned(),
+                    "approve".to_owned(),
+                    "request-changes".to_owned(),
+                ],
+                inline_comment: true,
+                range_comment: Some(true),
+                reply: true,
+                resolve: true,
+            });
+        }
+        loaded
+    };
+
+    // 1. Thread right panel renders the full virtualized DiffView with no 80-line truncation
+    //    or "Open full diff in PRs" detour, and opens the shared merge-method popover in place.
+    let (mut rt, sent) = drawer(may_all());
+    rt.on_key = Some(handle_key);
+    apply(&mut rt, ClientEvent::PullRequestDetailLoaded { key: PR.to_owned(), detail: reviewable_detail() });
     load_diff(&mut rt, PR, 200);
-    click(&mut rt, "pr-tab-files");
-    assert!(rt.find("pr-file-open-page/1").is_none(), "a closed file leaves nothing out");
+
+    click(&mut rt, "pr-page/merge-method");
+    assert!(rt.find("pr-page-merge-method/rebase").is_some());
+    click(&mut rt, "pr-page-merge-method/rebase");
+    assert_eq!(active(&rt).merge_method, "rebase");
+
+    click(&mut rt, "pr-page-tab/files");
+    assert_eq!(active(&rt).tab, PrViewTab::Files);
+    assert!(rt.find(&format!("pr-diff/{PR}")).is_some(), "right panel mounts DiffView");
+    assert!(rt.find("pr-files-open-page").is_none(), "no Open full diff in PRs workaround");
     click(&mut rt, "pr-file-toggle/1");
-    assert!(rt.find("pr-file-rest/1").is_some(), "the host still has it too");
-    rt.update(|_, tx| tx.scroll_into_view("pr-file-open-page/1"));
-    for _ in 0..5 {
-        settle(&mut rt);
-    }
-    click(&mut rt, "pr-file-open-page/1");
+    assert!(!active(&rt).diff_state.collapsed(1));
+    assert!(rt.find("pr-file-open-page/1").is_none(), "200-line file is not truncated at 80 lines");
 
-    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
-    assert_eq!(rt.state.pr_page_key.as_deref(), Some(PR));
-    assert_eq!(rt.state.pr_page_tab, PrViewTab::Files);
-    let shown = active(&rt);
-    assert_eq!(shown.key, PR);
-    assert!(shown.diff.is_some(), "what was loaded is kept");
-    assert!(!shown.diff_state.collapsed(1), "the file is open");
-
-    // A pull request the page's list doesn't have opens there as well, from the toolbar.
-    let (mut rt, _sent) = drawer(may_all());
-    load_diff(&mut rt, PR, 3);
-    rt.update(|s, _| {
-        s.pull_requests.retain(|p| p.number != 3795);
-        s.pr_page_key = None;
+    // Inline review commenting + "Show" from the review dialog stay in the right panel.
+    let line = rune_kit::diff::LineRef::new(rune_kit::diff::Side::New, 2);
+    rt.update(|s, tx| {
+        s.start_line_comment(rune_kit::diff::LineRange { file: 1, start: line, end: line });
+        s.apply_pending_layout_effects(tx);
     });
-    click(&mut rt, "pr-tab-files");
-    click(&mut rt, "pr-files-open-page");
-    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
-    assert_eq!(rt.state.pr_page_key.as_deref(), Some(PR));
-    assert_eq!(active(&rt).key, PR);
-    assert_eq!(rt.state.pr_page_tab, PrViewTab::Files);
+    settle(&mut rt);
+    assert!(rt.state.pr_reviews.is_writing());
+    type_in(&mut rt, "Check this line");
+    click(&mut rt, "pr-line-comment-add");
+    click(&mut rt, "pr-page-tab/conversation");
+    assert_eq!(active(&rt).tab, PrViewTab::Conversation);
+    click(&mut rt, "pr-page-review");
+    let cid = rt.state.pr_reviews.comments(PR)[0].id.clone();
+    commands(&sent);
+    click(&mut rt, &format!("confirm-pr-review-show/{cid}"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat, "stays in thread right panel");
+    assert_eq!(active(&rt).tab, PrViewTab::Files);
+    assert!(commands(&sent).is_empty(), "showing a line comment in place sends no reload RPC");
+
+    // 2. Hub PR sheet renders the exact same unified pr-detail view, DiffView, and merge popover.
+    let (mut state, _sent) = live();
+    let entry = state.pull_requests.iter().find(|p| p.number == 3795).cloned().expect("listed");
+    let resolved = crate::ui::prs_issues_view::make_resolved_pr_link(&entry);
+    state.switch_tab(WorkspaceTab::Master);
+    let env_id = crate::app::master_feed::norm_env_id(&state.environment.environment_id);
+    state.push_master_sheet_pr(env_id, None, resolved);
+    let mut rt = super::harness::runtime(state);
+    rt.on_key = Some(handle_key);
+    apply(&mut rt, ClientEvent::PullRequestDetailLoaded { key: PR.to_owned(), detail: reviewable_detail() });
+    load_diff(&mut rt, PR, 200);
+
+    assert!(rt.find("pr-detail").is_some(), "Hub sheet mounts unified pr-detail");
+    click(&mut rt, "pr-page/merge-method");
+    assert!(rt.find("pr-page-merge-method/merge").is_some(), "merge popover works in Hub sheet");
+    click(&mut rt, "pr-page-merge-method/merge");
+    assert_eq!(active(&rt).merge_method, "merge");
+
+    click(&mut rt, "pr-page-tab/files");
+    assert!(rt.find(&format!("pr-diff/{PR}")).is_some(), "Hub sheet mounts DiffView");
+    assert!(rt.find("pr-files-open-page").is_none());
+    click(&mut rt, "pr-file-toggle/0");
+    assert!(!active(&rt).diff_state.collapsed(0));
+
+    // Inline comment + Show from review dialog stay inside the Hub PR sheet.
+    rt.update(|s, tx| {
+        s.start_line_comment(rune_kit::diff::LineRange { file: 0, start: line, end: line });
+        s.apply_pending_layout_effects(tx);
+    });
+    settle(&mut rt);
+    type_in(&mut rt, "Looks good in Hub");
+    click(&mut rt, "pr-line-comment-add");
+    click(&mut rt, "pr-page-tab/conversation");
+    click(&mut rt, "pr-page-review");
+    let cid = rt.state.pr_reviews.comments(PR)[0].id.clone();
+    click(&mut rt, &format!("confirm-pr-review-show/{cid}"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master, "stays in Hub PR sheet");
+    assert_eq!(active(&rt).tab, PrViewTab::Files);
 }
 
 #[test]
@@ -447,7 +742,7 @@ fn the_drawer_counts_the_linked_threads_it_leaves_out() {
     assert!(threads.len() >= 5 && sides.len() >= 5);
     assert!(rt.find("pr-view-more-threads").is_some());
     assert!(rt.find("pr-view-more-side-chats").is_some());
-    let (threads, sides) = (threads.len() - 2, sides.len() - 3);
+    let (threads, sides) = (threads.len() - 3, sides.len() - 3);
     assert!(reads(&rt, &format!("+{threads} more")), "{threads} threads are left out");
     assert!(reads(&rt, &format!("+{sides} more")), "{sides} side chats are left out");
 }
@@ -867,8 +1162,8 @@ fn unresolved_threads_block_merge_disables_immediate_merge_but_allows_auto_merge
     let gate = rt.state.pr_gate(PR).expect("pr gate");
     assert!(gate.unresolved_threads_block_merge);
     assert!(!gate.merge_ready(), "unresolved threads block immediate merge");
-    assert!(disabled(&rt, "pr-view-merge"));
-    assert_eq!(tip(&mut rt, "pr-view-merge"), "Resolve all threads before merging");
+    assert!(disabled(&rt, "pr-page-merge"));
+    assert_eq!(tip(&mut rt, "pr-page-merge"), "Resolve all threads before merging");
 
     // Clicking merge does not send a merge command while blocked.
     commands(&sent);
@@ -882,5 +1177,189 @@ fn unresolved_threads_block_merge_disables_immediate_merge_but_allows_auto_merge
     apply(&mut rt, ClientEvent::PullRequestDetailLoaded { key: PR.to_owned(), detail: cleared });
     let gate = rt.state.pr_gate(PR).expect("pr gate");
     assert!(gate.merge_ready());
-    assert!(!disabled(&rt, "pr-view-merge"));
+    assert!(!disabled(&rt, "pr-page-merge"));
+}
+
+#[test]
+fn drawer_new_thread_toggle_launches_fresh_worktree_thread_while_keeping_open_thread() {
+    let (mut rt, sent) = drawer(may_all());
+    rt.on_key = Some(handle_key);
+    rt.update(|s, _| {
+        s.composer = crate::composer_md::new_edit("Keep this draft");
+    });
+    settle(&mut rt);
+
+    assert!(rt.find("pr-thread-new").is_some());
+    assert!(rt.find("pr-thread-open").is_some());
+    assert!(rt.find("pr-thread-existing").is_none());
+
+    // Typing then switching destination preserves the draft text and focuses the PR input.
+    click(&mut rt, "pr-thread-input");
+    type_in(&mut rt, "Audit the slippage math.");
+    settle(&mut rt);
+
+    click(&mut rt, "pr-thread-new");
+    assert!(active(&rt).message_new_thread);
+    assert!(active(&rt).message_input.focused);
+    assert_eq!(active(&rt).message_input.text, "Audit the slippage math.");
+    assert!(reads(&rt, "New thread"));
+    assert!(reads(&rt, "on change"));
+    assert!(rt.find("pr-thread-new").is_none());
+    assert!(rt.find("pr-thread-existing").is_some());
+    assert!(rt.find("pr-thread-open").is_some());
+
+    // Switching back to the existing thread also preserves the draft text.
+    click(&mut rt, "pr-thread-existing");
+    assert!(!active(&rt).message_new_thread);
+    assert!(active(&rt).message_input.focused);
+    assert_eq!(active(&rt).message_input.text, "Audit the slippage math.");
+    assert!(rt.find("pr-thread-new").is_some());
+    assert!(rt.find("pr-thread-existing").is_none());
+
+    // Toggling back to New thread and clicking Send launches a fresh worktree thread on the PR head
+    // without messaging the existing linked thread or touching the chat composer draft.
+    click(&mut rt, "pr-thread-new");
+    click(&mut rt, "pr-thread-send");
+    let dispatched = commands(&sent);
+    assert!(
+        !dispatched
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SendMessage { .. })),
+        "sending in New thread mode must not message the existing thread"
+    );
+    let launched: Vec<_> = dispatched
+        .into_iter()
+        .filter_map(|c| match c {
+            ClientCommand::LaunchThread(req) => Some(*req),
+            _ => None,
+        })
+        .collect();
+    let [request] = launched.as_slice() else {
+        panic!("expected exactly one LaunchThread, got {}", launched.len());
+    };
+    assert!(!request.reuse_existing_thread);
+    assert!(request.use_worktree);
+    assert_eq!(request.worktree_base_ref.as_deref(), Some("change"));
+    assert_eq!(request.initial_prompt.as_deref(), Some("Audit the slippage math."));
+    assert_eq!(request.link_pr.as_ref().unwrap().key(), PR);
+    assert_ne!(request.thread_id.as_deref(), Some("thr-rune-port"));
+    assert_eq!(rt.state.composer.text, "Keep this draft");
+    assert!(active(&rt).message_input.text.is_empty());
+    assert!(!active(&rt).message_new_thread);
+    assert!(rt.find("pr-thread-new").is_some());
+    assert!(rt.find("pr-thread-existing").is_none());
+
+    // Open thread now jumps to the newly started thread.
+    click(&mut rt, "pr-thread-open");
+    assert_eq!(rt.state.selected_thread.as_deref(), request.thread_id.as_deref());
+}
+
+#[test]
+fn pr_page_new_thread_toggle_keeps_open_thread_and_guards_missing_head_branch_and_read_only() {
+    let (mut rt, sent) = page(every_method(), 1360.0);
+    let entry = rt
+        .state
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 415)
+        .cloned()
+        .expect("listed");
+    rt.update(move |s, _| {
+        s.apply_pr_link_local_only(
+            "thr-rune-port",
+            crate::ui::prs_issues_view::make_resolved_pr_link(&entry),
+        );
+    });
+    settle(&mut rt);
+
+    // Clear head_branch on both the listed PR and loaded detail to test the missing-branch guard.
+    rt.update(|s, _| {
+        if let Some(p) = s.pull_requests.iter_mut().find(|p| p.number == 415) {
+            p.head_branch.clear();
+        }
+        if let Some(d) = s.active_pr_view.as_mut().and_then(|v| v.detail.as_mut()) {
+            d.head_branch.clear();
+        }
+        s.active_pr_view.as_mut().unwrap().message_input =
+            crate::composer_md::new_edit("Check this");
+    });
+    settle(&mut rt);
+    assert!(!disabled(&rt, "pr-thread-send"));
+
+    click(&mut rt, "pr-thread-new");
+    assert!(reads(&rt, "Waiting for the head branch."));
+    assert!(disabled(&rt, "pr-thread-send"));
+    assert!(rt.find("pr-thread-open").is_some());
+
+    // Open thread still jumps to the existing linked thread even while toggled to New thread.
+    click(&mut rt, "pr-thread-open");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-rune-port"));
+    assert!(launches(&sent).is_empty());
+
+    // Switching back to PullRequests and returning to existing mode re-enables Send.
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    settle(&mut rt);
+    click(&mut rt, "pr-thread-existing");
+    assert!(!disabled(&rt, "pr-thread-send"));
+
+    // Read-only sessions disable the New thread toggle as well as Send.
+    rt.update(|s, _| {
+        s.auth_session.authenticated = true;
+        s.auth_session.scopes = Some(vec!["orchestration:read".to_owned()]);
+        s.auth_session.permissions = None;
+    });
+    settle(&mut rt);
+    assert!(disabled(&rt, "pr-thread-new"));
+    assert!(disabled(&rt, "pr-thread-send"));
+}
+
+#[test]
+fn cached_pr_view_resets_empty_new_thread_toggle_but_preserves_unsent_draft_target() {
+    let (mut rt, _) = page(every_method(), 1360.0);
+    let pr_a = rt
+        .state
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 415)
+        .cloned()
+        .expect("PR 415");
+    let pr_b = rt
+        .state
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 3795)
+        .cloned()
+        .expect("PR 3795");
+    let link_a = crate::ui::prs_issues_view::make_resolved_pr_link(&pr_a);
+    rt.update(move |s, _| {
+        s.apply_pr_link_local_only("thr-rune-port", link_a);
+    });
+    settle(&mut rt);
+
+    // Toggle New thread with empty input -> switch away and back -> resets to existing thread.
+    click(&mut rt, "pr-thread-new");
+    assert!(active(&rt).message_new_thread);
+    rt.update({
+        let pr_b = pr_b.clone();
+        move |s, _| s.open_pull_request_entry(&pr_b)
+    });
+    settle(&mut rt);
+    rt.update({
+        let pr_a = pr_a.clone();
+        move |s, _| s.open_pull_request_entry(&pr_a)
+    });
+    settle(&mut rt);
+    assert!(!active(&rt).message_new_thread);
+
+    // Toggle New thread and type a draft -> switch away and back -> preserves both draft and target.
+    click(&mut rt, "pr-thread-new");
+    type_in(&mut rt, "Draft for fresh thread");
+    settle(&mut rt);
+    rt.update(move |s, _| s.open_pull_request_entry(&pr_b));
+    settle(&mut rt);
+    rt.update(move |s, _| s.open_pull_request_entry(&pr_a));
+    settle(&mut rt);
+    assert!(active(&rt).message_new_thread);
+    assert_eq!(active(&rt).message_input.text, "Draft for fresh thread");
 }

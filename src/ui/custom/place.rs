@@ -2,14 +2,16 @@
 
 //! Where panels go in the window.
 
-use rune::{Color, Cursor, El, Tx, col, row, text};
+use rune::{Color, Cursor, El, Tx, col, icon, row, text};
 use rune_kit::Kit;
 
 use super::panels::frame;
 use super::{find, icons::icon_named, node_at, slot_at};
 use crate::app::{AppState, WorkspaceTab};
 use crate::custom::spec::{Anchor, Panel, Place, Slot};
-use crate::ui::theme::{ICON_LAYERS, icon_tooltip};
+use crate::ui::theme::{
+    CONTROL_H_TOOLBAR, ICON_LAYERS, TabStop as _, icon_tooltip, neutral_selection_fill,
+};
 
 /// The panels in `slot`, by name.
 fn in_slot(s: &AppState, slot: Slot) -> impl Iterator<Item = (&String, &Panel)> {
@@ -37,6 +39,39 @@ pub fn status_bar(s: &AppState, k: &Kit) -> Option<El> {
             .center_y()
             .fill(k.c.bg_base)
             .children(panels.map(|(id, panel)| frame(s, id, panel, k))),
+    )
+}
+
+/// Full-width band at the top of Hub (above the stream), when a panel is in `hub-band`.
+/// Capped in height with scrolling so panels can never push protected `Needs you` controls or the
+/// bottom composer out of the viewport.
+pub fn hub_band(s: &AppState, k: &Kit) -> Option<El> {
+    let mut panels = in_slot(s, Slot::HubBand).peekable();
+    panels.peek()?;
+    let c = &k.c;
+    Some(
+        col()
+            .key("hub-band")
+            .label("Hub band")
+            .w_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .max_h(220.0)
+            .scroll(rune::ScrollSpec::default())
+            .shrink_by(0.0)
+            .gap(8.0)
+            .children(panels.map(|(id, panel)| {
+                let framed = frame(s, id, panel, k);
+                let framed = if panel.width.is_some() { framed } else { framed.w_full() };
+                framed
+                    .min_w(0.0)
+                    .shrink_by(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(k.radius.md)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_weak)
+            })),
     )
 }
 
@@ -186,6 +221,51 @@ pub fn page_tiles(s: &AppState, k: &Kit) -> Vec<El> {
         .collect()
 }
 
+/// Top-bar navigation pills for panels that are pages (`Slot::Page`).
+pub fn top_bar_page_buttons(s: &AppState, k: &Kit) -> Vec<El> {
+    let c = &k.c;
+    let selection = neutral_selection_fill(k);
+    in_slot(s, Slot::Page)
+        .map(|(id, panel)| {
+            let active = s.active_tab == WorkspaceTab::Panel && s.custom.page.as_ref() == Some(id);
+            let glyph = panel.icon.as_deref().and_then(icon_named).unwrap_or(&ICON_LAYERS);
+            let title = panel.title(id).to_owned();
+            let open = id.clone();
+            row()
+                .key(format!("nav-page/{id}"))
+                .role("button")
+                .label(title.clone())
+                .a11y_selected(active)
+                .h(CONTROL_H_TOOLBAR)
+                .px(8.0)
+                .gap(5.0)
+                .radius(k.radius.sm)
+                .center_y()
+                .shrink_by(0.0)
+                .tab_stop(k)
+                .cursor(Cursor::Pointer)
+                .fill(if active { selection } else { Color::TRANSPARENT })
+                .hover_fill(if active { selection } else { c.layer_02 })
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_panel_page(&open);
+                    s.apply_pending_layout_effects(tx);
+                })
+                .child(icon(glyph, 13.0).color(if active { c.icon_accent } else { c.icon_muted }))
+                .child(
+                    text(title)
+                        .font(if active { k.ty.small_medium } else { k.ty.small })
+                        .color(if active { c.text_strong } else { c.text_muted })
+                        .max_w(140.0)
+                        .truncate(),
+                )
+        })
+        .collect()
+}
+
+fn has_exact_key(e: &El, target: &str) -> bool {
+    e.key.as_deref() == Some(target) || e.all_children().any(|c| has_exact_key(c, target))
+}
+
 /// Where r3's own slots are, as the first of these that is on screen.
 fn anchors(slot: Slot) -> Vec<Anchor> {
     let at = |make: fn(String) -> Anchor, keys: &[&str]| {
@@ -193,17 +273,54 @@ fn anchors(slot: Slot) -> Vec<Anchor> {
     };
     match slot {
         Slot::Toolbar => at(Anchor::Before, &["palette-toggle"]),
+        Slot::HubBand => vec![
+            Anchor::First("hub-band-anchor".to_owned()),
+            Anchor::Before("hub-stream-col".to_owned()),
+            Anchor::Before("master-home-stream-col".to_owned()),
+        ],
         Slot::SidebarTop => at(Anchor::First, &["sidebar-mode-lab", "sidebar-mode-boring"]),
         Slot::SidebarBottom => at(Anchor::Last, &["sidebar-mode-lab", "sidebar-mode-boring"]),
         Slot::AboveComposer => at(Anchor::First, &["composer-shell"]),
-        Slot::Rail => at(Anchor::Before, &["rail-settings"]),
+        Slot::Rail => at(Anchor::Before, &["rail-settings", "nav-server"]),
         _ => Vec::new(),
     }
 }
 
 /// Puts the panels that go beside or in place of an element there.
 pub fn anchored(s: &AppState, root: &mut El, k: &Kit) {
+    if !has_exact_key(root, "hub-band")
+        && in_slot(s, Slot::HubBand).next().is_some()
+    {
+        let found = anchors(Slot::HubBand)
+            .into_iter()
+            .find_map(|place| find(root, place.key(), true).map(|path| (place, path)));
+        if let Some((place, target)) = found
+            && let Some((parent, index)) = slot_at(root, &target, &place)
+            && let Some(band) = hub_band(s, k)
+            && let Some(parent) = node_at(root, &parent)
+        {
+            let framed = if matches!(&place, Anchor::First(key) if key == "hub-band-anchor") {
+                band
+            } else {
+                for child in &mut parent.children {
+                    if child
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key == "master-home-stream-col" || key == "hub-stream-col")
+                    {
+                        super::with(child, |c| c.min_h(0.0).shrink_by(1.0));
+                    }
+                }
+                band.px(16.0).pt(8.0)
+            };
+            let index = index.min(parent.children.len());
+            parent.children.insert(index, framed);
+        }
+    }
     for (id, panel) in &s.custom.look.spec.panels {
+        if matches!(panel.place, Place::Slot(Slot::HubBand)) {
+            continue;
+        }
         let places = match &panel.place {
             Place::Slot(slot) => anchors(*slot),
             Place::At(anchor) => vec![anchor.clone()],

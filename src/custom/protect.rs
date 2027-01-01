@@ -13,6 +13,8 @@ const PROTECTED: &[(&str, &str)] = &[
     ("settings-*", SETTINGS),
     ("custom-*", "it is where customizations are undone"),
     ("ui-change/*", "it is where customizations are undone"),
+    ("ui-preview-bar", "it is where customizations are undone"),
+    ("ui-preview-*", "it is where customizations are undone"),
     ("connect-*", TRUST),
     ("cloud-*", TRUST),
     ("peer-link-*", TRUST),
@@ -39,6 +41,35 @@ const PROTECTED: &[(&str, &str)] = &[
     ("master-working-stop/*", ASKS),
     ("master-event-impl/*", ASKS),
     ("master-batch-settle/*", ASKS),
+    ("master-custom-cta/*", ASKS),
+    ("master-custom-open/*", ASKS),
+    ("hub-needs*", ASKS),
+    ("hub-ask*", ASKS),
+    ("hub-to*", TRUST),
+    ("hub-env-pill*", TRUST),
+    ("hub-event-action/*", ASKS),
+    ("hub-event-resolve", ASKS),
+    ("hub-event-reopen", ASKS),
+    ("hub-event-dismiss", ASKS),
+    ("hub-event-route*", ACCESS),
+    ("hub-source-route/*", ACCESS),
+    ("hub-test-run", ASKS),
+    ("hub-test-json", ASKS),
+    ("nav-server-menu*", TRUST),
+    ("nav-server-list", TRUST),
+    ("nav-server-item/*", TRUST),
+    ("nav-server-set-home/*", TRUST),
+    ("nav-server-add", TRUST),
+    ("github-setup*", TRUST),
+    ("github-onboarding*", TRUST),
+    ("github-install", ACCESS),
+    ("github-script", TRUST),
+    ("github-route/*", ACCESS),
+    ("github-delivery/*", ACCESS),
+    ("github-wake", ACCESS),
+    ("onboard-github*", TRUST),
+    ("source-secret*", TRUST),
+    ("source-rule*", ACCESS),
     ("child-approval/*", ASKS),
     ("subagent-asks/*", ASKS),
     ("child-thread-approvals-banner", ASKS),
@@ -100,6 +131,9 @@ const PROTECTED: &[(&str, &str)] = &[
     ("pr-comment-*", ASKS),
     ("issue-comment-*", ASKS),
     ("issue-toggle-state", ASKS),
+    ("pr-actions", MERGES),
+    ("pr-page-actions", MERGES),
+    ("pr-thread-send", ASKS),
     ("pr-page-approve", MERGES),
     ("pr-page-merge*", MERGES),
     ("pr-page/merge-method", MERGES),
@@ -137,8 +171,109 @@ const STRUCTURAL: &[&str] = &[
     "toolbar",
 ];
 
-pub fn is_protected(key: &str) -> bool {
+/// Exact legacy ↔ new key alias pairs (non-transitive, one hop).
+const EXACT_ALIASES: &[(&str, &str)] = &[
+    ("nav-rail", "nav-bar"),
+    ("rail-master", "nav-hub"),
+    ("rail-threads", "nav-threads"),
+    ("rail-prs", "nav-prs"),
+    ("rail-automations", "nav-automations"),
+    ("rail-usage", "nav-server"),
+    ("rail-usage", "nav-usage"),
+    ("rail-settings", "nav-server"),
+    ("rail-settings", "nav-settings"),
+    ("master-home-env-pill", "hub-to"),
+];
+
+fn has_key_boundary(rest: &str) -> bool {
+    rest.is_empty() || rest.starts_with(['-', '/', '*'])
+}
+
+fn may_alias(s: &str) -> bool {
+    s.starts_with("nav-")
+        || s.starts_with("rail-")
+        || s.starts_with("master-")
+        || s.starts_with("hub-")
+}
+
+/// Alternate legacy/new keys equivalent to `key` (one hop, non-transitive).
+pub fn key_aliases(key: &str) -> Vec<String> {
+    if !may_alias(key) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push = |alias: String| {
+        if alias != key && !out.contains(&alias) {
+            out.push(alias);
+        }
+    };
+
+    for &(a, b) in EXACT_ALIASES {
+        if key == a {
+            push(b.to_owned());
+        } else if key == b {
+            push(a.to_owned());
+        }
+    }
+
+    if let Some(rest) = key.strip_prefix("rail-page/") {
+        push(format!("nav-page/{rest}"));
+    } else if let Some(rest) = key.strip_prefix("nav-page/") {
+        push(format!("rail-page/{rest}"));
+    }
+
+    if let Some(rest) = key.strip_prefix("master-needs-you")
+        && has_key_boundary(rest)
+    {
+        push(format!("hub-needs{rest}"));
+    }
+    if let Some(rest) = key.strip_prefix("hub-needs-you")
+        && has_key_boundary(rest)
+    {
+        push(format!("master-needs-you{rest}"));
+        push(format!("hub-needs{rest}"));
+    } else if let Some(rest) = key.strip_prefix("hub-needs")
+        && has_key_boundary(rest)
+    {
+        push(format!("master-needs-you{rest}"));
+    }
+
+    if let Some(rest) = key.strip_prefix("master-home-")
+        && !rest.starts_with("env-pill/")
+    {
+        push(format!("hub-{rest}"));
+    } else if let Some(rest) = key.strip_prefix("master-") {
+        push(format!("hub-{rest}"));
+    } else if let Some(rest) = key.strip_prefix("hub-")
+        && !rest.starts_with("env-pill")
+    {
+        push(format!("master-home-{rest}"));
+        push(format!("master-{rest}"));
+    }
+
+    out
+}
+
+/// Whether `pattern` matches `key` directly or through any safe legacy/new key alias.
+pub fn matches_with_aliases(pattern: &str, key: &str) -> bool {
+    if matches(pattern, key) {
+        return true;
+    }
+    if !may_alias(key) && !may_alias(pattern) {
+        return false;
+    }
+    if key_aliases(key).iter().any(|alias| matches(pattern, alias)) {
+        return true;
+    }
+    key_aliases(pattern).iter().any(|alias| matches(alias, key))
+}
+
+fn is_protected_direct(key: &str) -> bool {
     PROTECTED.iter().any(|(pattern, _)| matches(pattern, key))
+}
+
+pub fn is_protected(key: &str) -> bool {
+    is_protected_direct(key) || key_aliases(key).iter().any(|alias| is_protected_direct(alias))
 }
 
 /// Whether `key` is a list whose rows can ask the user for something. They are built after what is
@@ -148,11 +283,12 @@ pub fn may_hold_protected(key: &str) -> bool {
         || key.starts_with("master-stream/")
         || key.starts_with("master-needs-you")
         || key.starts_with("master-sheet")
+        || key.starts_with("hub-stream/")
+        || key.starts_with("hub-needs")
+        || key.starts_with("hub-sheet")
 }
 
-/// Why `pattern` can't be customized, when it names a protected element. A wider pattern may still
-/// cover some; those are left alone when the rules meet them, by [`is_protected`].
-pub fn why_protected(pattern: &str) -> Option<&'static str> {
+fn why_protected_direct(pattern: &str) -> Option<&'static str> {
     PROTECTED
         .iter()
         .find(|(protected, _)| {
@@ -164,6 +300,13 @@ pub fn why_protected(pattern: &str) -> Option<&'static str> {
                         .is_some_and(|stem| pattern.starts_with(stem)))
         })
         .map(|(_, why)| *why)
+}
+
+/// Why `pattern` can't be customized, when it names a protected element. A wider pattern may still
+/// cover some; those are left alone when the rules meet them, by [`is_protected`].
+pub fn why_protected(pattern: &str) -> Option<&'static str> {
+    why_protected_direct(pattern)
+        .or_else(|| key_aliases(pattern).into_iter().find_map(|alias| why_protected_direct(&alias)))
 }
 
 /// The protected keys, together with why.
@@ -216,6 +359,7 @@ mod tests {
             "master-ask-allow/env/thr/req",
             "master-ask/item",
             "master-home-env-pill",
+            "nav-server-set-home/env-1",
             "master-reply-banner",
             "master-sheet-reply-input",
             "master-launch-perm",
@@ -250,18 +394,102 @@ mod tests {
             "browser-setup-copy",
             "browser-file-save",
             "browser-download-save",
+            "hub-needs",
+            "hub-needs-section",
+            "hub-ask/1",
+            "hub-ask-allow/e/t/r",
+            "hub-to",
+            "hub-env-pill",
+            "hub-event-action/ev1",
+            "hub-reply-banner",
+            "hub-launch-perm",
+            "ui-preview-bar",
+            "ui-preview-before",
+            "ui-preview-undo",
+            "pr-actions",
+            "pr-page-actions",
+            "pr-thread-send",
+            "github-setup-btn",
+            "onboard-github-connect",
+            "source-secret-token",
+            "source-rule-edit",
         ] {
             assert!(is_protected(key), "{key}");
             assert!(why_protected(key).is_some(), "{key}");
         }
         assert!(why_protected("settings-n*").is_some());
         assert!(why_protected("question/*").is_some());
+        assert!(why_protected("hub-needs*").is_some());
+        assert!(why_protected("hub-ask*").is_some());
+        assert!(why_protected("hub-event-action/*").is_some());
+        assert!(why_protected("ui-preview-*").is_some());
+        assert!(why_protected("github-setup*").is_some());
+        assert!(why_protected("onboard-github*").is_some());
+        assert!(why_protected("source-secret*").is_some());
+        assert!(why_protected("source-rule*").is_some());
         assert!(may_hold_protected("timeline-turns/t1"));
         assert!(may_hold_protected("master-stream/master-scroll"));
         assert!(may_hold_protected("master-needs-you-rail"));
-        for key in ["nav-rail", "rail-settings", "thread/abc", "composer-card", "toolbar-leading", "pr-page/1", "item/a"] {
+        assert!(may_hold_protected("hub-stream/scroll"));
+        assert!(may_hold_protected("hub-needs-section"));
+        assert!(may_hold_protected("hub-sheet-0"));
+        for key in [
+            "nav-rail",
+            "nav-bar",
+            "nav-hub",
+            "nav-threads",
+            "nav-prs",
+            "nav-automations",
+            "nav-server",
+            "rail-settings",
+            "hub-band",
+            "hub-header",
+            "hub-row/env/t1",
+            "thread/abc",
+            "composer-card",
+            "toolbar-leading",
+            "pr-page/1",
+            "item/a",
+        ] {
             assert!(!is_protected(key) && why_protected(key).is_none(), "{key}");
         }
+    }
+
+    #[test]
+    fn key_aliases_match_bidirectionally_without_cross_talk() {
+        for (pattern, key) in [
+            ("nav-rail", "nav-bar"),
+            ("nav-bar", "nav-rail"),
+            ("rail-master", "nav-hub"),
+            ("nav-hub", "rail-master"),
+            ("rail-threads", "nav-threads"),
+            ("nav-threads", "rail-threads"),
+            ("rail-prs", "nav-prs"),
+            ("nav-prs", "rail-prs"),
+            ("rail-automations", "nav-automations"),
+            ("nav-automations", "rail-automations"),
+            ("rail-usage", "nav-server"),
+            ("rail-settings", "nav-server"),
+            ("nav-server", "rail-usage"),
+            ("nav-server", "rail-settings"),
+            ("rail-page/*", "nav-page/standup"),
+            ("nav-page/*", "rail-page/standup"),
+            ("master-home-*", "hub-header"),
+            ("hub-*", "master-home-header"),
+            ("master-stream/*", "hub-stream/main"),
+            ("hub-stream/*", "master-stream/main"),
+            ("master-row/*", "hub-row/env/t1"),
+            ("hub-row/*", "master-row/env/t1"),
+            ("master-needs-you*", "hub-needs-rail"),
+            ("hub-needs*", "master-needs-you-rail"),
+            ("master-home-env-pill", "hub-to"),
+            ("hub-to", "master-home-env-pill"),
+        ] {
+            assert!(matches_with_aliases(pattern, key), "{pattern} should match {key}");
+        }
+        assert!(!matches_with_aliases("rail-usage", "rail-settings"));
+        assert!(!matches_with_aliases("rail-settings", "rail-usage"));
+        assert!(!matches_with_aliases("master-home-header", "master-header"));
     }
 
     #[test]

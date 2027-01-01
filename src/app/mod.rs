@@ -18,6 +18,7 @@ mod environments;
 mod events;
 mod file_edit;
 mod file_tree;
+pub mod github_onboarding;
 mod idle_cache;
 mod issue_detail;
 mod item_details;
@@ -64,6 +65,7 @@ pub use add_project::{
 };
 pub use attention::{AttentionItem, AttentionKind};
 pub use automations::{
+    HubTestPreset, HubTester,
     TaskForm, TaskRepeat, TaskWorkspace, WorkflowDefinitionsState, WorkflowReply,
     workflow_reason_key,
 };
@@ -83,19 +85,19 @@ pub use environments::{
 pub use item_details::{DetailStatus, ItemDetails};
 pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
 pub use master_feed::{
-    CUSTOM_EVENT_ROW_ENV, HqCustomEventRow, HqDecideReason, HqLiveItem, HqPrFact,
-    HqPrPickerState, HqPrState, HqProjection, HqReceiptItem, HqRowLevel, HqThreadRow, HqTurnSpan,
-    MasterComposerMode, MasterFeedEntry, MasterFeedKind, MasterFeedState, MasterLaunchDraft,
-    MasterSheetKind, MasterSheetLayer, MasterStreamRef, NeedsYouSlot,
+    CUSTOM_EVENT_ROW_ENV, HubFrom, HubUnreadTarget, HqCustomEventRow, HqDecideReason, HqLiveItem,
+    HqPrFact, HqPrPickerState, HqPrState, HqProjection, HqReceiptItem, HqRowLevel, HqThreadRow,
+    HqTurnSpan, MasterComposerMode, MasterFeedEntry, MasterFeedKind, MasterFeedState,
+    MasterLaunchDraft, MasterSheetKind, MasterSheetLayer, MasterStreamRef, NeedsYouSlot,
 };
 #[cfg(test)]
-pub use master_feed::{HubEventOrigin, PrFlipKind};
+pub use master_feed::{HUB_DOCK_MIN_SHEET_W, HUB_DOCK_MIN_W, HubEventOrigin, PrFlipKind};
 pub use master_thread::{
-    MASTER_ATTACHMENT_TARGET, MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H,
-    MASTER_CHATBOX_MIN_W, MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_MODEL_TARGET,
-    MASTER_NEW_WORK_ATTACHMENT_TARGET, MASTER_NEW_WORK_INPUT_KEY, MASTER_NEW_WORK_MODEL_TARGET,
-    MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterMentionCandidate,
-    MasterThreadState, in_popout_window,
+    HUB_SCROLL_KEY, HubRecipient, MASTER_ATTACHMENT_TARGET, MASTER_CHATBOX_MAX_H,
+    MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W, MASTER_COMMAND_LIST_KEY,
+    MASTER_INPUT_KEY, MASTER_MODEL_TARGET, MASTER_NEW_WORK_ATTACHMENT_TARGET,
+    MASTER_NEW_WORK_INPUT_KEY, MASTER_NEW_WORK_MODEL_TARGET, MASTER_SCROLL_KEY,
+    MasterMentionCandidate, MasterThreadState, in_popout_window,
 };
 #[cfg(test)]
 pub use master_thread::{MASTER_CHATBOX_DEFAULT_H, MASTER_CHATBOX_DEFAULT_W};
@@ -590,10 +592,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pr_search_query: TextEdit,
     pub pr_confirm_merge: Option<PrConfirmMerge>,
     /// The pull request open on the Pull Requests page. `active_pr_view` is shared with the right
-    /// panel, so this is what brings the page back to it.
+    /// panel and Hub PR sheet, so this is what brings the page back to it.
     pub pr_page_key: Option<String>,
-    pub pr_page_tab: PrViewTab,
-    /// The pull request whose merge methods are listed on the page.
+    /// The pull request whose merge methods menu is open.
     pr_merge_menu: Option<String>,
     /// Whether a page with room for one of them shows the pull request, not the list.
     pub pr_page_detail_open: bool,
@@ -646,6 +647,12 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub workflow_replies: HashMap<(String, String), WorkflowReply>,
     /// Workflow definition files editor state (`workflows.getDefinition` / save / delete).
     pub workflow_defs: WorkflowDefinitionsState,
+    /// Setting up GitHub → Hub.
+    pub github_onboarding: github_onboarding::GithubOnboarding,
+    /// The menu under the server's name in the top bar.
+    pub nav_server_menu_open: bool,
+    /// The `r3 hub` tester on the Automations page.
+    pub hub_tester: HubTester,
     pub scheduled_tasks: Vec<ScheduledTaskSummary>,
     pub scheduled_tasks_feed: FeedState,
     /// Whether `SubscribeScheduledTasks` has already been requested for the current connection.
@@ -969,13 +976,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub last_network_online: Option<bool>,
     pub last_network_kind: Option<rune::NetworkKind>,
     pub popout_threads: HashMap<String, rune::WindowHandle>,
-    pub master_popout: Option<rune::WindowHandle>,
-    pub master_popout_focused: bool,
     pub popout_composers: HashMap<String, TextEdit>,
     pub pending_popout_thread: Option<String>,
-    pub pending_popout_master: bool,
     pub(super) pending_copy: Option<String>,
-    /// Window-global Master Thread orchestrator (`⌘.` / `⌘0` floating chatbox, pop-out HUD).
+    /// Window-global Master Thread orchestrator (`⌘.` / `⌘0` floating chatbox).
     pub master: MasterThreadState,
     /// App-global Master Control Center stream, Split Rail state, and composer modes (never
     /// swapped out when focusing another server).
@@ -1469,6 +1473,7 @@ impl AppState {
         } else {
             Default::default()
         };
+        state.github_onboarding.may_offer = with_bridge && !is_headless_snap;
         state.master_feed = if with_bridge && !is_headless_snap {
             MasterFeedState::load_persisted()
         } else {
@@ -1900,9 +1905,15 @@ impl AppState {
         {
             crate::protocol::reconcile_subagent_items(tl, &subs);
         }
-        self.timelines
+        let has_items = self
+            .timelines
             .get(thread_id)
-            .is_some_and(|tl| !tl.is_empty())
+            .is_some_and(|tl| !tl.is_empty());
+        if has_items {
+            let env_id = self.environment.environment_id.clone();
+            self.record_thread_takeaway_from_env_slice(&env_id, thread_id);
+        }
+        has_items
     }
 
     /// Moves pre-extracted timeline items, run IDs, history pagination, queued runs, active run,
@@ -2038,6 +2049,8 @@ impl AppState {
                 continue;
             }
             if let Some(evict) = self.timeline_lru.remove(idx) {
+                let env_id = self.environment.environment_id.clone();
+                self.record_thread_takeaway_from_env_slice(&env_id, &evict);
                 self.timelines.remove(&evict);
                 self.timeline_run_ids.remove(&evict);
                 self.thread_history.remove(&evict);
@@ -2108,6 +2121,15 @@ impl AppState {
         thread_id: String,
         page: Arc<CachedThreadPage>,
     ) {
+        let env_id = self.environment.environment_id.clone();
+        if !env_id.is_empty() {
+            self.record_thread_takeaway_from_items(
+                &env_id,
+                &thread_id,
+                &page.items,
+                page.shell_hint.as_deref(),
+            );
+        }
         self.cached_thread_page_order.retain(|id| id != &thread_id);
         self.cached_thread_page_order.push_back(thread_id.clone());
         self.cached_thread_pages.insert(thread_id, page);
@@ -2115,6 +2137,16 @@ impl AppState {
             let Some(oldest) = self.cached_thread_page_order.pop_front() else {
                 break;
             };
+            if !env_id.is_empty()
+                && let Some(evicted) = self.cached_thread_pages.get(&oldest).cloned()
+            {
+                self.record_thread_takeaway_from_items(
+                    &env_id,
+                    &oldest,
+                    &evicted.items,
+                    evicted.shell_hint.as_deref(),
+                );
+            }
             self.cached_thread_pages.remove(&oldest);
             if !self.timelines.contains_key(&oldest) {
                 self.thread_sequences.remove(&oldest);
@@ -2178,6 +2210,7 @@ impl AppState {
             *self.browser = Browser::default();
             self.custom_snooze = None;
             self.master_feed.snooze_menu_target = None;
+            self.master_feed.context_menu_target = None;
             self.snooze_announced_wakes.clear();
             self.new_group_dialog = None;
             if self.active_modal == ActiveModal::NewGroup {
@@ -2211,7 +2244,6 @@ impl AppState {
                 }
             }
             self.focused_popout_windows.clear();
-            self.close_master_popout();
         }
         self.requested_asset_previews.clear();
         self.requested_html_artifacts.clear();
@@ -2245,6 +2277,8 @@ impl AppState {
         self.cached_thread_page_order.clear();
         self.thread_sequences.clear();
         self.in_flight_idle_prefetches.clear();
+        let reset_env = self.environment.environment_id.clone();
+        self.clear_master_prefetches_for_env(&reset_env);
         self.thread_hover_prefetch_pending = None;
         self.thread_hover_prefetch_at = None;
         self.initial_inbox_prewarmed_env = None;
@@ -2653,6 +2687,11 @@ impl AppState {
         self.scoped_diff_order
             .retain(|scope| self.scoped_diffs.contains_key(scope));
 
+        // Preserve lightweight Hub takeaways before sweeping heavy timelines and cached pages,
+        // and clear `preview_prefetched` so rows lacking a cached takeaway can re-prefetch cleanly.
+        self.snapshot_focus_takeaways_before_clear();
+        self.master_feed.clear_all_preview_prefetched();
+
         // Drop all unpinned hydrated timelines, closed item details, and in-memory cached thread pages (still on disk).
         self.prune_timelines_to_cap(0);
         self.item_details.prune_closed(0, 0);
@@ -3051,6 +3090,12 @@ impl AppState {
                 .get(&tid)
                 .is_none_or(|cur| page.snapshot_sequence > cur.snapshot_sequence);
             if should_insert {
+                self.record_thread_takeaway_from_items(
+                    expected_env_id,
+                    &tid,
+                    &page.items,
+                    page.shell_hint.as_deref(),
+                );
                 self.store_cached_thread_page(tid, page);
             }
         }
@@ -3070,7 +3115,7 @@ impl AppState {
     }
 
     pub fn any_window_focused(&self) -> bool {
-        self.window_focused || self.master_popout_focused || !self.focused_popout_windows.is_empty()
+        self.window_focused || !self.focused_popout_windows.is_empty()
     }
 
     /// The Dock badge while r3 is in the background: threads in the inbox that need you, have a
@@ -3489,21 +3534,6 @@ impl AppState {
     }
 
     pub fn handle_popout_focus(&mut self, focused: bool, tx: &mut rune::Tx) {
-        if tx
-            .window_key()
-            .is_some_and(crate::ui::popout::is_master_popout_key)
-        {
-            self.master_popout_focused = focused;
-            if focused {
-                if let Some(mid) = self.master_thread_id().map(str::to_owned) {
-                    self.mark_thread_visited(&mid);
-                }
-            } else {
-                self.quit_hold.focus_lost();
-            }
-            self.sync_dock_badge();
-            return;
-        }
         let Some(tid) = tx
             .window_key()
             .and_then(crate::ui::popout::thread_id_from_window_key)
@@ -3522,46 +3552,6 @@ impl AppState {
     }
 
     pub fn handle_popout_closed(&mut self, tx: &mut rune::Tx) {
-        if tx
-            .window_key()
-            .is_some_and(crate::ui::popout::is_master_popout_key)
-        {
-            self.master_popout = None;
-            self.master_popout_focused = false;
-            self.master_feed.clear_popout_nav_history();
-            if self.master_feed.new_work.in_popout && self.is_master_new_work_active() {
-                self.reset_master_composer_mode();
-            }
-            let kept_in_master = self.is_master_surface_visible();
-            if !kept_in_master {
-                if self.dictating_master() {
-                    self.stop_dictation();
-                }
-                self.master.input.focused = false;
-                self.master.switch_menu_open = false;
-                self.master.mention_open = false;
-                self.close_master_model_picker_if_open();
-                if let Some(mid) = self.master_thread_id().map(str::to_owned) {
-                    let kept_in_main = self.selected_thread.as_deref() == Some(mid.as_str());
-                    let kept_in_rp = self.right_panel_by_thread.values().any(|st| {
-                        st.surfaces.iter().any(|sf| {
-                            matches!(
-                                &sf.kind,
-                                RightPanelSurfaceKind::SideChat { thread_id, .. }
-                                    | RightPanelSurfaceKind::Subagent { thread_id, .. }
-                                    if thread_id == &mid
-                            )
-                        })
-                    });
-                    if !kept_in_main && !kept_in_rp {
-                        self.send_live(ClientCommand::UnsubscribeSideThread(mid));
-                    }
-                }
-            }
-            tx.request_cold_trim();
-            self.sync_dock_badge();
-            return;
-        }
         let Some(tid) = tx
             .window_key()
             .and_then(crate::ui::popout::thread_id_from_window_key)

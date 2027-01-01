@@ -34,9 +34,10 @@ use crate::protocol::{ThreadPrBadge, ThreadShell};
 use crate::ui::custom::{list_row, memo};
 use crate::ui::theme::{
     Button, CONTROL_H_MD, FastHasher, ICON_CHECK_CIRCLE, ICON_CHEVRON_DOWN, ICON_CLOCK_HISTORY,
-    ICON_CLOSE, ICON_COMPOSE, ICON_LIST_FILTER, ICON_PLUS, ICON_SEARCH, SCROLL_FADE,
+    ICON_CLOSE, ICON_COMPOSE, ICON_LIST_FILTER, ICON_PLUS, ICON_SEARCH, ICON_SPARK, SCROLL_FADE,
     TabStop as _, close_icon_btn, h_hairline, hash_unordered, icon_tile, icon_tooltip, is_dark,
-    loading_spinner, meta_font, meta_medium_font, num, pr_look, project_hue, status_dot,
+    loading_spinner, meta_font, meta_medium_font, neutral_selection_fill, num, pr_look,
+    project_hue, status_dot,
 };
 
 
@@ -159,8 +160,8 @@ fn scoped_empty_hint(elsewhere: &[(usize, &str)]) -> String {
 
 /// What the thread list keeps for itself above the open shelves: about three rows.
 const MIN_THREAD_LIST_H: f32 = 160.0;
-/// The toolbar, the search row, the bottom Master dock and the window's bottom edge.
-const SIDEBAR_CHROME_H: f32 = 148.0;
+/// The toolbar, the pinned Hub Feed item, the search row, the bottom Master dock and the window's bottom edge.
+const SIDEBAR_CHROME_H: f32 = 192.0;
 /// The tallest one open shelf gets, and all of them together, however tall the window is.
 const MAX_SHELF_H: f32 = 260.0;
 const MAX_SHELVES_H: f32 = 420.0;
@@ -1664,8 +1665,10 @@ pub(super) fn build_boring_sidebar(s: &AppState, k: &Kit) -> El {
     };
     let selected = if filtering && s.search.focused {
         results.get(cursor).cloned()
-    } else {
+    } else if s.on_threads_page() {
         s.selected_thread.clone()
+    } else {
+        None
     };
 
     let mut search_bar = row()
@@ -2166,6 +2169,7 @@ pub(super) fn sidebar_memo_version_with_data(
             v.fallback_state.as_deref().hash(ch);
         },
     );
+    s.on_threads_page().hash(&mut h);
     s.selected_thread.hash(&mut h);
     s.sidebar_hovered_thread.hash(&mut h);
     s.sidebar_hovered_group.hash(&mut h);
@@ -2273,6 +2277,110 @@ pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit
     sidebar_memo_version_with_data(s, sidebar_data_hash(s), width, win_h, k)
 }
 
+/// Pinned `✦ Hub Feed` navigation entry at the top of the left sidebar so returning to the Hub
+/// feed from any thread is always one click away (and visibly active while viewing Hub Feed).
+fn sidebar_hub_home_row(s: &AppState, k: &Kit) -> El {
+    let active = s.active_tab == crate::app::WorkspaceTab::Master;
+    let needs_you = s.hub_needs_count();
+    let is_busy = s.is_master_busy();
+    let ver = (is_dark(k), active, needs_you, is_busy);
+    memo("sidebar-hub-home-wrap", ver, || {
+        let c = &k.c;
+        let selection = neutral_selection_fill(k);
+        let mut btn = row()
+            .key("sidebar-hub-home")
+            .role("button")
+            .tab_stop(k)
+            .a11y_selected(active)
+            .label(match needs_you {
+                0 => "Hub Feed".to_owned(),
+                1 => "Hub Feed, 1 needs you".to_owned(),
+                n => format!("Hub Feed, {n} need you"),
+            })
+            .w_full()
+            .h(32.0)
+            .px(8.0)
+            .gap(7.0)
+            .radius(k.radius.md)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .fill(if active { selection } else { Color::TRANSPARENT })
+            .border(
+                1.0,
+                if active {
+                    c.border_weak
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(if active { selection } else { c.layer_02 })
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_master_home(tx))
+            .child(
+                row()
+                    .size(18.0, 18.0)
+                    .radius(9.0)
+                    .center()
+                    .shrink_by(0.0)
+                    .fill(if active {
+                        c.bg_accent.alpha(0.18)
+                    } else {
+                        c.layer_02
+                    })
+                    .child(if is_busy {
+                        loading_spinner(10.0, c.text_accent)
+                    } else {
+                        icon(&ICON_SPARK, 10.5).color(if active {
+                            c.text_accent
+                        } else {
+                            c.icon_muted
+                        })
+                    }),
+            )
+            .child(
+                text("Hub Feed")
+                    .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                    .color(if active { c.text_strong } else { c.text_base })
+                    .nowrap(),
+            )
+            .child(el().grow(1.0));
+
+        if needs_you > 0 {
+            let label = if needs_you > 99 {
+                "99+".to_owned()
+            } else {
+                needs_you.to_string()
+            };
+            btn = btn.child(
+                row()
+                    .key("sidebar-hub-home-badge")
+                    .h(16.0)
+                    .min_w(16.0)
+                    .px(4.5)
+                    .radius(8.0)
+                    .center()
+                    .shrink_by(0.0)
+                    .fill(c.warning.fg.alpha(0.16))
+                    .border(1.0, c.warning.fg.alpha(0.30))
+                    .child(num(label, k.ty.small_medium, c.warning.fg)),
+            );
+        } else {
+            btn = btn.child(status_dot(c.success.fg));
+        }
+
+        btn = btn.child(text("⌘0").font(k.ty.small).color(c.text_faint).nowrap());
+
+        col()
+            .w_full()
+            .px(6.0)
+            .pt(6.0)
+            .pb(4.0)
+            .gap(6.0)
+            .shrink_by(0.0)
+            .child(btn)
+            .child(h_hairline(k).key("sidebar-hub-home-div"))
+    })
+}
+
 pub fn sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
     let data_hash = sidebar_data_hash(s);
     let version = sidebar_memo_version_with_data(s, data_hash, width, win_h, k);
@@ -2294,14 +2402,14 @@ pub fn sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
         };
         col().w_full().h_full().min_h(0.0).child(inner)
     });
-    let master_home = (!s.needs_connection()).then(|| crate::ui::master_home::sidebar_master_home(s, k));
+    let hub_home = (!s.needs_connection()).then(|| sidebar_hub_home_row(s, k));
     let dock = (!s.needs_connection() && !s.is_master_page_active())
         .then(|| crate::ui::master_thread::sidebar_master_dock(s, k));
     col()
         .w_full()
         .h_full()
         .min_h(0.0)
-        .children(master_home)
+        .children(hub_home)
         .child(list.grow(1.0).min_h(0.0))
         .children(dock)
 }

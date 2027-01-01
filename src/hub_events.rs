@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +55,60 @@ impl CustomEventLevel {
             other => Err(format!(
                 "invalid level \"{other}\" (expected decide, unread, or receipt)"
             )),
+        }
+    }
+}
+
+/// Where the user wants the events of one source to land, whatever level they come with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubRoute {
+    Decide,
+    Unread,
+    Receipt,
+    /// Not in Hub at all.
+    Off,
+}
+
+impl HubRoute {
+    pub const ALL: [Self; 4] = [Self::Decide, Self::Unread, Self::Receipt, Self::Off];
+
+    /// The part of Hub it is, in the words Hub uses.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Decide => "Needs you",
+            Self::Unread => "Stream",
+            Self::Receipt => "Quiet",
+            Self::Off => "Off",
+        }
+    }
+
+    /// The name in `--level` and in element keys.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Decide => "decide",
+            Self::Unread => "unread",
+            Self::Receipt => "receipt",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn level(self) -> Option<CustomEventLevel> {
+        match self {
+            Self::Decide => Some(CustomEventLevel::Decide),
+            Self::Unread => Some(CustomEventLevel::Unread),
+            Self::Receipt => Some(CustomEventLevel::Receipt),
+            Self::Off => None,
+        }
+    }
+}
+
+impl CustomEventLevel {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Decide => "decide",
+            Self::Unread => "unread",
+            Self::Receipt => "receipt",
         }
     }
 }
@@ -307,6 +362,86 @@ fn clean_multiline(raw: &str, max_chars: usize) -> Option<String> {
     } else {
         Some(trimmed.chars().take(max_chars).collect())
     }
+}
+
+/// The source an event counts as: the one it names, or else what it is about.
+pub fn source_of(input: &CustomEventInput) -> String {
+    input.source.clone().unwrap_or_else(|| {
+        if input.pr.is_some() { "github".to_owned() } else { "custom".to_owned() }
+    })
+}
+
+/// A source's name as Hub shows it.
+pub fn source_label(source: &str) -> String {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "" | "custom" => "Custom".to_owned(),
+        "github" | "gh" => "GitHub".to_owned(),
+        "gitlab" => "GitLab".to_owned(),
+        "ci" => "CI".to_owned(),
+        "you" => "You".to_owned(),
+        _ => {
+            let mut chars = source.trim().chars();
+            chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        }
+    }
+}
+
+/// What the user wrote after `/hub`, as an event. It is pushed right here, without an agent.
+pub fn local_event(title: &str) -> Option<CustomEventInput> {
+    Some(CustomEventInput {
+        source: Some("you".to_owned()),
+        title: Some(clean_single_line(title, MAX_TITLE_CHARS)?),
+        ..CustomEventInput::default()
+    })
+}
+
+/// `word` as one word of a shell command.
+pub fn shell_word(word: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'@');
+    if !word.is_empty() && word.bytes().all(plain) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The `r3 hub` command that pushes, resolves or dismisses `input`.
+pub fn cli_command(input: &CustomEventInput) -> String {
+    let mut words = vec!["r3".to_owned(), "hub".to_owned()];
+    let mut flag = |name: &str, value: Option<&str>| {
+        if let Some(value) = value {
+            words.push(name.to_owned());
+            words.push(shell_word(value));
+        }
+    };
+    match input.action {
+        CustomEventAction::Upsert => {
+            flag("--key", input.key.as_deref());
+            flag("--level", Some(input.level.name()));
+            flag("--source", input.source.as_deref());
+            flag("--badge", input.badge.as_deref());
+            flag("--title", input.title.as_deref());
+            flag("--summary", input.summary.as_deref());
+            flag("--repo", input.repo.as_deref());
+            flag("--pr", input.pr.map(|n| n.to_string()).as_deref());
+            flag("--url", input.url.as_deref());
+            flag("--prompt", input.prompt.as_deref());
+            flag("--thread", input.thread_id.as_deref());
+            flag("--env", input.env_id.as_deref());
+            words.insert(2, "push".to_owned());
+            if input.notify == Some(false) {
+                words.push("--no-notify".to_owned());
+            }
+        }
+        action => {
+            flag("--title", input.title.as_deref());
+            flag("--summary", input.summary.as_deref());
+            let verb = if action == CustomEventAction::Resolve { "resolve" } else { "dismiss" };
+            words.insert(2, verb.to_owned());
+            words.insert(3, shell_word(input.key.as_deref().unwrap_or_default()));
+        }
+    }
+    words.join(" ")
 }
 
 /// Validates that `raw` is a clean `http://` or `https://` URL with a host.
@@ -581,12 +716,14 @@ pub fn default_events_file() -> Option<PathBuf> {
     app_file_path(HUB_EVENTS_FILE)
 }
 
-fn now_epoch_ms() -> i64 {
+fn now_epoch_ms_and_sub_ms_ns() -> (u128, u32) {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+        .map(|d| (d.as_millis(), d.subsec_nanos() % 1_000_000))
+        .unwrap_or((0, 0))
 }
+
+static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically writes one spool file into `inbox_dir` for the running (or next) `r3` instance.
 pub fn enqueue_to_inbox(inbox_dir: &Path, inputs: &[CustomEventInput]) -> Result<PathBuf, String> {
@@ -601,8 +738,11 @@ pub fn enqueue_to_inbox(inbox_dir: &Path, inputs: &[CustomEventInput]) -> Result
     for input in inputs {
         validate_input(input)?;
     }
-    let ts = now_epoch_ms().max(0);
-    let file_name = format!("{ts:016}-{}.json", Uuid::new_v4());
+    let (ts_ms, sub_ms_ns) = now_epoch_ms_and_sub_ms_ns();
+    let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+    // Keep the 16-digit epoch-ms prefix for compatibility with existing spool files, and add
+    // sub-millisecond nanoseconds + a monotonic counter so rapid back-to-back pushes drain FIFO.
+    let file_name = format!("{ts_ms:016}-{sub_ms_ns:06}-{seq:08}-{}.json", Uuid::new_v4());
     let target = inbox_dir.join(file_name);
     let bytes = serde_json::to_vec(inputs).map_err(|e| format!("failed to encode events: {e}"))?;
     write_private_atomic(&target, &bytes)
@@ -1285,7 +1425,58 @@ Found 2 PR updates:
         assert_eq!(drained[4].action, CustomEventAction::Dismiss);
         assert!(drain_inbox(&inbox).is_empty(), "spool drained cleanly");
 
+        // Rapid same-millisecond enqueues must preserve strict FIFO order when drained.
+        for i in 0..20 {
+            let ev = CustomEventInput {
+                title: Some(format!("Rapid {i}")),
+                ..Default::default()
+            };
+            enqueue_to_inbox(&inbox, &[ev]).expect("rapid enqueue");
+        }
+        let rapid: Vec<String> = drain_inbox(&inbox)
+            .into_iter()
+            .filter_map(|e| e.title)
+            .collect();
+        let expected: Vec<String> = (0..20).map(|i| format!("Rapid {i}")).collect();
+        assert_eq!(rapid, expected, "same-millisecond spool writes must drain in FIFO order");
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_command_shown_for_an_event_pushes_that_event() {
+        let events = [
+            CustomEventInput {
+                key: Some("gh:acme/api#412".to_owned()),
+                source: Some("github".to_owned()),
+                badge: Some("Review".to_owned()),
+                title: Some("Don't merge $(yet); it's `red`".to_owned()),
+                summary: Some("CI failed".to_owned()),
+                repo: Some("acme/api".to_owned()),
+                pr: Some(412),
+                url: Some("https://github.com/acme/api/pull/412".to_owned()),
+                level: CustomEventLevel::Decide,
+                ..CustomEventInput::default()
+            },
+            CustomEventInput {
+                action: CustomEventAction::Resolve,
+                key: Some("deploy:api main".to_owned()),
+                summary: Some("Rolled back".to_owned()),
+                ..CustomEventInput::default()
+            },
+        ];
+        for event in events {
+            // A shell splits it into the words that the command line gets.
+            let line = format!("{} | cat", cli_command(&event)).replace("r3 hub", "printf '%s\\n'");
+            let out = std::process::Command::new("sh").args(["-c", &line]).output().expect("sh runs");
+            let words: Vec<String> =
+                String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
+            let dir = std::env::temp_dir().join(format!("r3-hub-command-{}", Uuid::new_v4()));
+            cli::command(&dir.join("events.json"), &dir.join("inbox"), &words, |_| Ok(String::new()))
+                .expect("the command is one that r3 hub takes");
+            assert_eq!(drain_inbox(&dir.join("inbox")), [event]);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

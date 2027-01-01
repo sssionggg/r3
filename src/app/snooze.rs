@@ -259,6 +259,7 @@ impl AppState {
         self.close_thread_context_menu();
         self.sidebar_snooze_menu_thread = None;
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         self.open_modal(ActiveModal::CustomSnooze);
         let mut input = TextEdit::new("");
         input.focused = true;

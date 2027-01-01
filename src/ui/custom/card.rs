@@ -8,12 +8,13 @@ use serde_json::Value;
 
 use crate::app::AppState;
 use crate::custom::fences::Found;
-use crate::custom::spec::Change;
+use crate::custom::spec::{Change, Layout};
 use crate::custom::theme::Theme;
 use crate::custom::store::Fate;
 use crate::ui::theme::{
-    ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_THEME, TabStop as _,
-    count_label, h_rule, loading_spinner, small_button, small_prose,
+    ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_POINTER, ICON_SHIELD,
+    ICON_THEME, ICON_UNDO, TabStop as _, count_label, h_rule, loading_spinner,
+    neutral_selection_fill, small_button, small_prose,
 };
 
 /// What a change touches, in a few words.
@@ -129,6 +130,191 @@ pub fn linked_banner(thread: &str, k: &Kit) -> El {
             small("custom-unlink", "Done", c.text_faint)
                 .on_press(move |s: &mut AppState| s.unlink_ui_thread(&thread)),
         )
+}
+
+/// Protected single-line live-preview & undo strip for `/ui` customizations inside Hub.
+pub fn hub_ui_preview_bar(s: &AppState, k: &Kit) -> Option<El> {
+    let has_custom = !s.custom.doc.is_plain();
+    let typing_ui = s
+        .master
+        .input
+        .text
+        .trim_start()
+        .strip_prefix("/ui")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    let picking = s.custom.picking;
+    if !has_custom && !typing_ui && !picking {
+        return None;
+    }
+
+    let c = &k.c;
+    let spec = &s.custom.doc.spec;
+    let mut parts = Vec::new();
+    if let Some(name) = &spec.theme {
+        parts.push(format!("Theme “{name}”"));
+    }
+    if !spec.rules.is_empty() {
+        parts.push(count_label(spec.rules.len(), "rule", "rules"));
+    }
+    if !spec.panels.is_empty() {
+        parts.push(count_label(spec.panels.len(), "panel", "panels"));
+    }
+    if spec.layout != Layout::default() {
+        parts.push("layout".to_owned());
+    }
+    let summary = if !parts.is_empty() {
+        parts.join(" · ")
+    } else if picking {
+        "Click an element to copy its key".to_owned()
+    } else {
+        "Live UI customization".to_owned()
+    };
+
+    let selection = neutral_selection_fill(k);
+    let segment = |key: &'static str, label: &'static str, active: bool, off: bool| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .a11y_selected(active)
+            .h(20.0)
+            .px(7.0)
+            .radius(5.0)
+            .center_y()
+            .shrink_by(0.0)
+            .tab_stop(k)
+            .cursor(Cursor::Pointer)
+            .fill(if active { selection } else { Color::TRANSPARENT })
+            .hover_fill(if active { selection } else { c.layer_02 })
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.set_customizations_off(off);
+                s.apply_pending_layout_effects(tx);
+            })
+            .child(
+                text(label)
+                    .font(if active { k.ty.small_medium } else { k.ty.small })
+                    .color(if active { c.text_strong } else { c.text_muted }),
+            )
+    };
+
+    let compare = row()
+        .key("ui-preview-compare")
+        .padding(2.0)
+        .gap(2.0)
+        .radius(7.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .child(segment("ui-preview-before", "Before", s.custom.off, true))
+        .child(segment("ui-preview-after", "After", !s.custom.off, false));
+
+    let inspect = row()
+        .key("ui-preview-inspect")
+        .role("button")
+        .label("Inspect keys")
+        .a11y_selected(picking)
+        .h(24.0)
+        .px(7.0)
+        .gap(4.0)
+        .radius(6.0)
+        .center_y()
+        .shrink_by(0.0)
+        .tab_stop(k)
+        .cursor(Cursor::Pointer)
+        .fill(if picking { selection } else { Color::TRANSPARENT })
+        .hover_fill(if picking { selection } else { c.layer_02 })
+        .on_press(|s: &mut AppState| {
+            if s.custom.picking {
+                s.custom.picking = false;
+                s.custom.picked = None;
+            } else {
+                s.start_picking();
+            }
+        })
+        .child(icon(&ICON_POINTER, 11.0).color(if picking { c.icon_accent } else { c.icon_muted }))
+        .child(
+            text("Inspect keys")
+                .font(k.ty.small_medium)
+                .color(if picking { c.text_strong } else { c.text_base }),
+        );
+
+    let undo = (!s.custom.history.is_empty()).then(|| {
+        row()
+            .key("ui-preview-undo")
+            .role("button")
+            .label("Undo")
+            .h(24.0)
+            .px(7.0)
+            .gap(4.0)
+            .radius(6.0)
+            .center_y()
+            .shrink_by(0.0)
+            .tab_stop(k)
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.undo_ui_change();
+                s.apply_pending_layout_effects(tx);
+            })
+            .child(icon(&ICON_UNDO, 11.0).color(c.icon_muted))
+            .child(text("Undo").font(k.ty.small_medium).color(c.text_base))
+    });
+
+    let lock_hint = row()
+        .key("ui-preview-lock")
+        .gap(4.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .child(icon(&ICON_SHIELD, 11.0).color(c.text_faint).shrink_by(0.0))
+        .child(
+            text("Approvals, secrets & merge locked")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
+
+    Some(
+        row()
+            .key("ui-preview-bar")
+            .label("UI customization preview")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(5.0)
+            .gap(8.0)
+            .radius(k.radius.md)
+            .center_y()
+            .shrink_by(0.0)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak)
+            .child(
+                row()
+                    .key("ui-preview-label")
+                    .gap(5.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .child(icon(&ICON_THEME, 12.0).color(c.icon_accent).shrink_by(0.0))
+                    .child(text("/ui").font(k.ty.small_medium.mono()).color(c.text_accent)),
+            )
+            .child(
+                text(summary)
+                    .key("ui-preview-summary")
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(compare)
+            .child(inspect)
+            .children(undo)
+            .child(lock_hint),
+    )
 }
 
 /// The card for `found`, the change `id` in a message of `thread`.

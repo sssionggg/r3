@@ -86,12 +86,18 @@ impl<'a> PaletteCmdBuilder<'a> {
                         .is_some_and(|t| self.app.can_regenerate_thread_title(t))
             }
             ToggleUnreadThread => {
-                self.app.on_threads_page()
-                    && self
-                        .app
-                        .unread_target_thread_id()
-                        .and_then(|id| self.app.thread_by_id(id))
-                        .is_some_and(|t| self.app.can_toggle_thread_unread(t))
+                if self.app.is_master_page_active() {
+                    self.app
+                        .hub_unread_target()
+                        .is_some_and(|target| self.app.can_toggle_hub_unread_target(&target))
+                } else {
+                    self.app.on_threads_page()
+                        && self
+                            .app
+                            .unread_target_thread_id()
+                            .and_then(|id| self.app.thread_by_id(id))
+                            .is_some_and(|t| self.app.can_toggle_thread_unread(t))
+                }
             }
             ShareGuestLink => self.app.can_share_guest_link() && self.in_chat && !self.draft,
             ToggleModelPicker | TogglePlanMode => self.writable && self.in_chat && self.has_active,
@@ -107,7 +113,7 @@ impl<'a> PaletteCmdBuilder<'a> {
             ToggleSidebar | ToggleBoringSidebar | ToggleRightPanel | ToggleRightPanelMaximized => {
                 !self.app.needs_connection()
             }
-            ToggleMasterChatbox | PopOutMasterThread => !self.app.needs_connection(),
+            ToggleMasterChatbox => !self.app.needs_connection(),
             StartFreshMasterThread => {
                 !self.app.needs_connection() && self.app.master_thread_id().is_some()
             }
@@ -173,7 +179,7 @@ impl AppState {
     /// Intercepts sidebar toggle (`⌘B` when no composer text is selected) and thread-reorder keys
     /// (`⌥⌘↑`/`⌥⌘↓`) before focused editors handle them.
     pub fn handle_thread_list_key(&mut self, ev: &KeyEvent) -> bool {
-        if self.has_blocking_modal() || self.is_master_new_work_popup_visible(false) {
+        if self.has_blocking_modal() || self.is_master_new_work_popup_visible() {
             return false;
         }
         if is_move_thread_shortcut(ev) {
@@ -457,6 +463,7 @@ impl AppState {
             | ActiveModal::LinkEnvironment
             | ActiveModal::LinkSeveral
             | ActiveModal::None => {}
+            ActiveModal::GitHubOnboarding => self.begin_github_onboarding(),
             ActiveModal::Wrapped => {
                 self.ensure_wrapped_history_loaded();
             }
@@ -522,6 +529,7 @@ impl AppState {
         self.sidebar_thread_menu = None;
         self.sidebar_snooze_menu_thread = None;
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         self.custom_snooze = None;
         self.new_group_dialog = None;
         self.draft_hero_project_menu_open = false;
@@ -550,7 +558,7 @@ impl AppState {
             return;
         }
         self.resume_workspace_focus();
-        if self.is_master_new_work_popup_visible(false) {
+        if self.is_master_new_work_popup_visible() {
             self.master_feed.new_work.input.focused = true;
             tx.focus_when_shown(super::MASTER_NEW_WORK_INPUT_KEY, false);
             return;
@@ -587,11 +595,34 @@ impl AppState {
         b.push_group("Hub", &[
             cmd("cmd-master-toggle", "Ask Hub / Toggle Hub chatbox",
                 "Open or minimize the floating Hub chatbox", Some("⌘."), ToggleMasterChatbox),
-            cmd("cmd-master-popout", "Float Hub in separate window",
-                "Pop out Hub into a live-synced floating HUD window", None, PopOutMasterThread),
             cmd("cmd-master-fresh", "Start fresh Hub thread",
                 "Start a fresh Hub thread on your next message", None, StartFreshMasterThread),
+            cmd("cmd-github-hub", "Set up GitHub → Hub",
+                "Choose which GitHub events reach Hub, and where they land", None, OpenModal(ActiveModal::GitHubOnboarding)),
         ]);
+        if self.is_master_page_active()
+            && let Some(target) = self.hub_unread_target()
+        {
+            let is_unread = self.is_hub_unread_target_unread(&target);
+            let (title, subtitle) = match target {
+                super::HubUnreadTarget::Thread { .. } => (
+                    if is_unread { "Mark thread read" } else { "Mark thread unread" },
+                    "Mark this thread as unread or read",
+                ),
+                super::HubUnreadTarget::CustomEvent { .. } => (
+                    if is_unread { "Mark event read" } else { "Mark event unread" },
+                    "Mark this Hub event as unread or read",
+                ),
+            };
+            b.push_cmd(
+                "cmd-mark-unread",
+                "Hub",
+                title,
+                subtitle,
+                Some("⇧⌘U"),
+                ToggleUnreadThread,
+            );
+        }
 
         // Active thread actions (Electron CommandPalette parity)
         if let Some(thr) = active {
@@ -632,7 +663,18 @@ impl AppState {
             b.push_group("Current thread", &[
                 cmd("cmd-plan-mode", plan_title, "Toggle between building and planning", Some("⇧⌘A"), TogglePlanMode),
                 cmd("cmd-settle", settle_title, "Move active thread to or from the Settled shelf", Some("⇧⌘S"), ToggleSettleThread),
-                cmd("cmd-mark-unread", unread_title, unread_subtitle, Some("⇧⌘U"), ToggleUnreadThread),
+            ]);
+            if !self.is_master_page_active() {
+                b.push_cmd(
+                    "cmd-mark-unread",
+                    "Current thread",
+                    unread_title,
+                    unread_subtitle,
+                    Some("⇧⌘U"),
+                    ToggleUnreadThread,
+                );
+            }
+            b.push_group("Current thread", &[
                 cmd("cmd-snooze-1h", "Snooze thread for 1 hour", "Hide until later in the Snoozed shelf", None, SnoozeThreadPreset("1h")),
                 cmd("cmd-snooze-tomorrow", "Snooze thread until tomorrow", "Wake tomorrow at 9:00 AM", None, SnoozeThreadPreset("tomorrow")),
                 cmd("cmd-snooze-custom", "Snooze thread until…", "Type a time, such as 1h30m, 14:30 or tomorrow 09:00", None, SnoozeThreadCustom),
@@ -1320,7 +1362,13 @@ impl AppState {
             PaletteAction::ToggleModelPicker => self.toggle_model_picker(),
             PaletteAction::TogglePlanMode => self.toggle_interaction_mode(),
             PaletteAction::ToggleSettleThread => self.toggle_settle_active_thread(),
-            PaletteAction::ToggleUnreadThread => self.toggle_active_thread_unread(),
+            PaletteAction::ToggleUnreadThread => {
+                if self.is_master_page_active() {
+                    let _ = self.toggle_active_hub_unread();
+                } else {
+                    self.toggle_active_thread_unread();
+                }
+            }
             PaletteAction::SnoozeThreadPreset(preset) => {
                 if let Some(tid) = self.selected_thread.clone() {
                     self.snooze_thread_preset(&tid, preset);
@@ -1371,13 +1419,6 @@ impl AppState {
             }
             PaletteAction::ToggleVoiceDictation => self.toggle_speech_dictation(),
             PaletteAction::ToggleMasterChatbox => self.toggle_master_chatbox(),
-            PaletteAction::PopOutMasterThread => {
-                self.master.open = false;
-                self.master.input.focused = false;
-                self.master.mention_open = false;
-                self.master.switch_menu_open = false;
-                self.pending_popout_master = true;
-            }
             PaletteAction::StartFreshMasterThread => self.start_fresh_master_thread(),
             PaletteAction::ToggleSidebar => self.toggle_thread_list(),
             PaletteAction::ToggleBoringSidebar => self.toggle_boring_sidebar(),
@@ -1645,6 +1686,7 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
         | ActiveModal::CustomSnooze
         | ActiveModal::NewGroup
         | ActiveModal::Wrapped
+        | ActiveModal::GitHubOnboarding
         | ActiveModal::Recap(_) => {}
     }
     if escape {
@@ -1919,7 +1961,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if s.is_master_new_work_popup_visible(false)
+    if s.is_master_new_work_popup_visible()
         && !(ev.is_command('q') && !ev.mods.shift && !ev.mods.alt)
     {
         return handle_master_new_work_popup_key(s, ev, tx);
@@ -1999,6 +2041,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.sidebar_thread_menu.is_some()
             || s.sidebar_snooze_menu_thread.is_some()
             || s.master_feed.snooze_menu_target.is_some()
+            || s.master_feed.context_menu_target.is_some()
             || s.draft_hero_project_menu_open
             || s.draft_hero_base_menu_open
             || s.new_task.menu_open()
@@ -2011,12 +2054,18 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let master_popover_was_open = s.master.mention_open
                 || s.master.switch_menu_open
                 || s.is_master_model_picker_open();
+            let was_composer_popover = s.model_picker_open || s.composer_stash_menu_open;
+            let keep_unfocused_sheet_triage = s.is_master_page_active()
+                && !s.master_feed.sheet_stack.is_empty()
+                && !s.composer.focused
+                && !was_composer_popover;
             s.side_chat_model_picker_thread = None;
             s.close_modals();
             if master_popover_was_open && s.is_master_surface_visible() {
                 s.master.input.focused = true;
                 s.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
-            } else if tx.focused().is_none()
+            } else if !keep_unfocused_sheet_triage
+                && tx.focused().is_none()
                 && s.pending_focus_key.is_none()
                 && s.is_chat_composer_on_screen()
             {
@@ -2025,17 +2074,43 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.apply_pending_layout_effects(tx);
             return true;
         }
+        if s.shows_hub_status_ribbon() && s.master_feed.working_popover_open {
+            s.master_feed.working_popover_open = false;
+            s.master_feed.bump();
+            return true;
+        }
         if s.is_master_page_active() {
             if s.master_feed.pr_picker.is_some() {
                 s.master_feed.close_pr_picker();
                 return true;
             }
-            if s.master_feed.working_popover_open {
-                s.master_feed.working_popover_open = false;
-                s.master_feed.bump();
-                return true;
-            }
             if s.active_modal == ActiveModal::None && !s.master_feed.sheet_stack.is_empty() {
+                if s.master.input.focused {
+                    if s.detect_master_trigger().is_some() {
+                        s.dismiss_master_menu();
+                        return true;
+                    }
+                    if s.speech_listening && s.dictating_master() {
+                        s.stop_dictation();
+                        return true;
+                    }
+                    s.master.input.focused = false;
+                    if s.pending_focus_key.as_deref() == Some(super::MASTER_INPUT_KEY) {
+                        s.pending_focus_key = None;
+                    }
+                    tx.blur();
+                    return true;
+                }
+                // Never blur or pop while IME composition is active in the sheet's composer.
+                if (s.is_master_focused_thread_chat_sheet_open()
+                    && s.composer.preedit().is_some())
+                    || s.master_feed
+                        .sheet_stack
+                        .last()
+                        .is_some_and(|l| l.reply_input.preedit().is_some())
+                {
+                    return true;
+                }
                 if s.is_master_focused_thread_chat_sheet_open()
                     && s.detect_composer_trigger().is_some()
                 {
@@ -2050,8 +2125,64 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.stop_dictation();
                     return true;
                 }
-                if s.pop_master_sheet() {
-                    s.focus_active_master_composer_in_window(tx);
+                if s.is_secret_input_focused() {
+                    s.blur_secret_inputs();
+                    tx.blur();
+                    return true;
+                }
+                // Stage 1: when the sheet's composer input is focused, blur it while staying inside
+                // the Slide-Over Sheet and keeping the Hub row highlighted so `j`/`k`/`e`/`s`/`r`
+                // keyboard triage works immediately.
+                if s.is_master_sheet_input_focused() {
+                    if let Some((env, tid)) = s.master_top_sheet_thread() {
+                        s.master_feed.focused_row_key = Some((
+                            super::master_feed::norm_env_id(env),
+                            tid.to_owned(),
+                        ));
+                        s.master_feed.bump();
+                    }
+                    s.blur_master_composers_in_window(tx);
+                    return true;
+                }
+                // Stage 2: sheet input is not focused (or the sheet has no text input) — pop the
+                // top Slide-Over Sheet. Keep the Hub row highlighted and composers unfocused so
+                // keyboard navigation (`j`/`k`/`Esc`) continues smoothly without losing focus.
+                let popped_kind = s.master_feed.sheet_stack.last().map(|l| l.kind.clone());
+                if s.pop_master_sheet_unfocused() {
+                    if s.master_feed.sheet_stack.is_empty() {
+                        if let Some(super::MasterSheetKind::Thread {
+                            env_id, thread_id, ..
+                        }) = popped_kind
+                        {
+                            s.master_feed.focused_row_key = Some((
+                                super::master_feed::norm_env_id(&env_id),
+                                thread_id,
+                            ));
+                            s.master_feed.bump();
+                        }
+                        if s.master_feed.focused_row_key.is_some() {
+                            s.blur_master_composers_in_window(tx);
+                        } else {
+                            s.focus_active_master_composer_in_window(tx);
+                        }
+                    } else {
+                        if let Some((env, tid)) = s.master_top_sheet_thread() {
+                            s.master_feed.focused_row_key = Some((
+                                super::master_feed::norm_env_id(env),
+                                tid.to_owned(),
+                            ));
+                            s.master_feed.bump();
+                        } else if let Some(super::MasterSheetKind::CustomEvent { event_id }) =
+                            s.master_feed.sheet_stack.last().map(|l| &l.kind)
+                        {
+                            s.master_feed.focused_row_key = Some((
+                                super::CUSTOM_EVENT_ROW_ENV.to_owned(),
+                                event_id.clone(),
+                            ));
+                            s.master_feed.bump();
+                        }
+                        s.blur_master_composers_in_window(tx);
+                    }
                     return true;
                 }
             }
@@ -2302,8 +2433,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('u') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.on_threads_page() && !tx.key_repeat() {
-            s.toggle_active_thread_unread_with_focus(tx.focus_within("right-panel-root"));
+        if !tx.key_repeat() {
+            if s.is_master_page_active() {
+                let _ = s.toggle_active_hub_unread();
+            } else if s.on_threads_page() {
+                s.toggle_active_thread_unread_with_focus(tx.focus_within("right-panel-root"));
+            }
         }
         return true;
     }
@@ -2620,6 +2755,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.diff_find.query.focused
             || s.is_typing_diff_note()
             || s.custom.is_typing()
+            || s.active_pr_view.as_ref().is_some_and(|v| v.message_input.focused)
             || (s.is_master_surface_visible() && s.master.input.focused)
             || s.side_chat_composers.values().any(|e| e.focused)
             || s.citation_editor.is_some()
@@ -2647,6 +2783,10 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_panel_option(option);
         s.apply_pending_layout_effects(tx);
         return true;
+    }
+    // The PR editor can be mounted on the page, in the drawer, or in a Hub sheet.
+    if tx.focus_within("pr-thread-input") {
+        return false;
     }
     if !s.is_any_text_input_focused() && s.handle_sidebar_group_undo_key(ev, tx) {
         return true;
@@ -2700,7 +2840,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             Key::Enter
-                if !ev.mods.shift
+                if !cmd && !ev.mods.shift
                     && !s.pr_project_menu_open
                     && !s.pr_sort_menu_open
                     && s.pr_reply_thread().is_none()
@@ -2711,12 +2851,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 if tx.key_repeat() {
                     return true;
                 }
-                // Only ⌘↩ runs an agent; ↩ writes the prompt and leaves sending it to the user.
-                return if cmd {
-                    crate::ui::pr_page::try_start_agent_in_background(s, tx)
-                } else {
-                    crate::ui::pr_page::open_page_pr(s, tx)
-                };
+                return crate::ui::pr_page::open_page_pr(s, tx);
             }
             _ => {}
         }

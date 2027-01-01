@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::attention::AttentionItem;
+use super::attention::{AttentionItem, AttentionKind};
 use super::work_news::{EnvThreadKey, Why};
 use super::{
     ActiveModal, AppState, ComposerAttachment, ComposerAttachmentStatus, Reach, WorkspaceTab,
@@ -20,8 +20,8 @@ use super::{
 use crate::client::ClientCommand;
 use crate::hub_events::{
     CustomEventAction, CustomEventInput, CustomEventLevel, HUB_EVENTS_FILE, HubCustomEvent,
-    HubInboxWatcher, PersistedHubEvents, SuppressedThreadRun, content_fingerprint,
-    default_inbox_dir, find_hub_event_blocks, mentions_hub_event, validate_http_url,
+    HubInboxWatcher, HubRoute, PersistedHubEvents, SuppressedThreadRun, content_fingerprint,
+    default_inbox_dir, find_hub_event_blocks, mentions_hub_event, source_of, validate_http_url,
 };
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, ProjectShell, PullRequestEntry, ThreadShell,
@@ -37,6 +37,207 @@ const MAX_PROCESSED_HUB_MESSAGES: usize = 500;
 const MAX_SUPPRESSED_RUNS: usize = 250;
 const FEED_RETENTION_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const MAX_CONCURRENT_PREFETCHES: usize = 4;
+const MAX_PREVIEW_PREFETCH_BATCH: usize = 32;
+const MAX_CACHED_TAKEAWAYS: usize = 256;
+/// Sentinel stamp for takeaways captured while a thread is still running or from a stale timeline
+/// slice: keeps readable fallback text without blocking preview prefetch once the run completes.
+const INCOMPLETE_TAKEAWAY_STAMP: &str = "\0incomplete";
+/// Minimum width of the docked Hub stream column beside an open sheet.
+pub const HUB_DOCK_MIN_W: f32 = 320.0;
+/// Minimum width reserved for the docked sheet beside the Hub stream.
+pub const HUB_DOCK_MIN_SHEET_W: f32 = 460.0;
+
+/// Lightweight in-memory takeaway summary for a Hub thread row.
+///
+/// Retained independently of heavy `timelines` and `cached_thread_pages` (LRU 24) so memory
+/// pressure sweeps, LRU eviction, and same-environment reconnects never wipe row descriptions.
+/// Kept strictly in memory (never persisted to disk).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CachedTakeaway {
+    pub stamp: String,
+    pub assistant: Option<String>,
+    pub plan: Option<String>,
+}
+
+fn strip_markdown_inline(stripped: &str) -> String {
+    let mut cleaned = String::with_capacity(stripped.len());
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '['
+            && let Some(close_br) = chars[i + 1..].iter().position(|&ch| ch == ']')
+        {
+            let br_idx = i + 1 + close_br;
+            if br_idx + 1 < chars.len()
+                && chars[br_idx + 1] == '('
+                && let Some(close_p) = chars[br_idx + 2..].iter().position(|&ch| ch == ')')
+            {
+                for &c in &chars[i + 1..br_idx] {
+                    if c != '*' && c != '`' {
+                        cleaned.push(c);
+                    }
+                }
+                i = br_idx + 2 + close_p + 1;
+                continue;
+            }
+        }
+        let c = chars[i];
+        if c != '*' && c != '`' {
+            cleaned.push(c);
+        }
+        i += 1;
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_preamble_line(raw_trimmed: &str, cleaned: &str) -> bool {
+    if raw_trimmed.starts_with('#') {
+        return true;
+    }
+    if raw_trimmed.starts_with("**")
+        && raw_trimmed.ends_with("**")
+        && raw_trimmed.len() > 4
+        && !raw_trimmed[2..raw_trimmed.len() - 2].contains("**")
+    {
+        return true;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.ends_with(':') && cleaned.len() <= 48 {
+        return true;
+    }
+    lower.starts_with("executive summary")
+        || lower.starts_with("council verdict")
+        || lower == "summary"
+        || lower == "overview"
+        || lower == "tl;dr"
+        || lower == "what changed"
+        || lower == "result"
+        || lower == "verdict"
+}
+
+/// Deterministic 1-line takeaway extractor: skips markdown headings, rules, and boilerplate
+/// preambles (`Executive Summary`, `Council Verdict`, etc.) when substantive prose follows, and
+/// returns the first clean takeaway line without chaining multiple headings with ` · `.
+pub(crate) fn clean_preview_excerpt(raw: &str, max_chars: usize) -> String {
+    let mut fallback: Option<String> = None;
+    let mut best: Option<String> = None;
+    let mut in_fence = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed
+            .chars()
+            .all(|ch| matches!(ch, '-' | '_' | '*' | '=' | '─' | '—' | ' '))
+        {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches(['-', '*', '>', '•'])
+            .trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let mut collapsed = strip_markdown_inline(stripped);
+        if collapsed.is_empty() {
+            continue;
+        }
+        // Strip leading `"Short answer:"` / `"TL;DR:"` label prefixes while keeping the answer.
+        for prefix in [
+            "Short answer:",
+            "Short answer —",
+            "TL;DR:",
+            "TL;DR —",
+            "Bottom line:",
+        ] {
+            if let Some(rest) = collapsed
+                .strip_prefix(prefix)
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                collapsed = rest.to_owned();
+                break;
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some(collapsed.clone());
+        }
+        if is_preamble_line(trimmed, &collapsed) {
+            continue;
+        }
+        best = Some(collapsed);
+        break;
+    }
+
+    let chosen = best.or(fallback).unwrap_or_default();
+    let trimmed = chosen.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars().take(max_chars) {
+        out.push(ch);
+    }
+    if let Some(last_space) = out.rfind(' ')
+        && last_space > max_chars / 2
+    {
+        out.truncate(last_space);
+    }
+    format!("{}…", out.trim_end_matches([' ', '.', ',', ';', ':', '·']))
+}
+
+/// Extracts the latest clean assistant takeaway line from a timeline slice.
+pub(crate) fn extract_assistant_takeaway_from_items(items: &[TimelineItem]) -> Option<String> {
+    for item in items.iter().rev() {
+        if let TimelineItem::AssistantMessage { text: body, .. } = item
+            && !body.trim().is_empty()
+        {
+            let ex = clean_preview_excerpt(body, 140);
+            if !ex.is_empty() {
+                return Some(ex);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the latest clean proposed-plan (or fallback assistant) takeaway line from a slice.
+pub(crate) fn extract_plan_takeaway_from_items(items: &[TimelineItem]) -> Option<String> {
+    for item in items.iter().rev() {
+        match item {
+            TimelineItem::ProposedPlan { markdown, .. } if !markdown.trim().is_empty() => {
+                let ex = clean_preview_excerpt(markdown, 140);
+                if !ex.is_empty() {
+                    return Some(ex);
+                }
+            }
+            TimelineItem::AssistantMessage { text: body, .. } if !body.trim().is_empty() => {
+                let ex = clean_preview_excerpt(body, 140);
+                if !ex.is_empty() {
+                    return Some(ex);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Stable per-run stamp identifying which run a thread's cached preview corresponds to.
+pub(crate) fn thread_preview_stamp(thr: &ThreadShell) -> String {
+    thr.latest_run_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&thr.updated_at)
+        .to_owned()
+}
 
 /// Sentinel `env_id` identifying a standalone custom Hub event row in hover/focus/triage state.
 pub const CUSTOM_EVENT_ROW_ENV: &str = "__custom__";
@@ -91,8 +292,30 @@ pub enum MasterSheetKind {
         pr_key: String,
         repository: String,
         number: u64,
+        /// Custom Hub event row that opened this PR sheet, when any, so Hub highlights that exact
+        /// event row instead of an unrelated background thread or sibling event on the same PR.
+        source_event_id: Option<String>,
     },
     Recap,
+    /// What one custom Hub event says, and where events like it should land.
+    CustomEvent { event_id: String },
+}
+
+/// Whose rows the Hub stream shows. "Needs you" is there whatever it says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HubFrom {
+    #[default]
+    Everything,
+    Agents,
+    /// Custom events of one source, by its name in lowercase.
+    Source(String),
+}
+
+/// The Hub item currently targeted by `⇧⌘U` and the Command Palette's Mark unread/read action.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HubUnreadTarget {
+    Thread { env_id: String, thread_id: String },
+    CustomEvent { event_id: String },
 }
 
 /// One stacked Slide-Over Sheet pulled in from the right on top of Master Control Center.
@@ -128,6 +351,7 @@ impl MasterSheetLayer {
         env_id: String,
         thread_id: Option<String>,
         pr: crate::protocol::ResolvedThreadPr,
+        source_event_id: Option<String>,
     ) -> Self {
         let pr_key = pr.key();
         let repository = pr.repository.clone();
@@ -140,6 +364,7 @@ impl MasterSheetLayer {
                 pr_key,
                 repository,
                 number,
+                source_event_id,
             },
             reply_input: crate::composer_md::new_edit(""),
             steer: false,
@@ -155,6 +380,20 @@ impl MasterSheetLayer {
             steer: false,
             pr: None,
         }
+    }
+
+    pub fn custom_event(id: u64, event_id: String) -> Self {
+        Self {
+            id,
+            kind: MasterSheetKind::CustomEvent { event_id },
+            reply_input: crate::composer_md::new_edit(""),
+            steer: false,
+            pr: None,
+        }
+    }
+
+    pub fn matches_custom_event(&self, id: &str) -> bool {
+        matches!(&self.kind, MasterSheetKind::CustomEvent { event_id } if event_id == id)
     }
 
     pub fn matches_thread(&self, env_id: &str, thread_id: &str) -> bool {
@@ -176,6 +415,20 @@ impl MasterSheetLayer {
                 pr_key: k,
                 ..
             } if norm_env_id(e) == norm_env_id(env_id) && k.eq_ignore_ascii_case(pr_key)
+        )
+    }
+
+    pub fn matches_pr_target(&self, env_id: &str, repository: &str, number: u64) -> bool {
+        matches!(
+            &self.kind,
+            MasterSheetKind::PullRequest {
+                env_id: e,
+                repository: repo,
+                number: num,
+                ..
+            } if norm_env_id(e) == norm_env_id(env_id)
+                && *num == number
+                && repo.trim().eq_ignore_ascii_case(repository.trim())
         )
     }
 }
@@ -317,7 +570,6 @@ pub struct MasterNewWorkPopupState {
     pub input: rune::TextEdit,
     pub attachments: Vec<ComposerAttachment>,
     pub drop_hover: bool,
-    pub in_popout: bool,
     pub project_menu_open: bool,
     pub base_menu_open: bool,
     pub base_search: rune::TextEdit,
@@ -333,7 +585,6 @@ impl Default for MasterNewWorkPopupState {
             input: crate::composer_md::new_edit(""),
             attachments: Vec::new(),
             drop_hover: false,
-            in_popout: false,
             project_menu_open: false,
             base_menu_open: false,
             base_search: rune::TextEdit::new(""),
@@ -526,7 +777,8 @@ pub enum HqRowLevel {
     Decide,
     /// Unread finished or launched work (not visited since completion).
     Unread,
-    /// Visited (read) but still unsettled — renders as a calm 28pt single-line dim row.
+    /// Visited (read) but still unsettled — renders at the same two-line height and 13px title
+    /// size with softened regular weight, no unread dot, and a calmed preview subline.
     Read,
 }
 
@@ -588,9 +840,66 @@ pub struct HqThreadRow {
     /// Explicit parallel fan-out batch metadata when launched as a multi-model batch.
     pub batch_group_id: Option<String>,
     pub batch_group_name: Option<String>,
+    /// Custom events about one of its pull requests, newest first. They have no row of their own.
+    pub folded: Vec<HqCustomEventRow>,
 }
 
 impl HqThreadRow {
+    /// Whether `event` is about a pull request of this thread (requiring matching environment and
+    /// unambiguous repository identity so number-only matches never cross repos or servers).
+    fn is_about(&self, event: &HqCustomEventRow) -> bool {
+        let Some(number) = event.pr.filter(|n| *n > 0) else {
+            return false;
+        };
+        if let Some(ev_env) = event.env_id.as_deref().map(str::trim).filter(|e| !e.is_empty())
+            && norm_env_id(ev_env) != norm_env_id(&self.env_id)
+        {
+            return false;
+        }
+        let repo = event.repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        self.prs.iter().any(|pr| {
+            if pr.number != number {
+                return false;
+            }
+            match repo {
+                Some(repo) => {
+                    !pr.repository.is_empty()
+                        && (pr.repository.eq_ignore_ascii_case(repo)
+                            || (!repo.contains('/')
+                                && pr
+                                    .repository
+                                    .rsplit('/')
+                                    .next()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case(repo))))
+                }
+                None => pr.repository.is_empty(),
+            }
+        })
+    }
+
+    /// Takes in what a custom event says about it.
+    fn fold(&mut self, event: HqCustomEventRow) {
+        if event.level == HqRowLevel::Unread {
+            if self.level == HqRowLevel::Read {
+                self.level = if self.decide_reason.is_some() {
+                    HqRowLevel::Decide
+                } else {
+                    HqRowLevel::Unread
+                };
+            }
+            if event.sort_ms > self.sort_ms {
+                self.sort_ms = event.sort_ms;
+                // It goes where the news belongs, not where the thread was last.
+                self.anchor.clone_from(&event.anchor);
+                self.is_seeded = false;
+            }
+        }
+        // Hiding the row hides them too, or each would come back as a row of its own.
+        self.entry_ids.push(format!("custom:{}", event.id));
+        self.folded.push(event);
+        self.folded.sort_by(|a, b| b.sort_ms.cmp(&a.sort_ms).then_with(|| a.id.cmp(&b.id)));
+    }
+
     pub fn has_ready_pr(&self) -> bool {
         self.prs.iter().any(|p| p.state == HqPrState::ReadyToMerge)
     }
@@ -630,6 +939,9 @@ pub struct HqCustomEventRow {
     pub url: Option<String>,
     pub prompt: Option<String>,
     pub level: HqRowLevel,
+    /// Whether the user has already viewed/activated this event (tracked separately so `Decide`
+    /// events keep their `Needs you` placement while clearing their unread dot and CTA once read).
+    pub read: bool,
     pub env_id: Option<String>,
     pub thread_id: Option<String>,
     pub sort_ms: i64,
@@ -711,8 +1023,6 @@ pub struct HqStreamBand {
     pub rows: Vec<HqThreadRow>,
     pub custom_events: Vec<HqCustomEventRow>,
     pub receipts: Vec<HqReceiptItem>,
-    pub read_entry_ids: Vec<String>,
-    pub read_count: usize,
     pub distinct_repo_count: usize,
 }
 
@@ -723,7 +1033,6 @@ pub struct HqPrPickerState {
     pub thread_id: String,
     pub title: String,
     pub prs: Vec<HqPrFact>,
-    pub in_popout: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -745,6 +1054,12 @@ pub struct MasterFeedState {
     /// Latest suppressed run per `(env_id, thread_id)` for threads whose completion emitted
     /// custom Hub events with `keep_thread_row != Some(true)`.
     suppressed_runs: HashMap<(String, String), (Option<String>, i64)>,
+    /// Whose rows the stream shows.
+    pub from: HubFrom,
+    /// The menu of the composer's recipient is open.
+    pub to_menu_open: bool,
+    /// Threads whose older folded events are shown.
+    pub expanded_folds: HashSet<(String, String)>,
     /// Background watcher draining `hub-inbox/` spool files written by `r3 hub push`.
     hub_inbox_watcher: Option<HubInboxWatcher>,
     /// Threads already prefetched once for long-reply `` ```r3-hub `` scanning.
@@ -756,14 +1071,13 @@ pub struct MasterFeedState {
     /// Cached resolved PR metadata keyed by `(norm_env_id, pr_key_lower)` so `Cmd+[` / `Cmd+]`
     /// restores PR Slide-Over Sheets faithfully even when a PR is no longer in the live open list.
     pub(super) sheet_pr_cache: HashMap<(String, String), crate::protocol::ResolvedThreadPr>,
-    /// Isolated Back/Forward sheet history for the detached Hub popout window (`popout:master`)
-    /// so navigating sheets in popout never pollutes the main window's `nav_history`.
-    pub popout_nav_history: Vec<Vec<MasterSheetKind>>,
-    pub popout_nav_index: usize,
-    pub(super) popout_nav_suppress_record: bool,
     /// Whether the right-hand Thread Details card is shown on stacked HQ Slide-Over Sheets
     /// (defaults to `true`, independent of `WorkspaceTab::Chat`'s right-panel auto-hide).
     pub sheet_details_open: bool,
+    /// True while the user is actively dragging `hub-dock-div`.
+    pub hub_dock_resizing: bool,
+    /// Saved `persisted.hub_dock_width` captured at drag start so cancelling (`Esc`) restores it.
+    pub hub_dock_drag_prev: Option<f32>,
     /// Fallback edit buffer used only if a deferred text-edit callback fires after the sheet pops.
     fallback_sheet_edit: rune::TextEdit,
     pub composer_mode: MasterComposerMode,
@@ -771,6 +1085,8 @@ pub struct MasterFeedState {
     pub working_popover_open: bool,
     /// Open native snooze preset menu anchored to a Hub row or sheet `(env_id, thread_id)`.
     pub snooze_menu_target: Option<(String, String)>,
+    /// Open native right-click context menu anchored to a Hub feed item `(env_id, item_id)`.
+    pub context_menu_target: Option<(String, String)>,
     /// Open multi-PR picker popover anchored to a clicked multi-PR pill on an HQ row.
     pub pr_picker: Option<HqPrPickerState>,
     /// Expanded unified receipt drawers keyed by stable band ID (`"pre"`, `"tail"`, or turn ID).
@@ -792,6 +1108,11 @@ pub struct MasterFeedState {
     pub last_cleared_read_ids: Vec<String>,
     /// Threads already preview-prefetched for a given `(env_id, thread_id, run_or_updated_key)`.
     preview_prefetched: HashSet<(String, String, String)>,
+    /// Lightweight in-memory takeaway cache (`(env_id, thread_id) -> CachedTakeaway`), LRU-capped
+    /// at `MAX_CACHED_TAKEAWAYS`, surviving timeline pruning, 24-page cache LRU eviction, memory
+    /// warnings, and same-environment reconnects.
+    takeaway_cache: HashMap<(String, String), CachedTakeaway>,
+    takeaway_cache_order: VecDeque<(String, String)>,
     /// Inline expanded approvals (explicitly toggled open by the user).
     pub expanded_approvals: HashSet<String>,
     /// Inline collapsed approvals (explicitly collapsed so auto-expand doesn't fight the user).
@@ -800,6 +1121,10 @@ pub struct MasterFeedState {
     /// the user's pointer.
     pub needs_you_hover_frozen: bool,
     pub frozen_needs_you_keys: Vec<String>,
+    /// Approval `stable_key` that was already auto-expanded when hover-freeze began, so hovering
+    /// neither collapses the open approval (causing a hover/layout bounce loop) nor auto-expands
+    /// a newly promoted or newly arriving approval under the cursor.
+    pub frozen_auto_expanded_approval: Option<String>,
     /// Visible stream references frozen at the user's first keystroke into Master composer.
     pub frozen_visible_refs: Option<Vec<MasterStreamRef>>,
     /// Number of Master messages when the last full workspace snapshot was injected (used to
@@ -845,20 +1170,23 @@ impl Default for MasterFeedState {
             processed_hub_messages: VecDeque::new(),
             processed_hub_message_set: HashSet::new(),
             suppressed_runs: HashMap::new(),
+            from: HubFrom::default(),
+            to_menu_open: false,
+            expanded_folds: HashSet::new(),
             hub_inbox_watcher: None,
             custom_scan_prefetched: HashSet::new(),
             sheet_stack: Vec::new(),
             next_sheet_id: 1,
             sheet_pr_cache: HashMap::new(),
-            popout_nav_history: Vec::new(),
-            popout_nav_index: 0,
-            popout_nav_suppress_record: false,
             sheet_details_open: true,
+            hub_dock_resizing: false,
+            hub_dock_drag_prev: None,
             fallback_sheet_edit: crate::composer_md::new_edit(""),
             composer_mode: MasterComposerMode::Master,
             new_work: MasterNewWorkPopupState::default(),
             working_popover_open: false,
             snooze_menu_target: None,
+            context_menu_target: None,
             pr_picker: None,
             expanded_receipt_bands: HashSet::new(),
             expanded_turns: HashSet::new(),
@@ -869,10 +1197,13 @@ impl Default for MasterFeedState {
             group_by_repo: false,
             last_cleared_read_ids: Vec::new(),
             preview_prefetched: HashSet::new(),
+            takeaway_cache: HashMap::new(),
+            takeaway_cache_order: VecDeque::new(),
             expanded_approvals: HashSet::new(),
             collapsed_approvals: HashSet::new(),
             needs_you_hover_frozen: false,
             frozen_needs_you_keys: Vec::new(),
+            frozen_auto_expanded_approval: None,
             frozen_visible_refs: None,
             last_full_snapshot_msg_count: None,
             last_compaction_count: 0,
@@ -1044,7 +1375,7 @@ impl MasterFeedState {
         if self
             .pr_picker
             .as_ref()
-            .is_some_and(|cur| cur.anchor_key == picker.anchor_key && cur.in_popout == picker.in_popout)
+            .is_some_and(|cur| cur.anchor_key == picker.anchor_key)
         {
             self.pr_picker = None;
         } else {
@@ -1139,6 +1470,9 @@ impl MasterFeedState {
     pub fn clear_all(&mut self) {
         self.entries = TrackedVec::default();
         self.custom_events = TrackedVec::default();
+        self.from = HubFrom::default();
+        self.to_menu_open = false;
+        self.expanded_folds.clear();
         self.processed_hub_messages.clear();
         self.processed_hub_message_set.clear();
         self.suppressed_runs.clear();
@@ -1163,17 +1497,16 @@ impl MasterFeedState {
         self.frozen_row_order.clear();
         self.last_cleared_read_ids.clear();
         self.preview_prefetched.clear();
-        self.needs_you_hover_frozen = false;
-        self.frozen_needs_you_keys.clear();
+        self.takeaway_cache.clear();
+        self.takeaway_cache_order.clear();
+        self.clear_needs_you_hover_freeze();
         self.frozen_visible_refs = None;
         self.last_full_snapshot_msg_count = None;
         self.last_compaction_count = 0;
         self.sheet_stack.clear();
         self.snooze_menu_target = None;
+        self.context_menu_target = None;
         self.sheet_pr_cache.clear();
-        self.popout_nav_history.clear();
-        self.popout_nav_index = 0;
-        self.popout_nav_suppress_record = false;
         self.composer_mode = MasterComposerMode::Master;
         self.new_work = MasterNewWorkPopupState::default();
         self.dirty = false;
@@ -1214,6 +1547,8 @@ impl MasterFeedState {
             self.new_work.pending_scratch_req = None;
         }
         self.preview_prefetched.retain(|(e, _, _)| e != &env);
+        self.takeaway_cache.retain(|(e, _), _| e != &env);
+        self.takeaway_cache_order.retain(|(e, _)| e != &env);
         self.frozen_visible_refs = None;
         if self
             .snooze_menu_target
@@ -1221,6 +1556,13 @@ impl MasterFeedState {
             .is_some_and(|(e, _)| e == &env)
         {
             self.snooze_menu_target = None;
+        }
+        if self
+            .context_menu_target
+            .as_ref()
+            .is_some_and(|(e, _)| e == &env)
+        {
+            self.context_menu_target = None;
         }
         self.sheet_stack.retain(|layer| {
             !matches!(
@@ -1231,27 +1573,6 @@ impl MasterFeedState {
             )
         });
         self.sheet_pr_cache.retain(|(e, _), _| e != &env);
-        let mut removed_before = 0usize;
-        let mut pos = 0usize;
-        self.popout_nav_history.retain(|stack| {
-            let keep = !stack.iter().any(|kind| {
-                matches!(
-                    kind,
-                    MasterSheetKind::Thread { env_id: e, .. }
-                        | MasterSheetKind::PullRequest { env_id: e, .. }
-                        if norm_env_id(e) == env
-                )
-            });
-            if !keep && pos < self.popout_nav_index {
-                removed_before += 1;
-            }
-            pos += 1;
-            keep
-        });
-        self.popout_nav_index = self.popout_nav_index.saturating_sub(removed_before);
-        if self.popout_nav_index >= self.popout_nav_history.len() {
-            self.popout_nav_index = self.popout_nav_history.len().saturating_sub(1);
-        }
         match &self.composer_mode {
             MasterComposerMode::ReplyThread(t) if t.env_id == env => {
                 self.composer_mode = MasterComposerMode::Master;
@@ -1325,6 +1646,12 @@ impl MasterFeedState {
         self.suppressed_runs.retain(|_, (_, ms)| *ms >= cutoff);
     }
 
+    pub fn clear_needs_you_hover_freeze(&mut self) {
+        self.needs_you_hover_frozen = false;
+        self.frozen_needs_you_keys.clear();
+        self.frozen_auto_expanded_approval = None;
+    }
+
     pub fn is_approval_expanded(&self, stable_key: &str, is_first_pending: bool) -> bool {
         if self.collapsed_approvals.contains(stable_key) {
             return false;
@@ -1377,12 +1704,6 @@ impl MasterFeedState {
             .unwrap_or(&mut self.fallback_sheet_edit)
     }
 
-    pub fn clear_popout_nav_history(&mut self) {
-        self.popout_nav_history.clear();
-        self.popout_nav_index = 0;
-        self.popout_nav_suppress_record = false;
-    }
-
     pub(super) fn cache_sheet_pr(&mut self, env_id: &str, pr: &crate::protocol::ResolvedThreadPr) {
         let key = (norm_env_id(env_id), pr.key().to_ascii_lowercase());
         if self.sheet_pr_cache.len() >= 128 && !self.sheet_pr_cache.contains_key(&key) {
@@ -1391,6 +1712,7 @@ impl MasterFeedState {
         self.sheet_pr_cache.insert(key, pr.clone());
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_launch(
         &mut self,
         env_id: &str,
@@ -1399,9 +1721,9 @@ impl MasterFeedState {
         group_id: Option<String>,
         group_name: Option<String>,
         after_master_msg_id: Option<String>,
+        happened_ms: i64,
     ) {
         let env = norm_env_id(env_id);
-        let now_ms = now_epoch_ms();
         let entry = MasterFeedEntry {
             id: format!("launch/{env}/{thread_id}/{}", Uuid::new_v4()),
             env_id: env,
@@ -1412,15 +1734,87 @@ impl MasterFeedState {
                 group_id,
                 group_name,
             },
-            happened_ms: now_ms,
+            happened_ms,
             after_master_msg_id,
             disclosed_to_master: false,
             superseded: false,
             dismissed: false,
         };
         self.entries.push(entry);
-        self.prune(now_ms);
+        self.prune(now_epoch_ms());
         self.mark_dirty();
+    }
+
+    pub(crate) fn cached_takeaway(&self, env_id: &str, thread_id: &str) -> Option<&CachedTakeaway> {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        self.takeaway_cache.get(&key)
+    }
+
+    pub(crate) fn store_takeaway(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        entry: CachedTakeaway,
+    ) -> bool {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        let unchanged = self.takeaway_cache.get(&key).is_some_and(|cur| cur == &entry);
+        self.takeaway_cache_order.retain(|k| k != &key);
+        self.takeaway_cache_order.push_back(key.clone());
+        if unchanged {
+            return false;
+        }
+        self.takeaway_cache.insert(key, entry);
+        while self.takeaway_cache.len() > MAX_CACHED_TAKEAWAYS {
+            let Some(oldest) = self.takeaway_cache_order.pop_front() else {
+                break;
+            };
+            self.takeaway_cache.remove(&oldest);
+        }
+        true
+    }
+
+    pub(crate) fn remove_takeaway(&mut self, env_id: &str, thread_id: &str) -> bool {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        self.takeaway_cache_order.retain(|k| k != &key);
+        self.takeaway_cache.remove(&key).is_some()
+    }
+
+    pub(crate) fn clear_preview_prefetched_for_env(&mut self, env_id: &str) {
+        let env = norm_env_id(env_id);
+        self.preview_prefetched.retain(|(e, _, _)| e != &env);
+    }
+
+    pub(crate) fn clear_all_preview_prefetched(&mut self) {
+        self.preview_prefetched.clear();
+    }
+
+    pub(crate) fn unmark_preview_prefetched(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        self.preview_prefetched
+            .retain(|(e, t, _)| !(e == &env && t == thread_id));
+    }
+
+    pub(crate) fn is_preview_prefetched(&self, env_id: &str, thread_id: &str) -> bool {
+        let env = norm_env_id(env_id);
+        self.preview_prefetched
+            .iter()
+            .any(|(e, t, _)| e == &env && t == thread_id)
+    }
+
+    pub(crate) fn forget_thread(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        self.takeaway_cache
+            .retain(|(e, t), _| !(e == &env && t == thread_id));
+        self.takeaway_cache_order
+            .retain(|(e, t)| !(e == &env && t == thread_id));
+        self.preview_prefetched
+            .retain(|(e, t, _)| !(e == &env && t == thread_id));
+        self.prefetch_queue
+            .retain(|(e, t)| !(e == &env && t == thread_id));
+        self.prefetch_in_flight
+            .retain(|(e, t)| !(e == &env && t == thread_id));
+        self.prefetch_retries
+            .retain(|(e, t), _| !(e == &env && t == thread_id));
     }
 }
 
@@ -1562,6 +1956,9 @@ impl AppState {
             existing.disclosed_to_master = false;
             self.master_feed.mark_dirty();
             self.scan_thread_preview_or_prefetch_hub_events(&key.env_id, &key.thread_id, true, true);
+            if self.is_master_page_active() {
+                self.prefetch_recent_master_previews();
+            }
             return;
         }
 
@@ -1903,7 +2300,9 @@ impl AppState {
         for tid in scan_ids {
             self.scan_thread_preview_or_prefetch_hub_events(&env, &tid, false, true);
         }
-        self.prefetch_recent_master_previews();
+        if self.is_master_page_active() {
+            self.prefetch_recent_master_previews();
+        }
     }
 
     /// Detects high-signal PR/CI flips (`ChecksFailed`, `ReadyToMerge`, `ChangesRequested`,
@@ -2203,7 +2602,9 @@ impl AppState {
         if !verify_targets.is_empty() {
             self.verify_absent_linked_prs(&env, verify_targets);
         }
-        self.prefetch_recent_master_previews();
+        if self.is_master_page_active() {
+            self.prefetch_recent_master_previews();
+        }
     }
 
     /// Dispatches bounded `LoadPullRequestSummary` checks for linked PRs absent from a complete
@@ -2953,6 +3354,19 @@ impl AppState {
         if entry_ids.is_empty() {
             return;
         }
+        // News that was folded onto a hidden row would come back as a row of its own.
+        let mut hid_custom = false;
+        for ev in self.master_feed.custom_events.iter_mut() {
+            if !ev.dismissed
+                && entry_ids.iter().any(|id| id.strip_prefix("custom:") == Some(ev.id.as_str()))
+            {
+                ev.dismissed = true;
+                hid_custom = true;
+            }
+        }
+        if hid_custom {
+            self.master_feed.mark_custom_dirty();
+        }
         let mut changed = false;
         let mut matched: HashSet<&str> = HashSet::new();
         let mut dismissed_threads: HashSet<(String, String)> = HashSet::new();
@@ -3338,6 +3752,7 @@ impl AppState {
         self.master_feed.stream_hover_frozen = hovered;
         if hovered {
             let proj = self.project_hq_stream();
+            // As on screen, oldest first (chronological, newest at the bottom).
             let mut order = Vec::new();
             for b in proj.bands {
                 let mut band_items: Vec<(i64, String, String)> = Vec::new();
@@ -3399,54 +3814,237 @@ impl AppState {
         self.drain_master_waiting_prefetches();
     }
 
-    /// Lazily prefetches bounded snapshots for up to 6 recent unhandled Finished / PlanReady /
-    /// Failed stream cards that lack both a loaded timeline and a shell message preview so cards
-    /// display rich 2-line human takeaways automatically without manual clicks.
+    /// Lazily prefetches bounded snapshots for up to `MAX_PREVIEW_PREFETCH_BATCH` visible
+    /// non-running Hub rows (newest-first, prioritizing `Decide` / `Unread` ahead of `Read`)
+    /// that lack a fresh takeaway, so every row displays a 2-line preview subline automatically
+    /// even when the server omits `latestVisibleMessage`.
     pub(crate) fn prefetch_recent_master_previews(&mut self) {
+        let proj = self.project_hq_stream();
         let mut to_fetch: Vec<(String, String, String)> = Vec::new();
-        for entry in self.master_feed.entries.iter().rev() {
-            if to_fetch.len() >= 6 {
-                break;
+        for read_pass in [false, true] {
+            'bands: for band in proj.bands.iter().rev() {
+                for row in band.rows.iter().rev() {
+                    if to_fetch.len() >= MAX_PREVIEW_PREFETCH_BATCH {
+                        break 'bands;
+                    }
+                    let is_read = row.level == HqRowLevel::Read;
+                    if is_read != read_pass
+                        || row.is_running
+                        || row.decide_reason == Some(HqDecideReason::Failed)
+                    {
+                        continue;
+                    }
+                    let Some(thr) = self.thread_in_env(&row.env_id, &row.thread_id) else {
+                        continue;
+                    };
+                    if thr.deleted_at.is_some()
+                        || thr.is_archived()
+                        || thr.is_settled()
+                        || thr.is_working_or_waiting()
+                    {
+                        continue;
+                    }
+                    let plan_ready = row.decide_reason == Some(HqDecideReason::PlanReady);
+                    if self.thread_has_fresh_takeaway(&row.env_id, thr, plan_ready) {
+                        continue;
+                    }
+                    let env = norm_env_id(&row.env_id);
+                    let stamp = thread_preview_stamp(thr);
+                    let dedup = (env.clone(), row.thread_id.clone(), stamp);
+                    if self.master_feed.preview_prefetched.contains(&dedup)
+                        || to_fetch
+                            .iter()
+                            .any(|(e, t, _)| e == &env && t == &row.thread_id)
+                    {
+                        continue;
+                    }
+                    to_fetch.push(dedup);
+                }
             }
-            if !entry.is_active() || matches!(entry.kind, MasterFeedKind::PrChanged { .. }) {
-                continue;
-            }
-            let Some(thr) = self.thread_in_env(&entry.env_id, &entry.thread_id) else {
-                continue;
-            };
-            if thr.deleted_at.is_some() || thr.is_archived() || thr.is_settled() {
-                continue;
-            }
-            if !self.timeline_slice_in_env(&entry.env_id, &entry.thread_id).is_empty() {
-                continue;
-            }
-            if thr
-                .latest_visible_message
-                .as_deref()
-                .is_some_and(|m| !m.text.trim().is_empty())
-            {
-                continue;
-            }
-            let env = norm_env_id(&entry.env_id);
-            let stamp = thr
-                .latest_run_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&thr.updated_at)
-                .to_owned();
-            let dedup = (env.clone(), entry.thread_id.clone(), stamp);
-            if self.master_feed.preview_prefetched.contains(&dedup)
-                || to_fetch.iter().any(|(e, t, _)| e == &env && t == &entry.thread_id)
-            {
-                continue;
-            }
-            to_fetch.push(dedup);
         }
         for (env, tid, stamp) in to_fetch {
             self.master_feed
                 .preview_prefetched
                 .insert((env.clone(), tid.clone(), stamp));
             self.enqueue_master_waiting_prefetch(&env, &tid);
+        }
+    }
+
+    /// Returns whether the currently loaded timeline / cached page for `thr` is known to belong to
+    /// an earlier run than `thr.latest_run_id` (or marked stale on a pooled server).
+    pub(crate) fn timeline_slice_is_stale_for_thread(&self, env_id: &str, thr: &ThreadShell) -> bool {
+        let env = norm_env_id(env_id);
+        let latest_rid = thr.latest_run_id.as_deref().filter(|s| !s.is_empty());
+        if norm_env_id(&self.environment.environment_id) == env {
+            if self.timelines.contains_key(&thr.id) {
+                if let Some(rid) = latest_rid
+                    && let Some(run_map) = self.timeline_run_ids.get(&thr.id)
+                    && !run_map.is_empty()
+                    && !run_map.values().any(|r| r == rid)
+                {
+                    return true;
+                }
+            } else if let Some(page) = self.cached_thread_pages.get(&thr.id)
+                && let Some(rid) = latest_rid
+                && !page.run_ids.is_empty()
+                && !page.run_ids.values().any(|r| r == rid)
+            {
+                return true;
+            }
+        } else if let Some(other) = self.other_servers.get(&env) {
+            if other.live.stale_timeline_threads.contains(&thr.id) {
+                return true;
+            }
+            if other.live.timelines.contains_key(&thr.id) {
+                if let Some(rid) = latest_rid
+                    && let Some(run_map) = other.live.timeline_run_ids.get(&thr.id)
+                    && !run_map.is_empty()
+                    && !run_map.values().any(|r| r == rid)
+                {
+                    return true;
+                }
+            } else if let Some(page) = other.live.cached_thread_pages.get(&thr.id)
+                && let Some(rid) = latest_rid
+                && !page.run_ids.is_empty()
+                && !page.run_ids.values().any(|r| r == rid)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns true when `thr` already has a fresh takeaway for its current run (via shell preview,
+    /// compact `takeaway_cache`, or a non-stale in-memory timeline/cached page).
+    fn thread_has_fresh_takeaway(&self, env_id: &str, thr: &ThreadShell, plan_ready: bool) -> bool {
+        if thr
+            .latest_visible_message
+            .as_deref()
+            .is_some_and(|m| !m.text.trim().is_empty())
+        {
+            return true;
+        }
+        let stamp = thread_preview_stamp(thr);
+        if let Some(cached) = self.master_feed.cached_takeaway(env_id, &thr.id)
+            && cached.stamp == stamp
+            && (if plan_ready {
+                cached.plan.is_some()
+            } else {
+                cached.assistant.is_some()
+            })
+        {
+            return true;
+        }
+        if !self.timeline_slice_is_stale_for_thread(env_id, thr) {
+            let slice = self.timeline_slice_in_env(env_id, &thr.id);
+            let extracted = if plan_ready {
+                extract_plan_takeaway_from_items(slice)
+            } else {
+                extract_assistant_takeaway_from_items(slice)
+            };
+            if extracted.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Extracts and caches the compact takeaway for `(env_id, thread_id)` from `items` when they
+    /// contain a substantive assistant reply or proposed plan. Never overwrites a prior takeaway
+    /// with empty text (e.g. a `[UserMessage]`-only slice captured mid-run).
+    pub(crate) fn record_thread_takeaway_from_items(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        items: &[TimelineItem],
+        shell_hint: Option<&ThreadShell>,
+    ) {
+        let assistant = extract_assistant_takeaway_from_items(items);
+        let plan = extract_plan_takeaway_from_items(items);
+        if assistant.is_none() && plan.is_none() {
+            return;
+        }
+        let env = norm_env_id(env_id);
+        let live_thr = self.thread_in_env(&env, thread_id);
+        let thr = live_thr.or(shell_hint);
+        let stamp = match thr {
+            Some(t) if t.is_working_or_waiting() => INCOMPLETE_TAKEAWAY_STAMP.to_owned(),
+            Some(t) => thread_preview_stamp(t),
+            None => INCOMPLETE_TAKEAWAY_STAMP.to_owned(),
+        };
+        if self.master_feed.store_takeaway(
+            &env,
+            thread_id,
+            CachedTakeaway {
+                stamp,
+                assistant,
+                plan,
+            },
+        ) {
+            self.master_feed.bump();
+        }
+    }
+
+    /// Snapshots `(env_id, thread_id)`'s current in-memory timeline or cached page into
+    /// `takeaway_cache`, marking the stamp incomplete if the slice is stale or still running.
+    pub(crate) fn record_thread_takeaway_from_env_slice(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        let slice = self.timeline_slice_in_env(&env, thread_id);
+        let assistant = extract_assistant_takeaway_from_items(slice);
+        let plan = extract_plan_takeaway_from_items(slice);
+        if assistant.is_none() && plan.is_none() {
+            return;
+        }
+        let stamp = match self.thread_in_env(&env, thread_id) {
+            Some(t) if t.is_working_or_waiting() || self.timeline_slice_is_stale_for_thread(&env, t) => {
+                INCOMPLETE_TAKEAWAY_STAMP.to_owned()
+            }
+            Some(t) => thread_preview_stamp(t),
+            None => INCOMPLETE_TAKEAWAY_STAMP.to_owned(),
+        };
+        if self.master_feed.store_takeaway(
+            &env,
+            thread_id,
+            CachedTakeaway {
+                stamp,
+                assistant,
+                plan,
+            },
+        ) {
+            self.master_feed.bump();
+        }
+    }
+
+    /// Recomputes or clears `(env_id, thread_id)`'s cached takeaway after an item or run is
+    /// explicitly removed (e.g., rollback), so rolled-back replies never linger in Hub.
+    pub(crate) fn refresh_thread_takeaway_after_mutation(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        let slice = self.timeline_slice_in_env(&env, thread_id);
+        let assistant = extract_assistant_takeaway_from_items(slice);
+        let plan = extract_plan_takeaway_from_items(slice);
+        if assistant.is_none() && plan.is_none() {
+            if self.master_feed.remove_takeaway(&env, thread_id) {
+                self.master_feed.bump();
+            }
+        } else {
+            self.record_thread_takeaway_from_env_slice(&env, thread_id);
+        }
+    }
+
+    /// Preserves lightweight takeaways for all focused-environment timelines and cached pages
+    /// before an aggressive memory-pressure sweep clears heavy timeline structures.
+    pub(crate) fn snapshot_focus_takeaways_before_clear(&mut self) {
+        let env = norm_env_id(&self.environment.environment_id);
+        let mut ids: Vec<String> = self
+            .timelines
+            .keys()
+            .chain(self.cached_thread_pages.keys())
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        for tid in ids {
+            self.record_thread_takeaway_from_env_slice(&env, &tid);
         }
     }
 
@@ -3507,12 +4105,20 @@ impl AppState {
         let key = (norm_env_id(env_id), thread_id.to_owned());
         let removed = self.master_feed.prefetch_in_flight.remove(&key);
         if failed {
-            let still_waiting = self
-                .thread_in_env(&key.0, &key.1)
-                .is_some_and(ThreadShell::is_waiting_on_user);
+            let thr = self.thread_in_env(&key.0, &key.1);
+            let still_waiting = thr.is_some_and(ThreadShell::is_waiting_on_user);
+            let still_needs_preview = !still_waiting
+                && thr.is_some_and(|t| {
+                    t.deleted_at.is_none()
+                        && !t.is_archived()
+                        && !t.is_settled()
+                        && !t.is_working_or_waiting()
+                        && self.master_feed.is_preview_prefetched(&key.0, &key.1)
+                        && !self.thread_has_fresh_takeaway(&key.0, t, t.has_actionable_plan())
+                });
             let queued = self.master_feed.prefetch_queue.contains(&key);
             let attempts = self.master_feed.prefetch_retries.entry(key.clone()).or_insert(0);
-            if *attempts < 2 && still_waiting && !queued {
+            if *attempts < 2 && (still_waiting || still_needs_preview) && !queued {
                 *attempts += 1;
                 self.master_feed.prefetch_queue.push_back(key);
             }
@@ -3526,13 +4132,15 @@ impl AppState {
     }
 
     /// Releases any in-flight or queued prefetch slots belonging to `env_id` (called on disconnect
-    /// or session reset so dropped RPCs never permanently exhaust the 4 concurrent slots).
+    /// or session reset so dropped RPCs never permanently exhaust the 4 concurrent slots or leave
+    /// interrupted preview prefetches permanently poisoned in `preview_prefetched`).
     pub(crate) fn clear_master_prefetches_for_env(&mut self, env_id: &str) {
         let env = norm_env_id(env_id);
         let before = self.master_feed.prefetch_in_flight.len() + self.master_feed.prefetch_queue.len();
         self.master_feed.prefetch_in_flight.retain(|(e, _)| e != &env);
         self.master_feed.prefetch_queue.retain(|(e, _)| e != &env);
         self.master_feed.prefetch_retries.retain(|(e, _), _| e != &env);
+        self.master_feed.clear_preview_prefetched_for_env(&env);
         if self.master_feed.prefetch_in_flight.len() + self.master_feed.prefetch_queue.len() != before
         {
             self.master_feed.bump();
@@ -3552,6 +4160,9 @@ impl AppState {
             );
             if sent {
                 self.master_feed.prefetch_in_flight.insert(key);
+            } else {
+                // Bridge not live yet — clear `preview_prefetched` so it can retry once connected.
+                self.master_feed.unmark_preview_prefetched(env_id, thread_id);
             }
         }
     }
@@ -3596,6 +4207,21 @@ impl AppState {
                         })
                 })
                 .unwrap_or(&[])
+        }
+    }
+
+    /// Server-clock-adjusted current epoch time (ms) for any environment (focused or pooled).
+    pub(crate) fn adjusted_epoch_ms_for_env(&self, env_id: &str) -> i64 {
+        let env = norm_env_id(env_id);
+        if norm_env_id(&self.environment.environment_id) == env {
+            self.adjusted_epoch_ms()
+        } else {
+            let offset = self
+                .other_servers
+                .get(&env)
+                .and_then(|o| o.live.server_clock_offset_ms)
+                .unwrap_or(0);
+            now_epoch_ms().saturating_add(offset)
         }
     }
 
@@ -3690,6 +4316,11 @@ impl AppState {
             .collect()
     }
 
+    /// How much is under `Needs you` in Hub: what the threads ask, and what came from outside.
+    pub fn hub_needs_count(&self) -> usize {
+        self.attention_items().len() + self.master_feed.unread_decide_custom_count()
+    }
+
     /// Hover-frozen slot list that preserves resolved items as inert placeholders while the pointer
     /// remains over the Needs You rail so subsequent approvals never slide upward under a click.
     pub fn master_needs_you_slots(&self) -> Vec<NeedsYouSlot> {
@@ -3724,16 +4355,30 @@ impl AppState {
         if self.master_feed.needs_you_hover_frozen == hovered {
             return;
         }
-        self.master_feed.needs_you_hover_frozen = hovered;
         if hovered {
             let focused = norm_env_id(&self.environment.environment_id);
-            self.master_feed.frozen_needs_you_keys = self
-                .attention_items()
+            let items = self.attention_items();
+            self.master_feed.frozen_auto_expanded_approval = items
+                .iter()
+                .find(|item| item.kind == AttentionKind::Approval)
+                .and_then(|item| {
+                    let env_id = norm_env_id(item.resolved_env_id(&focused));
+                    let stable_key = item.stable_key(&focused);
+                    let runtime_key = item.runtime_key();
+                    let hydrated = matches!(
+                        self.pending_request_in_env(&env_id, &runtime_key),
+                        Some(TimelineItem::ApprovalRequest(_))
+                    );
+                    (hydrated && !self.master_feed.collapsed_approvals.contains(&stable_key))
+                        .then_some(stable_key)
+                });
+            self.master_feed.frozen_needs_you_keys = items
                 .iter()
                 .map(|item| item.stable_key(&focused))
                 .collect();
+            self.master_feed.needs_you_hover_frozen = true;
         } else {
-            self.master_feed.frozen_needs_you_keys.clear();
+            self.master_feed.clear_needs_you_hover_freeze();
         }
         self.master_feed.bump();
     }
@@ -3802,7 +4447,15 @@ impl AppState {
             };
             !has_visit
         } else if let Some(other) = self.other_servers.get(&env) {
-            if self.is_unseen_elsewhere(other, thr) {
+            if self.is_unseen_elsewhere(other, thr)
+                || (!thr.is_working_or_waiting()
+                    && !thr.is_archived()
+                    && !other.live.draft_threads.contains(&thr.id)
+                    && super::read_state::result_completed_ms(thr).is_some()
+                    && ((other.tracks_visits() && super::read_state::is_marked_unread(thr))
+                        || (!other.tracks_visits()
+                            && other.live.thread_completed_unseen.contains(&thr.id))))
+            {
                 return true;
             }
             let has_visit = if other.tracks_visits() {
@@ -3947,19 +4600,12 @@ impl AppState {
         facts
     }
 
-    /// Computes the unified 1-row-per-thread HQ projection shared by stream rendering, keyboard
-    /// triage, and `<r3_master_context>` visible references.
-    pub fn project_hq_stream(&self) -> HqProjection {
-        const ANCHOR_CLOCK_SKEW_MS: i64 = 120_000;
-
-        let now_ms = self.adjusted_epoch_ms();
-
+    /// Live running thread chips for the top Hub status ribbon across all live environments.
+    pub fn master_live_items(&self) -> Vec<HqLiveItem> {
         let working = self.master_working_threads();
-        let mut running_set: HashSet<(String, String)> = HashSet::with_capacity(working.len());
         let mut live: Vec<HqLiveItem> = Vec::with_capacity(working.len());
         for (env_id, env_label, thr) in working {
             let env = norm_env_id(&env_id);
-            running_set.insert((env.clone(), thr.id.clone()));
             let prs = self.thread_pr_facts_in_env(&env, &thr, &[]);
             let alert_pr = prs
                 .iter()
@@ -3979,6 +4625,21 @@ impl AppState {
                 alert_pr,
             });
         }
+        live
+    }
+
+    /// Computes the unified 1-row-per-thread HQ projection shared by stream rendering, keyboard
+    /// triage, and `<r3_master_context>` visible references.
+    pub fn project_hq_stream(&self) -> HqProjection {
+        const ANCHOR_CLOCK_SKEW_MS: i64 = 120_000;
+
+        let now_ms = self.adjusted_epoch_ms();
+
+        let live = self.master_live_items();
+        let running_set: HashSet<(String, String)> = live
+            .iter()
+            .map(|item| (item.env_id.clone(), item.thread_id.clone()))
+            .collect();
 
         let home_env = self.home_master_env_id();
         let home_tid = self.home_master_thread_id().map(str::to_owned);
@@ -4065,6 +4726,7 @@ impl AppState {
             env_id: String,
             thread_id: String,
             pr_flips: Vec<(String, u64, PrFlipKind)>,
+            decide_event_ms: Option<i64>,
             finish_count: u32,
             sort_ms: i64,
             woke_at_ms: Option<i64>,
@@ -4155,6 +4817,7 @@ impl AppState {
                 env_id: env.clone(),
                 thread_id: e.thread_id.clone(),
                 pr_flips: Vec::new(),
+                decide_event_ms: None,
                 finish_count: 0,
                 sort_ms: e.happened_ms,
                 woke_at_ms: None,
@@ -4189,7 +4852,12 @@ impl AppState {
                 MasterFeedKind::Finished { count, .. } => {
                     acc.finish_count = acc.finish_count.max(*count);
                 }
-                MasterFeedKind::Failed { .. } | MasterFeedKind::PlanReady { .. } => {}
+                MasterFeedKind::Failed { .. } | MasterFeedKind::PlanReady { .. } => {
+                    acc.decide_event_ms = Some(
+                        acc.decide_event_ms
+                            .map_or(e.happened_ms, |prev| prev.max(e.happened_ms)),
+                    );
+                }
                 MasterFeedKind::Launched {
                     batch_id: Some(_),
                     group_id: Some(gid),
@@ -4207,6 +4875,17 @@ impl AppState {
                     number,
                     change,
                 } => {
+                    if matches!(
+                        change,
+                        PrFlipKind::ChecksFailed
+                            | PrFlipKind::Conflicting
+                            | PrFlipKind::ChangesRequested
+                    ) {
+                        acc.decide_event_ms = Some(
+                            acc.decide_event_ms
+                                .map_or(e.happened_ms, |prev| prev.max(e.happened_ms)),
+                        );
+                    }
                     acc.pr_flips.push((repository.clone(), *number, *change));
                 }
                 MasterFeedKind::Woke { .. } => {}
@@ -4319,6 +4998,7 @@ impl AppState {
                                 env_id: env.to_owned(),
                                 thread_id: thr.id.clone(),
                                 pr_flips: Vec::new(),
+                                decide_event_ms: None,
                                 finish_count: 0,
                                 sort_ms: wms,
                                 woke_at_ms: Some(wms),
@@ -4349,6 +5029,7 @@ impl AppState {
                             env_id: env.to_owned(),
                             thread_id: thr.id.clone(),
                             pr_flips: Vec::new(),
+                            decide_event_ms: None,
                             finish_count: 0,
                             sort_ms: started_ms,
                             woke_at_ms: None,
@@ -4402,6 +5083,7 @@ impl AppState {
                         env_id: env.to_owned(),
                         thread_id: thr.id.clone(),
                         pr_flips: Vec::new(),
+                        decide_event_ms: None,
                         finish_count: 1,
                         sort_ms: completed_ms,
                         woke_at_ms: None,
@@ -4453,12 +5135,26 @@ impl AppState {
             } else {
                 None
             };
-            let level = if decide_reason.is_some() {
-                HqRowLevel::Decide
-            } else if acc.woke_at_ms.is_some()
+            let seen_ms = self.thread_seen_until_ms_in_env(&acc.env_id, thr);
+            let has_unseen_decide_event = decide_reason.is_some()
+                && (acc
+                    .decide_event_ms
+                    .is_some_and(|ms| seen_ms.is_none_or(|s| ms > s))
+                    || (matches!(
+                        decide_reason,
+                        Some(HqDecideReason::Failed | HqDecideReason::PlanReady)
+                    ) && thr
+                        .latest_result_completed_at()
+                        .or(thr.latest_run_completed_at.as_deref())
+                        .and_then(parse_iso8601_utc_ms)
+                        .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                        .is_some_and(|ms| seen_ms.is_none_or(|s| ms > s))));
+            let is_unread = acc.woke_at_ms.is_some()
                 || self.is_thread_unread_in_env(&acc.env_id, thr)
-                || acc.batch_group_id.is_some()
-            {
+                || has_unseen_decide_event;
+            let level = if decide_reason.is_some() && is_unread {
+                HqRowLevel::Decide
+            } else if is_unread {
                 HqRowLevel::Unread
             } else {
                 HqRowLevel::Read
@@ -4494,6 +5190,7 @@ impl AppState {
                 entry_ids: acc.entry_ids,
                 batch_group_id: acc.batch_group_id,
                 batch_group_name: acc.batch_group_name,
+                folded: Vec::new(),
             };
             all_rows.push(row);
         }
@@ -4549,7 +5246,7 @@ impl AppState {
                 }
                 CustomEventLevel::Receipt => continue,
             };
-            all_custom_rows.push(HqCustomEventRow {
+            let row = HqCustomEventRow {
                 id: ev.id.clone(),
                 key: ev.key.clone(),
                 source: ev.source.clone(),
@@ -4561,11 +5258,28 @@ impl AppState {
                 url: ev.url.clone(),
                 prompt: ev.prompt.clone(),
                 level,
+                read: ev.read,
                 env_id: ev.env_id.clone(),
                 thread_id: ev.thread_id.clone(),
                 sort_ms: ev.happened_ms,
                 anchor: ev.after_master_msg_id.clone(),
-            });
+            };
+            // News about a pull request goes on the row of the thread that works on it. What
+            // needs the user keeps its own place.
+            let subject = (level != HqRowLevel::Decide)
+                .then(|| {
+                    all_rows
+                        .iter_mut()
+                        .filter(|thread| thread.is_about(&row))
+                        .max_by(|a, b| {
+                            a.sort_ms.cmp(&b.sort_ms).then_with(|| b.thread_id.cmp(&a.thread_id))
+                        })
+                })
+                .flatten();
+            match subject {
+                Some(thread) => thread.fold(row),
+                None => all_custom_rows.push(row),
+            }
         }
 
         // Partition rows & receipts into chronological bands around HQ chat turns.
@@ -4605,17 +5319,6 @@ impl AppState {
             }
         };
 
-        let frozen_rank: HashMap<(&str, &str), usize> = if self.master_feed.stream_hover_frozen {
-            self.master_feed
-                .frozen_row_order
-                .iter()
-                .enumerate()
-                .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-
         let finalize_band = |band_id: String,
                              after_turn: bool,
                              is_tail: bool,
@@ -4624,43 +5327,12 @@ impl AppState {
                              mut custom_events: Vec<HqCustomEventRow>,
                              receipts_in: Vec<HqReceiptItem>|
          -> HqStreamBand {
-            if self.master_feed.stream_hover_frozen && !frozen_rank.is_empty() {
-                rows.sort_by(|a, b| {
-                    let ra = frozen_rank
-                        .get(&(a.env_id.as_str(), a.thread_id.as_str()))
-                        .copied()
-                        .unwrap_or(usize::MAX);
-                    let rb = frozen_rank
-                        .get(&(b.env_id.as_str(), b.thread_id.as_str()))
-                        .copied()
-                        .unwrap_or(usize::MAX);
-                    ra.cmp(&rb)
-                        .then_with(|| a.sort_ms.cmp(&b.sort_ms))
-                        .then_with(|| a.thread_id.cmp(&b.thread_id))
-                });
-                custom_events.sort_by(|a, b| {
-                    let ra = frozen_rank
-                        .get(&(CUSTOM_EVENT_ROW_ENV, a.id.as_str()))
-                        .copied()
-                        .unwrap_or(usize::MAX);
-                    let rb = frozen_rank
-                        .get(&(CUSTOM_EVENT_ROW_ENV, b.id.as_str()))
-                        .copied()
-                        .unwrap_or(usize::MAX);
-                    ra.cmp(&rb)
-                        .then_with(|| a.sort_ms.cmp(&b.sort_ms))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-            } else {
-                rows.sort_by(|a, b| {
-                    a.sort_ms
-                        .cmp(&b.sort_ms)
-                        .then_with(|| a.thread_id.cmp(&b.thread_id))
-                });
-                custom_events.sort_by(|a, b| {
-                    a.sort_ms.cmp(&b.sort_ms).then_with(|| a.id.cmp(&b.id))
-                });
-            }
+            rows.sort_by(|a, b| {
+                a.sort_ms.cmp(&b.sort_ms).then_with(|| a.thread_id.cmp(&b.thread_id))
+            });
+            custom_events.sort_by(|a, b| {
+                a.sort_ms.cmp(&b.sort_ms).then_with(|| a.id.cmp(&b.id))
+            });
 
             // Deduplicate receipts once per band (merged PRs globally by repo/number, settled
             // threads by env/thread, custom events by id).
@@ -4685,14 +5357,8 @@ impl AppState {
             }
             receipts.sort_by_key(|a| std::cmp::Reverse(a.happened_ms));
 
-            let mut read_entry_ids = Vec::new();
-            let mut read_count = 0usize;
             let mut repos: HashSet<String> = HashSet::new();
             for r in &rows {
-                if r.level == HqRowLevel::Read && !r.has_ready_pr() && !r.is_running {
-                    read_count += 1;
-                    read_entry_ids.extend(r.entry_ids.iter().cloned());
-                }
                 let repo = self
                     .thread_in_env(&r.env_id, &r.thread_id)
                     .map(|t| self.project_title_in_env(&r.env_id, &t.project_id))
@@ -4704,10 +5370,6 @@ impl AppState {
                 });
             }
             for ev in &custom_events {
-                if ev.level == HqRowLevel::Read {
-                    read_count += 1;
-                    read_entry_ids.push(format!("custom:{}", ev.id));
-                }
                 let repo = ev
                     .repo
                     .as_deref()
@@ -4739,8 +5401,6 @@ impl AppState {
                 rows,
                 custom_events,
                 receipts,
-                read_entry_ids,
-                read_count,
                 distinct_repo_count: repos.len(),
             }
         };
@@ -4893,7 +5553,9 @@ impl AppState {
             MasterSheetKind::Thread {
                 env_id, thread_id, ..
             } => Some((env_id.as_str(), thread_id.as_str())),
-            MasterSheetKind::PullRequest { .. } | MasterSheetKind::Recap => None,
+            MasterSheetKind::PullRequest { .. }
+            | MasterSheetKind::Recap
+            | MasterSheetKind::CustomEvent { .. } => None,
         }
     }
 
@@ -4934,9 +5596,53 @@ impl AppState {
             })
     }
 
+    /// Whether a text input owned by the topmost Hub Slide-Over Sheet currently has focus
+    /// (native focused-server `"composer-input"` or remote-server `"master-sheet-reply-input"`).
+    pub fn is_master_sheet_input_focused(&self) -> bool {
+        if !self.is_master_page_active() || self.master_feed.sheet_stack.is_empty() {
+            return false;
+        }
+        if self.is_master_focused_thread_chat_sheet_open() {
+            self.composer.focused
+        } else {
+            self.master_feed.is_sheet_reply_focused()
+        }
+    }
+
+    /// Clears focus and any pending auto-focus flags across Hub's composer and Slide-Over Sheet
+    /// composers so keyboard triage (`j`/`k`/`[`/`]`/`e`/`s`/`r`/`Esc`) stays active without
+    /// getting re-trapped in a text input.
+    pub(crate) fn blur_master_composers(&mut self) {
+        self.master.input.focused = false;
+        self.composer.focused = false;
+        self.pending_focus_composer = false;
+        self.pending_focus_composer_passes = 0;
+        for layer in &mut self.master_feed.sheet_stack {
+            layer.reply_input.focused = false;
+        }
+        if self.active_modal == ActiveModal::None
+            || matches!(
+                self.pending_focus_key.as_deref(),
+                Some(super::MASTER_INPUT_KEY | "composer-input" | "master-sheet-reply-input")
+            )
+        {
+            self.pending_focus_key = None;
+        }
+        // Sync `was_chat_composer_visible` so `apply_pending_layout_effects` never treats a
+        // remote/diff/custom -> local thread transition as a freshly mounted composer to focus.
+        self.resume_workspace_focus();
+    }
+
+    /// Blurs Hub and Slide-Over Sheet composers both in state and in the active Rune window.
+    pub(crate) fn blur_master_composers_in_window(&mut self, tx: &mut rune::Tx) {
+        self.blur_master_composers();
+        tx.blur();
+        self.apply_pending_layout_effects(tx);
+    }
+
     /// Focuses the active composer chatbox for the current HQ surface:
     /// - Focused-server thread Slide-Over Sheet (Chat view): native `"composer-input"`.
-    /// - Remote-server (or HUD popout) thread Slide-Over Sheet (Chat view): `"master-sheet-reply-input"`.
+    /// - Remote-server thread Slide-Over Sheet (Chat view): `"master-sheet-reply-input"`.
     /// - Base HQ canvas (no Slide-Over Sheet open): `MASTER_INPUT_KEY` (`"master-chatbox-input"`).
     /// - Diff / Recap sheets (no composer mounted): blurs composers cleanly.
     pub fn focus_active_master_composer(&mut self) {
@@ -4949,12 +5655,12 @@ impl AppState {
                 layer.reply_input.focused = false;
             }
             self.master_feed.new_work.input.focused = true;
-            if !self.master_feed.new_work.in_popout && !self.needs_connection() {
+            if !self.needs_connection() {
                 self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
             }
             return;
         }
-        if !self.is_master_page_active() && !self.is_master_popout_open() {
+        if !self.is_master_page_active() {
             return;
         }
         let focused_env = norm_env_id(&self.environment.environment_id);
@@ -4965,9 +5671,7 @@ impl AppState {
                     thread_id,
                     show_diff: false,
                 } => {
-                    let is_native_chat = !self.is_master_popout_open()
-                        && self.is_master_page_active()
-                        && norm_env_id(env_id) == focused_env
+                    let is_native_chat = norm_env_id(env_id) == focused_env
                         && self.selected_thread.as_deref() == Some(thread_id.as_str());
                     self.master.input.focused = false;
                     if is_native_chat {
@@ -4983,16 +5687,15 @@ impl AppState {
                         if let Some(top) = self.master_feed.sheet_stack.last_mut() {
                             top.reply_input.focused = true;
                         }
-                        if self.is_master_page_active() {
-                            self.pending_focus_key = Some("master-sheet-reply-input".to_owned());
-                        }
+                        self.pending_focus_key = Some("master-sheet-reply-input".to_owned());
                     }
                 }
                 MasterSheetKind::Thread {
                     show_diff: true, ..
                 }
                 | MasterSheetKind::PullRequest { .. }
-                | MasterSheetKind::Recap => {
+                | MasterSheetKind::Recap
+                | MasterSheetKind::CustomEvent { .. } => {
                     self.master.input.focused = false;
                     self.composer.focused = false;
                     self.pending_focus_composer = false;
@@ -5002,7 +5705,7 @@ impl AppState {
                     }
                     if matches!(
                         self.pending_focus_key.as_deref(),
-                        Some(super::MASTER_INPUT_KEY | "master-sheet-reply-input")
+                        Some(super::MASTER_INPUT_KEY | "composer-input" | "master-sheet-reply-input")
                     ) {
                         self.pending_focus_key = None;
                     }
@@ -5012,79 +5715,112 @@ impl AppState {
                 self.composer.focused = false;
                 self.pending_focus_composer = false;
                 self.pending_focus_composer_passes = 0;
-                if self.master_feed.focused_row_key.is_some() && !self.is_master_popout_open()
-                {
+                if self.master_feed.focused_row_key.is_some() {
                     // Preserve `j`/`k` keyboard triage mode across sheet dismissal: keep the Hub
                     // composer unfocused so subsequent `j`/`k`/`Enter`/`e`/`r` keys continue
                     // driving triage instead of typing into the input box.
                     self.master.input.focused = false;
-                    if self.pending_focus_key.as_deref() == Some(super::MASTER_INPUT_KEY) {
+                    if matches!(
+                        self.pending_focus_key.as_deref(),
+                        Some(super::MASTER_INPUT_KEY | "composer-input" | "master-sheet-reply-input")
+                    ) {
                         self.pending_focus_key = None;
                     }
                 } else {
                     self.master.input.focused = true;
-                    if self.is_master_page_active() {
-                        self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
-                    }
+                    self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
                 }
             }
         }
     }
 
-    /// Focuses the active Hub / Slide-Over Sheet composer immediately on `tx` (supporting both the
-    /// main window and the detached Hub HUD pop-out window), while respecting active `j`/`k`
-    /// triage mode when returning to the base Hub stream.
+    /// Focuses the active Hub / Slide-Over Sheet composer immediately on `tx`, while respecting
+    /// active `j`/`k` triage mode when returning to the base Hub stream.
     pub fn focus_active_master_composer_in_window(&mut self, tx: &mut rune::Tx) {
         self.focus_active_master_composer();
-        if super::in_popout_window(tx) {
-            let key = if self.is_master_new_work_popup_visible(true) {
-                Some(super::MASTER_NEW_WORK_INPUT_KEY)
-            } else {
-                match self.master_feed.sheet_stack.last() {
-                    Some(layer) => match &layer.kind {
-                        MasterSheetKind::Thread {
-                            show_diff: false, ..
-                        } => Some("master-sheet-reply-input"),
-                        _ => None,
-                    },
-                    None => Some(super::MASTER_POPOUT_INPUT_KEY),
+        let keep_unfocused = !self.is_master_new_work_active()
+            && ((self.master_feed.sheet_stack.is_empty()
+                && self.master_feed.focused_row_key.is_some())
+                || matches!(
+                    self.master_feed.sheet_stack.last().map(|l| &l.kind),
+                    Some(
+                        MasterSheetKind::PullRequest { .. }
+                            | MasterSheetKind::Recap
+                            | MasterSheetKind::CustomEvent { .. }
+                            | MasterSheetKind::Thread { show_diff: true, .. }
+                    )
+                ));
+        if keep_unfocused {
+            tx.blur();
+        }
+        self.apply_pending_layout_effects(tx);
+    }
+
+    /// Latest Hub `Decide` alert timestamp (PR alert flip, failed run, or ready plan) for
+    /// `(env_id, thread_id)`, so viewing the thread or its PR advances `last_visited_at` past the
+    /// alert even when the thread's own run finished earlier.
+    pub(crate) fn latest_hub_decide_event_ms(&self, env_id: &str, thread_id: &str) -> Option<i64> {
+        let env = norm_env_id(env_id);
+        let mut latest = self
+            .master_feed
+            .entries
+            .iter()
+            .filter(|e| e.is_active() && norm_env_id(&e.env_id) == env && e.thread_id == thread_id)
+            .filter(|e| match &e.kind {
+                MasterFeedKind::PrChanged { change, .. } => {
+                    matches!(
+                        change,
+                        PrFlipKind::ChecksFailed
+                            | PrFlipKind::Conflicting
+                            | PrFlipKind::ChangesRequested
+                    ) && !self.is_pr_entry_stale(e)
                 }
-            };
-            if let Some(k) = key {
-                tx.focus_when_shown(k, false);
-            } else {
-                tx.blur();
-            }
-        } else {
-            let keep_unfocused = !self.is_master_new_work_active()
-                && ((self.master_feed.sheet_stack.is_empty()
-                    && self.master_feed.focused_row_key.is_some())
-                    || matches!(
-                        self.master_feed.sheet_stack.last().map(|l| &l.kind),
-                        Some(
-                            MasterSheetKind::PullRequest { .. }
-                                | MasterSheetKind::Recap
-                                | MasterSheetKind::Thread { show_diff: true, .. }
-                        )
-                    ));
-            if keep_unfocused {
-                tx.blur();
-            }
-            self.apply_pending_layout_effects(tx);
+                MasterFeedKind::Failed { .. } | MasterFeedKind::PlanReady { .. } => true,
+                _ => false,
+            })
+            .map(|e| e.happened_ms)
+            .max();
+        if let Some(thr) = self.thread_in_env(&env, thread_id)
+            && ((thr.needs_attention() && !thr.is_waiting_on_user()) || thr.has_actionable_plan())
+            && let Some(ms) = thr
+                .latest_result_completed_at()
+                .or(thr.latest_run_completed_at.as_deref())
+                .and_then(parse_iso8601_utc_ms)
+                .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+        {
+            latest = Some(latest.map_or(ms, |prev| prev.max(ms)));
+        }
+        latest
+    }
+
+    /// Marks `(env_id, thread_id)` and any folded PR events on its Hub row as viewed/read,
+    /// advancing the thread's visit timestamp past any pending Hub Decide alert.
+    pub(crate) fn mark_hub_thread_viewed(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        self.mark_folded_hub_events_read(&env, thread_id);
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        if is_focused && self.thread_by_id(thread_id).is_some() {
+            let min_seen_ms = self.latest_hub_decide_event_ms(&env, thread_id);
+            self.mark_thread_visited_through(thread_id, min_seen_ms);
+        } else if !is_focused {
+            self.mark_thread_visited_elsewhere(&env, thread_id);
         }
     }
 
-    fn hydrate_master_sheet_target(&mut self, env: &str, thread_id: &str, show_diff: bool) {
+    fn hydrate_master_sheet_target(
+        &mut self,
+        env: &str,
+        thread_id: &str,
+        show_diff: bool,
+        focus_composer: bool,
+    ) {
         let is_focused = norm_env_id(&self.environment.environment_id) == env;
         if is_focused && self.thread_by_id(thread_id).is_some() {
             // Load the real native r3 thread (`selected_thread`, `timelines`, `composer`, diffs)
-            // directly into the Slide-Over Sheet while staying on `WorkspaceTab::Master`, and mark
-            // it visited so HQ immediately demotes it from Unread -> Read.
+            // directly into the Slide-Over Sheet while staying on `WorkspaceTab::Master`.
             self.load_thread_for_master_sheet(thread_id.to_owned());
-            self.mark_thread_visited(thread_id);
-        } else if !is_focused {
-            self.mark_thread_visited_elsewhere(env, thread_id);
         }
+        self.mark_hub_thread_viewed(env, thread_id);
         if show_diff
             && is_focused
             && !self.thread_diffs.contains_key(thread_id)
@@ -5110,7 +5846,11 @@ impl AppState {
         if !is_focused && self.timeline_slice_in_env(env, thread_id).is_empty() {
             self.enqueue_master_waiting_prefetch(env, thread_id);
         }
-        self.focus_active_master_composer();
+        if focus_composer {
+            self.focus_active_master_composer();
+        } else {
+            self.blur_master_composers();
+        }
     }
 
     fn hydrate_master_sheet_pr(
@@ -5120,12 +5860,21 @@ impl AppState {
         pr: &crate::protocol::ResolvedThreadPr,
     ) {
         let env = norm_env_id(env);
+        if let Some(ref tid) = thread_id
+            && self.thread_in_env(&env, tid).is_some()
+        {
+            self.mark_hub_thread_viewed(&env, tid);
+        }
         let target_env = (norm_env_id(&self.environment.environment_id) != env).then_some(env);
         self.ensure_pr_view_loaded_in_env(thread_id, target_env, pr.clone());
         self.focus_active_master_composer();
     }
 
     pub(crate) fn sync_top_master_sheet_native_thread(&mut self) {
+        self.sync_top_master_sheet_native_thread_inner(true);
+    }
+
+    fn sync_top_master_sheet_native_thread_inner(&mut self, focus_composer: bool) {
         enum TopSync {
             Thread(String, String, bool),
             PullRequest(String, Option<String>, Box<crate::protocol::ResolvedThreadPr>),
@@ -5147,19 +5896,26 @@ impl AppState {
                         TopSync::Other
                     }
                 }
-                MasterSheetKind::Recap => TopSync::Other,
+                MasterSheetKind::Recap | MasterSheetKind::CustomEvent { .. } => TopSync::Other,
             },
             None => TopSync::Other,
         };
         match next {
             TopSync::Thread(env, tid, show_diff) => {
-                self.hydrate_master_sheet_target(&env, &tid, show_diff);
+                self.hydrate_master_sheet_target(&env, &tid, show_diff, focus_composer);
             }
             TopSync::PullRequest(env, thread_id, pr) => {
                 self.hydrate_master_sheet_pr(&env, thread_id, &pr);
+                if !focus_composer {
+                    self.blur_master_composers();
+                }
             }
             TopSync::Other => {
-                self.focus_active_master_composer();
+                if focus_composer {
+                    self.focus_active_master_composer();
+                } else {
+                    self.blur_master_composers();
+                }
             }
         }
     }
@@ -5190,16 +5946,19 @@ impl AppState {
                         .any(|o| norm_env_id(&o.id) == env)
             }
             MasterSheetKind::Recap => true,
+            MasterSheetKind::CustomEvent { event_id } => {
+                self.custom_hub_event(event_id).is_some_and(HubCustomEvent::is_active)
+            }
         }
     }
 
     /// Rebuilds `master_feed.sheet_stack` to match `kinds` (used by `Cmd+[` / `Cmd+]` navigation),
     /// reusing any already-open matching layer's unsent reply draft & metadata where possible.
     pub(super) fn restore_master_sheet_stack(&mut self, kinds: &[MasterSheetKind]) {
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         self.master_feed.close_pr_picker();
 
         let existing_layers = std::mem::take(&mut self.master_feed.sheet_stack);
@@ -5245,6 +6004,7 @@ impl AppState {
                     pr_key,
                     repository,
                     number,
+                    source_event_id,
                 } => {
                     let env = norm_env_id(env_id);
                     let existing_match = existing_layers
@@ -5272,7 +6032,13 @@ impl AppState {
                         .or_else(|| lateral_single_id.filter(|id| !used_ids.contains(id)))
                         .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
                     used_ids.push(id);
-                    MasterSheetLayer::pull_request(id, env, thread_id.clone(), pr)
+                    MasterSheetLayer::pull_request(
+                        id,
+                        env,
+                        thread_id.clone(),
+                        pr,
+                        source_event_id.clone(),
+                    )
                 }
                 MasterSheetKind::Recap => {
                     let id = existing_layers
@@ -5285,6 +6051,16 @@ impl AppState {
                         .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
                     used_ids.push(id);
                     MasterSheetLayer::recap(id)
+                }
+                MasterSheetKind::CustomEvent { event_id } => {
+                    let id = existing_layers
+                        .iter()
+                        .find(|l| l.matches_custom_event(event_id) && !used_ids.contains(&l.id))
+                        .map(|l| l.id)
+                        .or_else(|| lateral_single_id.filter(|id| !used_ids.contains(id)))
+                        .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
+                    used_ids.push(id);
+                    MasterSheetLayer::custom_event(id, event_id.clone())
                 }
             };
             restored.push(layer);
@@ -5303,100 +6079,29 @@ impl AppState {
         }
         if self.is_master_page_active() {
             self.record_nav_transition(prev_nav, super::NavEntry::Master(next_kinds));
-            return;
         }
-        if self.master_feed.popout_nav_suppress_record {
-            return;
-        }
-        if self.master_feed.popout_nav_history.is_empty() {
-            self.master_feed.popout_nav_history.push(prev_kinds);
-            self.master_feed.popout_nav_index = 0;
-        }
-        if self
-            .master_feed
-            .popout_nav_history
-            .get(self.master_feed.popout_nav_index)
-            == Some(&next_kinds)
-        {
-            return;
-        }
-        if self.master_feed.popout_nav_index + 1 < self.master_feed.popout_nav_history.len() {
-            self.master_feed
-                .popout_nav_history
-                .truncate(self.master_feed.popout_nav_index + 1);
-        }
-        self.master_feed.popout_nav_history.push(next_kinds);
-        if self.master_feed.popout_nav_history.len() > 50 {
-            let drop_n = self.master_feed.popout_nav_history.len() - 50;
-            self.master_feed.popout_nav_history.drain(0..drop_n);
-        }
-        self.master_feed.popout_nav_index = self
-            .master_feed
-            .popout_nav_history
-            .len()
-            .saturating_sub(1);
-    }
-
-    fn find_master_popout_nav_target(&self, step: isize) -> Option<(usize, Vec<MasterSheetKind>)> {
-        if self.master_feed.popout_nav_history.is_empty() || step == 0 {
-            return None;
-        }
-        let current = self.current_master_sheet_kinds();
-        let mut idx = self.master_feed.popout_nav_index;
-        while let Some(next_idx) = idx.checked_add_signed(step) {
-            let Some(candidate) = self.master_feed.popout_nav_history.get(next_idx) else {
-                break;
-            };
-            idx = next_idx;
-            if &current != candidate
-                && candidate.iter().all(|k| self.is_master_sheet_kind_valid(k))
-            {
-                return Some((idx, candidate.clone()));
-            }
-        }
-        None
-    }
-
-    #[cfg(test)]
-    pub fn can_navigate_master_popout_back(&self) -> bool {
-        self.find_master_popout_nav_target(-1).is_some()
-    }
-
-    #[cfg(test)]
-    pub fn can_navigate_master_popout_forward(&self) -> bool {
-        self.find_master_popout_nav_target(1).is_some()
-    }
-
-    fn navigate_master_popout_step(&mut self, step: isize) -> bool {
-        let Some((idx, candidate)) = self.find_master_popout_nav_target(step) else {
-            return false;
-        };
-        self.master_feed.popout_nav_index = idx;
-        self.master_feed.popout_nav_suppress_record = true;
-        self.restore_master_sheet_stack(&candidate);
-        self.sync_top_master_sheet_native_thread();
-        self.master_feed.bump();
-        self.master_feed.popout_nav_suppress_record = false;
-        true
-    }
-
-    pub fn navigate_master_popout_back(&mut self) -> bool {
-        self.navigate_master_popout_step(-1)
-    }
-
-    pub fn navigate_master_popout_forward(&mut self) -> bool {
-        self.navigate_master_popout_step(1)
     }
 
     /// Opens a thread as the primary Slide-Over Sheet on top of Master (Layer 1).
     pub fn master_peek_thread(&mut self, env_id: String, thread_id: String) {
+        self.master_peek_thread_inner(env_id, thread_id, true);
+    }
+
+    fn master_peek_thread_inner(
+        &mut self,
+        env_id: String,
+        thread_id: String,
+        focus_composer: bool,
+    ) {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.pr_picker = None;
+        if self.master_feed.focused_row_key.is_some() {
+            self.master_feed.focused_row_key = Some((env.clone(), thread_id.clone()));
+        }
         if let Some(top) = self.master_feed.sheet_stack.last_mut()
             && top.matches_thread(&env, &thread_id)
         {
@@ -5423,7 +6128,7 @@ impl AppState {
                 false,
             ));
         }
-        self.hydrate_master_sheet_target(&env, &thread_id, false);
+        self.hydrate_master_sheet_target(&env, &thread_id, false, focus_composer);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -5434,8 +6139,7 @@ impl AppState {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         if let Some(pos) = self
             .master_feed
@@ -5463,7 +6167,7 @@ impl AppState {
                 false,
             ));
         }
-        self.hydrate_master_sheet_target(&env, &thread_id, false);
+        self.hydrate_master_sheet_target(&env, &thread_id, false, true);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -5478,15 +6182,25 @@ impl AppState {
         thread_id: Option<String>,
         pr: crate::protocol::ResolvedThreadPr,
     ) {
+        self.push_master_sheet_pr_with_event(env_id, thread_id, pr, None);
+    }
+
+    pub fn push_master_sheet_pr_with_event(
+        &mut self,
+        env_id: String,
+        thread_id: Option<String>,
+        pr: crate::protocol::ResolvedThreadPr,
+        source_event_id: Option<String>,
+    ) {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
         let pr_key = pr.key();
         self.master_feed.cache_sheet_pr(&env, &pr);
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         self.master_feed.close_pr_picker();
 
         if let Some(pos) = self
@@ -5498,14 +6212,26 @@ impl AppState {
             self.master_feed.sheet_stack.truncate(pos + 1);
             if let Some(top) = self.master_feed.sheet_stack.last_mut() {
                 top.pr = Some(Box::new(pr.clone()));
+                if let MasterSheetKind::PullRequest {
+                    thread_id: ref mut top_tid,
+                    source_event_id: ref mut top_ev,
+                    ..
+                } = top.kind
+                {
+                    *top_tid = thread_id.clone();
+                    *top_ev = source_event_id.clone();
+                }
             }
         } else if matches!(
             self.master_feed.sheet_stack.last().map(|l| &l.kind),
             Some(MasterSheetKind::PullRequest {
                 env_id: top_env,
                 thread_id: top_tid,
+                source_event_id: top_ev,
                 ..
-            }) if norm_env_id(top_env) == env && top_tid == &thread_id
+            }) if norm_env_id(top_env) == env
+                && ((top_tid == &thread_id && top_ev == &source_event_id)
+                    || (top_ev.is_some() && source_event_id.is_some()))
         ) {
             if let Some(top) = self.master_feed.sheet_stack.last_mut() {
                 let keep_id = top.id;
@@ -5514,6 +6240,7 @@ impl AppState {
                     env.clone(),
                     thread_id.clone(),
                     pr.clone(),
+                    source_event_id.clone(),
                 );
             }
         } else {
@@ -5521,12 +6248,15 @@ impl AppState {
                 self.master_feed.sheet_stack.remove(0);
             }
             let id = self.master_feed.alloc_sheet_id();
-            self.master_feed.sheet_stack.push(MasterSheetLayer::pull_request(
-                id,
-                env.clone(),
-                thread_id.clone(),
-                pr.clone(),
-            ));
+            self.master_feed
+                .sheet_stack
+                .push(MasterSheetLayer::pull_request(
+                    id,
+                    env.clone(),
+                    thread_id.clone(),
+                    pr.clone(),
+                    source_event_id.clone(),
+                ));
         }
         self.hydrate_master_sheet_pr(&env, thread_id, &pr);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
@@ -5538,9 +6268,11 @@ impl AppState {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
+        if self.master_feed.focused_row_key.is_some() {
+            self.master_feed.focused_row_key = Some((env.clone(), thread_id.clone()));
+        }
         if let Some(top) = self.master_feed.sheet_stack.last_mut()
             && top.matches_thread(&env, &thread_id)
         {
@@ -5565,7 +6297,7 @@ impl AppState {
                 true,
             ));
         }
-        self.hydrate_master_sheet_target(&env, &thread_id, true);
+        self.hydrate_master_sheet_target(&env, &thread_id, true, false);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -5574,8 +6306,7 @@ impl AppState {
     pub fn master_peek_recap(&mut self) {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         let id = self
             .master_feed
@@ -5590,12 +6321,228 @@ impl AppState {
         self.master_feed.bump();
     }
 
+    pub fn custom_hub_event(&self, event_id: &str) -> Option<&HubCustomEvent> {
+        self.master_feed.custom_events.iter().find(|e| e.id == event_id)
+    }
+
+    /// Opens what a custom event says in a Slide-Over Sheet on top of Hub.
+    pub fn master_peek_custom_event(&mut self, event_id: &str) {
+        if self.custom_hub_event(event_id).is_none() {
+            return;
+        }
+        let prev_nav = self.current_nav_entry();
+        let prev_kinds = self.current_master_sheet_kinds();
+        self.mark_custom_hub_event_read(event_id);
+        self.master_feed.clear_needs_you_hover_freeze();
+        self.master_feed.working_popover_open = false;
+        self.master_feed.pr_picker = None;
+        if self.master_feed.focused_row_key.is_some() {
+            self.master_feed.focused_row_key =
+                Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.to_owned()));
+        }
+        let id = self
+            .master_feed
+            .sheet_stack
+            .first()
+            .map(|l| l.id)
+            .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
+        self.master_feed.sheet_stack = vec![MasterSheetLayer::custom_event(id, event_id.to_owned())];
+        self.focus_active_master_composer();
+        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
+        self.master_feed.bump();
+    }
+
+    /// Closes the sheet about `event_id`, once it is settled there.
+    pub fn leave_custom_event_sheet(&mut self, event_id: &str) {
+        if self.master_feed.sheet_stack.last().is_some_and(|l| l.matches_custom_event(event_id)) {
+            self.pop_master_sheet();
+        }
+    }
+
+    /// The sources of the custom events in Hub, with their number, by name.
+    pub fn hub_sources(&self) -> Vec<(String, usize)> {
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for ev in self.master_feed.custom_events.iter().filter(|e| e.is_active()) {
+            *counts.entry(ev.source.trim().to_ascii_lowercase()).or_default() += 1;
+        }
+        counts.into_iter().collect()
+    }
+
+    /// Whose rows the stream shows now. A source without events left counts as everything.
+    pub fn hub_from(&self) -> HubFrom {
+        match &self.master_feed.from {
+            HubFrom::Source(source)
+                if !self
+                    .master_feed
+                    .custom_events
+                    .iter()
+                    .any(|e| e.is_active() && e.source.trim().eq_ignore_ascii_case(source)) =>
+            {
+                HubFrom::Everything
+            }
+            from => from.clone(),
+        }
+    }
+
+    pub fn set_hub_from(&mut self, from: HubFrom) {
+        self.master_feed.from = from;
+        self.master_feed.focused_row_key = None;
+        self.master_feed.bump();
+    }
+
+    /// The user's own rule for a source, if they made one.
+    pub fn hub_source_route(&self, source: &str) -> Option<HubRoute> {
+        self.persisted
+            .hub_source_routes
+            .iter()
+            .find(|r| r.source.eq_ignore_ascii_case(source.trim()))
+            .map(|r| r.route)
+    }
+
+    /// From now on, events of `source` land in `route`. `None` lets each event say it itself.
+    pub fn set_hub_source_route(&mut self, source: &str, route: Option<HubRoute>) {
+        let source = source.trim().to_ascii_lowercase();
+        self.persisted.hub_source_routes.retain(|r| r.source != source);
+        if let Some(route) = route {
+            self.persisted.hub_source_routes.push(crate::storage::HubSourceRoute { source, route });
+        }
+        self.save_persisted();
+        self.master_feed.bump();
+    }
+
+    /// The choice on an event's sheet: a rule for its source, which this event follows too.
+    pub fn route_custom_hub_event(&mut self, event_id: &str, route: HubRoute) {
+        let Some(source) = self.custom_hub_event(event_id).map(|ev| ev.source.clone()) else {
+            return;
+        };
+        self.set_hub_source_route(&source, Some(route));
+        if let Some(level) = route.level()
+            && let Some(ev) = self.master_feed.custom_events.iter_mut().find(|e| e.id == event_id)
+            && (ev.level != level || ev.resolved)
+        {
+            ev.level = level;
+            ev.resolved = level == CustomEventLevel::Receipt;
+            ev.disclosed_to_master = false;
+            self.master_feed.frozen_visible_refs = None;
+            self.master_feed.mark_custom_dirty();
+        }
+    }
+
+    pub fn toggle_hub_fold(&mut self, env_id: &str, thread_id: &str) {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        if !self.master_feed.expanded_folds.remove(&key) {
+            self.master_feed.expanded_folds.insert(key);
+        }
+        self.master_feed.bump();
+    }
+
+    /// Whoever opens a thread has seen the news that its row carried.
+    pub(super) fn mark_folded_hub_events_read(&mut self, env_id: &str, thread_id: &str) {
+        for id in self.folded_hub_event_ids(env_id, thread_id) {
+            self.mark_custom_hub_event_read(&id);
+        }
+    }
+
+    /// The events on the row of a thread, which have no row of their own.
+    fn folded_hub_event_ids(&self, env_id: &str, thread_id: &str) -> Vec<String> {
+        let has_any = self
+            .master_feed
+            .custom_events
+            .iter()
+            .any(|e| e.is_active() && !e.is_receipt() && e.pr.is_some());
+        if !has_any {
+            return Vec::new();
+        }
+        let env = norm_env_id(env_id);
+        self.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|band| band.rows)
+            .find(|row| row.env_id == env && row.thread_id == thread_id)
+            .map(|row| row.folded.into_iter().map(|ev| ev.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// Settles a thread from its row or sheet. The news on the row is done with too, or it would
+    /// come back as rows of its own.
+    pub fn settle_with_folded_events(&mut self, env_id: &str, thread_id: &str) {
+        for id in self.folded_hub_event_ids(env_id, thread_id) {
+            self.resolve_custom_hub_event(&id);
+        }
+        self.settle_from_master(env_id, thread_id);
+    }
+
+    /// Default width of the docked Hub stream beside an open sheet for a given `stage_w`.
+    pub fn default_docked_hub_width(stage_w: f32) -> f32 {
+        (stage_w * 0.34).clamp(420.0, 440.0).round()
+    }
+
+    /// Maximum width of the docked Hub stream that still keeps `HUB_DOCK_MIN_SHEET_W` for the sheet.
+    pub fn max_docked_hub_width(stage_w: f32) -> f32 {
+        (stage_w - HUB_DOCK_MIN_SHEET_W - 1.0)
+            .max(HUB_DOCK_MIN_W)
+            .round()
+    }
+
+    /// Clamps a candidate docked Hub stream width inside `[HUB_DOCK_MIN_W, max_docked_hub_width(stage_w)]`.
+    pub fn clamp_docked_hub_width(width: f32, stage_w: f32) -> f32 {
+        let max_w = Self::max_docked_hub_width(stage_w);
+        width.clamp(HUB_DOCK_MIN_W, max_w).round()
+    }
+
+    /// Effective drawn width of the docked Hub stream beside an open sheet, fitting any saved width
+    /// to `stage_w` without clobbering the user's preferred width when the window narrows.
+    pub fn docked_hub_width_for(&self, stage_w: f32) -> f32 {
+        match self.persisted.hub_dock_width {
+            Some(saved) if saved.is_finite() => Self::clamp_docked_hub_width(saved, stage_w),
+            _ => Self::default_docked_hub_width(stage_w),
+        }
+    }
+
+    /// Resizes the docked Hub stream to `width` clamped for `stage_w`. Returns `true` when the
+    /// visible width changed.
+    pub fn resize_hub_dock(&mut self, width: f32, stage_w: f32) -> bool {
+        if !width.is_finite() {
+            return false;
+        }
+        let before = self.docked_hub_width_for(stage_w);
+        let next = Self::clamp_docked_hub_width(width, stage_w);
+        if (next - before).abs() < 0.5 {
+            return false;
+        }
+        self.persisted.hub_dock_width = Some(next);
+        true
+    }
+
+    /// Resets the docked Hub stream width back to its responsive default.
+    pub fn reset_hub_dock_width(&mut self) {
+        self.master_feed.hub_dock_resizing = false;
+        self.master_feed.hub_dock_drag_prev = None;
+        if self.persisted.hub_dock_width.take().is_some() {
+            self.save_persisted();
+        }
+    }
+
     /// Pops the topmost Slide-Over Sheet off the stack (returns `true` if a sheet was popped).
     pub fn pop_master_sheet(&mut self) -> bool {
+        self.pop_master_sheet_inner(true)
+    }
+
+    /// Pops the topmost Slide-Over Sheet without auto-focusing the newly revealed sheet or Hub
+    /// composer (used for keyboard `Esc` and unfocused triage dismissal).
+    pub(crate) fn pop_master_sheet_unfocused(&mut self) -> bool {
+        self.pop_master_sheet_inner(false)
+    }
+
+    fn pop_master_sheet_inner(&mut self, focus_composer: bool) -> bool {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         if self.master_feed.sheet_stack.pop().is_some() {
-            self.sync_top_master_sheet_native_thread();
+            if self.master_feed.sheet_stack.is_empty() {
+                self.master_feed.hub_dock_resizing = false;
+                self.master_feed.hub_dock_drag_prev = None;
+            }
+            self.sync_top_master_sheet_native_thread_inner(focus_composer);
             self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
             true
@@ -5610,6 +6557,10 @@ impl AppState {
             let prev_nav = self.current_nav_entry();
             let prev_kinds = self.current_master_sheet_kinds();
             self.master_feed.sheet_stack.truncate(keep_len);
+            if self.master_feed.sheet_stack.is_empty() {
+                self.master_feed.hub_dock_resizing = false;
+                self.master_feed.hub_dock_drag_prev = None;
+            }
             self.sync_top_master_sheet_native_thread();
             self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
@@ -5619,11 +6570,21 @@ impl AppState {
     /// Dismisses all stacked Slide-Over Sheets and returns cleanly to Master Control Center,
     /// re-focusing the HQ composer when staying on HQ.
     pub fn close_all_master_sheets(&mut self) {
+        self.close_all_master_sheets_inner(true);
+    }
+
+    fn close_all_master_sheets_inner(&mut self, focus_composer: bool) {
         if !self.master_feed.sheet_stack.is_empty() {
             let prev_nav = self.current_nav_entry();
             let prev_kinds = self.current_master_sheet_kinds();
             self.master_feed.sheet_stack.clear();
-            self.focus_active_master_composer();
+            self.master_feed.hub_dock_resizing = false;
+            self.master_feed.hub_dock_drag_prev = None;
+            if focus_composer {
+                self.focus_active_master_composer();
+            } else {
+                self.blur_master_composers();
+            }
             self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
         }
@@ -5634,6 +6595,8 @@ impl AppState {
     pub(crate) fn clear_master_sheets_without_focus(&mut self) {
         if !self.master_feed.sheet_stack.is_empty() {
             self.master_feed.sheet_stack.clear();
+            self.master_feed.hub_dock_resizing = false;
+            self.master_feed.hub_dock_drag_prev = None;
             self.composer.focused = false;
             self.master_feed.bump();
         }
@@ -5654,7 +6617,9 @@ impl AppState {
                         .to_owned(),
                     layer.steer,
                 )),
-                MasterSheetKind::PullRequest { .. } | MasterSheetKind::Recap => None,
+                MasterSheetKind::PullRequest { .. }
+                | MasterSheetKind::Recap
+                | MasterSheetKind::CustomEvent { .. } => None,
             },
         ) else {
             return false;
@@ -5688,6 +6653,10 @@ impl AppState {
     /// Settles the thread shown in the topmost Slide-Over Sheet and smoothly advances Layer 1 to
     /// the next stream card (or pops back to Master if no cards remain).
     pub fn settle_and_advance_master_sheet(&mut self) {
+        self.settle_and_advance_master_sheet_inner(true);
+    }
+
+    fn settle_and_advance_master_sheet_inner(&mut self, focus_composer: bool) {
         let Some((env, tid)) = self
             .master_top_sheet_thread()
             .map(|(e, t)| (e.to_owned(), t.to_owned()))
@@ -5704,17 +6673,39 @@ impl AppState {
                     .get(idx + 1)
                     .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
             })
-            .map(|(e, t, _)| (e.clone(), t.clone()));
-        self.settle_from_master(&env, &tid);
-        if self.master_feed.focused_row_key.is_some() {
-            self.master_feed.focused_row_key = next_target.clone();
-        }
+            .map(|(e, t, key)| (e.clone(), t.clone(), key.clone()));
+        self.settle_with_folded_events(&env, &tid);
         if self.master_feed.sheet_stack.len() > 1 {
-            let _ = self.pop_master_sheet();
-        } else if let Some((ne, nt)) = next_target {
-            self.master_peek_thread(ne, nt);
+            let _ = self.pop_master_sheet_inner(focus_composer);
+            if !focus_composer || self.master_feed.focused_row_key.is_some() {
+                if let Some((top_env, top_tid)) = self.master_top_sheet_thread() {
+                    self.master_feed.focused_row_key =
+                        Some((norm_env_id(top_env), top_tid.to_owned()));
+                } else if let Some(MasterSheetKind::CustomEvent { event_id }) =
+                    self.master_feed.sheet_stack.last().map(|l| &l.kind)
+                {
+                    self.master_feed.focused_row_key =
+                        Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.clone()));
+                }
+            }
+        } else if let Some((ne, nt, row_key)) = next_target {
+            if !focus_composer || self.master_feed.focused_row_key.is_some() {
+                self.master_feed.focused_row_key = Some((ne.clone(), nt.clone()));
+            }
+            if ne == CUSTOM_EVENT_ROW_ENV {
+                self.master_peek_custom_event(&nt);
+                if !focus_composer {
+                    self.blur_master_composers();
+                }
+            } else {
+                self.master_peek_thread_inner(ne, nt, focus_composer);
+            }
+            if !focus_composer {
+                self.pending_scroll_into_view.push(row_key);
+            }
         } else {
-            self.close_all_master_sheets();
+            self.master_feed.focused_row_key = None;
+            self.close_all_master_sheets_inner(focus_composer);
         }
     }
 
@@ -5726,6 +6717,17 @@ impl AppState {
         thread_id: &str,
         snoozed_until: String,
         label: &str,
+    ) -> bool {
+        self.snooze_and_advance_master_sheet_inner(env_id, thread_id, snoozed_until, label, true)
+    }
+
+    fn snooze_and_advance_master_sheet_inner(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        snoozed_until: String,
+        label: &str,
+        focus_composer: bool,
     ) -> bool {
         let env = norm_env_id(env_id);
         let top_matches = self
@@ -5745,7 +6747,7 @@ impl AppState {
                         .get(idx + 1)
                         .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
                 })
-                .map(|(e, t, _)| (e.clone(), t.clone()))
+                .map(|(e, t, key)| (e.clone(), t.clone(), key.clone()))
         } else {
             None
         };
@@ -5753,34 +6755,56 @@ impl AppState {
         if !ok || !top_matches {
             return ok;
         }
-        if self.master_feed.focused_row_key.is_some() {
-            self.master_feed.focused_row_key = next_target.clone();
-        }
         if self.master_feed.sheet_stack.len() > 1 {
-            let _ = self.pop_master_sheet();
-        } else if let Some((ne, nt)) = next_target {
-            self.master_peek_thread(ne, nt);
+            let _ = self.pop_master_sheet_inner(focus_composer);
+            if !focus_composer || self.master_feed.focused_row_key.is_some() {
+                if let Some((top_env, top_tid)) = self.master_top_sheet_thread() {
+                    self.master_feed.focused_row_key =
+                        Some((norm_env_id(top_env), top_tid.to_owned()));
+                } else if let Some(MasterSheetKind::CustomEvent { event_id }) =
+                    self.master_feed.sheet_stack.last().map(|l| &l.kind)
+                {
+                    self.master_feed.focused_row_key =
+                        Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.clone()));
+                }
+            }
+        } else if let Some((ne, nt, row_key)) = next_target {
+            if !focus_composer || self.master_feed.focused_row_key.is_some() {
+                self.master_feed.focused_row_key = Some((ne.clone(), nt.clone()));
+            }
+            if ne == CUSTOM_EVENT_ROW_ENV {
+                self.master_peek_custom_event(&nt);
+                if !focus_composer {
+                    self.blur_master_composers();
+                }
+            } else {
+                self.master_peek_thread_inner(ne, nt, focus_composer);
+            }
+            if !focus_composer {
+                self.pending_scroll_into_view.push(row_key);
+            }
         } else {
-            self.close_all_master_sheets();
+            self.master_feed.focused_row_key = None;
+            self.close_all_master_sheets_inner(focus_composer);
         }
         true
     }
 
-    pub fn snooze_preset_and_advance_master_sheet(
+    pub(crate) fn snooze_preset_and_advance_master_sheet(
         &mut self,
         env_id: &str,
         thread_id: &str,
         preset: &str,
+        focus_composer: bool,
     ) -> bool {
         let (until, label) = Self::resolve_snooze_preset(preset);
-        self.snooze_and_advance_master_sheet(env_id, thread_id, until, label)
+        self.snooze_and_advance_master_sheet_inner(env_id, thread_id, until, label, focus_composer)
     }
 
     /// Restores focus cleanly to whatever surface sits behind the `+ New work` popup (Hub page,
-    /// open Hub Slide-Over Sheet, floating Hub chatbox, Chat composer, or detached Hub popout)
-    /// without changing tabs.
+    /// open Hub Slide-Over Sheet, floating Hub chatbox, or Chat composer) without changing tabs.
     pub fn restore_focus_after_master_new_work(&mut self, tx: &mut rune::Tx) {
-        if super::in_popout_window(tx) || self.is_master_page_active() {
+        if self.is_master_page_active() {
             self.focus_active_master_composer_in_window(tx);
             return;
         }
@@ -5823,27 +6847,21 @@ impl AppState {
             .any(|srv| srv.can_organize() && self.env_has_new_work_target(&srv.id))
     }
 
-    /// Enters the global draft-hero-style `+ New work` popup mode (0 Master tokens).
+    /// Enters the global draft-hero-style `+ New work` popup mode (0 Master tokens), floating over
+    /// any active tab or Hub Slide-Over Sheet in the main window.
     pub fn enter_master_new_work_mode(&mut self) {
-        self.enter_master_new_work_mode_in(false);
-    }
-
-    /// Enters the draft-hero-style `+ New work` popup mode targeting either the main window
-    /// (floating over any active tab or Hub Slide-Over Sheet) or the detached Hub HUD popout
-    /// window (`in_popout = true`).
-    pub fn enter_master_new_work_mode_in(&mut self, in_popout: bool) {
         if !self.can_open_master_new_work() {
             if self.connection.is_live() {
                 self.set_notice_banner(
                     "This session is read-only. You need write access to start a thread.",
                 );
-            } else if !in_popout {
+            } else {
                 self.open_modal(ActiveModal::Connect);
             }
             return;
         }
         if !self.has_any_new_work_target() {
-            if !in_popout && self.can("orchestration:operate") {
+            if self.can("orchestration:operate") {
                 self.open_modal(ActiveModal::AddProject);
             }
             return;
@@ -5852,6 +6870,7 @@ impl AppState {
         self.master_feed.focused_row_key = None;
         self.master_feed.working_popover_open = false;
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         self.master_feed.close_pr_picker();
         self.master.switch_menu_open = false;
         self.master.mention_open = false;
@@ -5895,10 +6914,8 @@ impl AppState {
         self.issue_comment.focused = false;
         self.terminal_focused = false;
         self.master_feed.new_work.close_submenus();
-        self.master_feed.new_work.in_popout = in_popout;
 
-        let on_hub_surface =
-            in_popout || self.is_master_page_active() || self.is_master_chatbox_visible();
+        let on_hub_surface = self.is_master_page_active() || self.is_master_chatbox_visible();
         let tagged = if on_hub_surface {
             self.master.attached_projects.first().cloned()
         } else {
@@ -5964,10 +6981,46 @@ impl AppState {
         self.master_feed.composer_mode = MasterComposerMode::NewWork(draft);
         self.master_feed.new_work.input.focused = true;
         self.resume_workspace_focus();
-        if !in_popout {
-            self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
-        }
+        self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
         self.ensure_master_new_work_vcs_refs();
+        self.master_feed.bump();
+    }
+
+    /// The choice in the composer's recipient menu: Hub, or a new thread in a project of Hub's
+    /// server. What is written goes along.
+    pub fn address_hub_message(&mut self, project_id: Option<String>, tx: &mut rune::Tx) {
+        self.master_feed.to_menu_open = false;
+        let written = self.master.input.text.trim_start().to_owned();
+        let words = match self.hub_recipient() {
+            super::HubRecipient::Hub => written.as_str(),
+            // Without the command that named the recipient.
+            _ => written.split_once(char::is_whitespace).map_or("", |(_, rest)| rest.trim_start()),
+        };
+        let Some(project_id) = project_id else {
+            if words != self.master.input.text {
+                self.master.input = crate::composer_md::new_edit(words);
+            }
+            self.reset_master_composer_mode();
+            self.focus_active_master_composer_in_window(tx);
+            self.master_feed.bump();
+            return;
+        };
+        let words = words.to_owned();
+        self.enter_master_new_work_mode();
+        let home = self.home_master_env_id();
+        if let MasterComposerMode::NewWork(draft) = &mut self.master_feed.composer_mode {
+            draft.env_id = Some(home);
+        }
+        self.set_master_new_work_project(Some(project_id));
+        if !words.is_empty() {
+            self.master_feed.new_work.input = crate::composer_md::new_edit(&words);
+            self.master_feed.new_work.input.focused = true;
+            self.master.input = crate::composer_md::new_edit("");
+            for att in self.master_feed.new_work.attachments.drain(..) {
+                self.master_feed.attachment_envs.remove(&att.local_id);
+            }
+        }
+        self.focus_active_master_composer_in_window(tx);
         self.master_feed.bump();
     }
 
@@ -5975,10 +7028,8 @@ impl AppState {
         matches!(self.master_feed.composer_mode, MasterComposerMode::NewWork(_))
     }
 
-    pub fn is_master_new_work_popup_visible(&self, in_popout: bool) -> bool {
-        self.is_master_new_work_active()
-            && self.master_feed.new_work.in_popout == in_popout
-            && !self.needs_connection()
+    pub fn is_master_new_work_popup_visible(&self) -> bool {
+        self.is_master_new_work_active() && !self.needs_connection()
     }
 
     pub fn is_master_new_work_model_picker_open(&self) -> bool {
@@ -6468,9 +7519,7 @@ impl AppState {
 
     pub fn request_focus_master_new_work_input(&mut self) {
         self.master_feed.new_work.input.focused = true;
-        if !self.master_feed.new_work.in_popout {
-            self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
-        }
+        self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
     }
 
     pub fn close_master_new_work_submenus(&mut self) {
@@ -6780,20 +7829,12 @@ impl AppState {
         if next {
             self.ensure_master_new_work_vcs_refs();
             self.master_feed.new_work.base_search.focused = true;
-            if super::in_popout_window(tx) {
-                tx.focus_when_shown("master-launch-base-search", false);
-            } else {
-                self.pending_focus_key = Some("master-launch-base-search".to_owned());
-                self.apply_pending_layout_effects(tx);
-            }
+            self.pending_focus_key = Some("master-launch-base-search".to_owned());
+            self.apply_pending_layout_effects(tx);
         } else {
             self.master_feed.new_work.base_search.focused = false;
             self.request_focus_master_new_work_input();
-            if super::in_popout_window(tx) {
-                tx.focus_when_shown(super::MASTER_NEW_WORK_INPUT_KEY, false);
-            } else {
-                self.apply_pending_layout_effects(tx);
-            }
+            self.apply_pending_layout_effects(tx);
         }
         self.master_feed.bump();
     }
@@ -6969,16 +8010,39 @@ impl AppState {
     /// Steps the topmost Slide-Over Sheet to the previous (`-1`) or next (`+1`) visible stream card
     /// in exact top-to-bottom visual order, clamping cleanly at the edges without wrapping.
     pub fn step_master_peek(&mut self, delta: isize) -> Option<String> {
+        self.step_master_peek_inner(delta, true)
+    }
+
+    fn step_master_peek_inner(&mut self, delta: isize, focus_composer: bool) -> Option<String> {
         let targets = self.master_triage_targets();
         if targets.is_empty() {
             return None;
         }
-        let current = self.master_top_sheet_thread().and_then(|(env_id, thread_id)| {
-            let cur_env = norm_env_id(env_id);
-            targets
-                .iter()
-                .position(|(e, t, _)| e == &cur_env && t == thread_id)
-        });
+        let shown = match self.master_feed.sheet_stack.last().map(|layer| &layer.kind) {
+            Some(MasterSheetKind::Thread { env_id, thread_id, .. }) => {
+                Some((norm_env_id(env_id), thread_id.clone()))
+            }
+            Some(MasterSheetKind::CustomEvent { event_id }) => {
+                Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.clone()))
+            }
+            Some(MasterSheetKind::PullRequest {
+                env_id,
+                thread_id,
+                source_event_id,
+                ..
+            }) => {
+                if let Some(ev_id) = source_event_id {
+                    Some((CUSTOM_EVENT_ROW_ENV.to_owned(), ev_id.clone()))
+                } else {
+                    thread_id
+                        .as_ref()
+                        .map(|tid| (norm_env_id(env_id), tid.clone()))
+                }
+            }
+            _ => None,
+        };
+        let current = shown
+            .and_then(|(env, id)| targets.iter().position(|(e, t, _)| *e == env && *t == id));
         let next_idx = match current {
             Some(idx) => {
                 let candidate = idx.checked_add_signed(delta)?;
@@ -6988,7 +8052,7 @@ impl AppState {
                 candidate
             }
             None => {
-                if self.master_feed.group_by_repo && self.master.away_from_bottom && delta >= 0 {
+                if self.master_feed.group_by_repo && self.master.away_from_newest && delta >= 0 {
                     0
                 } else {
                     targets.len() - 1
@@ -6996,24 +8060,36 @@ impl AppState {
             }
         };
         let (env, tid, row_key) = targets[next_idx].clone();
-        if self.master_feed.focused_row_key.is_some() {
+        if !focus_composer || self.master_feed.focused_row_key.is_some() {
             self.master_feed.focused_row_key = Some((env.clone(), tid.clone()));
         }
-        self.master_peek_thread(env, tid);
+        if env == CUSTOM_EVENT_ROW_ENV {
+            self.master_peek_custom_event(&tid);
+        } else {
+            self.master_peek_thread_inner(env, tid, focus_composer);
+        }
+        if !focus_composer {
+            self.blur_master_composers();
+            self.pending_scroll_into_view.push(row_key.clone());
+        }
         Some(row_key)
     }
 
     /// Handles keyboard triage on HQ both when a Slide-Over Sheet is open (`j`/`k`/`[`/`]` step
-    /// sheets, `r` focuses reply, `e` Settle & Next, `Enter` opens full-screen) AND directly on
-    /// the base HQ stream (`j`/`k`/`Down`/`Up` move focus across projected rows, `Enter` peeks,
-    /// `r` replies, `a` asks HQ, `e` settles, `x` hides from HQ, `z` undoes Clear read).
+    /// sheets, `r` focuses reply, `u` toggles unread/read, `e` Settle & Next, `s` Snooze, `Enter`
+    /// opens full-screen) AND directly on the base HQ stream (`j`/`k`/`Down`/`Up` move focus
+    /// across projected rows, `Enter` peeks, `r` replies, `a` asks HQ, `u` toggles unread/read,
+    /// `e` settles, `s` snoozes, `x` hides from HQ, `z` undoes Clear read).
     pub fn handle_master_triage_key(&mut self, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         if !self.is_master_page_active()
             || self.is_any_text_input_focused()
             || self.is_terminal_focused()
             || self.is_master_new_work_active()
             || self.master_feed.working_popover_open
+            || self.master_feed.to_menu_open
+            || self.nav_server_menu_open
             || self.master_feed.snooze_menu_target.is_some()
+            || self.master_feed.context_menu_target.is_some()
             || self.master_feed.pr_picker.is_some()
             || self.master.switch_menu_open
             || self.is_master_model_picker_open()
@@ -7029,27 +8105,47 @@ impl AppState {
                 .map(|(e, t)| (e.to_owned(), t.to_owned()));
             return match ev.key {
                 rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "j" || ch == "]") => {
-                    if self.step_master_peek(1).is_some() {
-                        self.apply_pending_layout_effects(tx);
+                    if self.step_master_peek_inner(1, false).is_some() {
+                        self.blur_master_composers_in_window(tx);
                     }
                     true
                 }
                 rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "k" || ch == "[") => {
-                    if self.step_master_peek(-1).is_some() {
-                        self.apply_pending_layout_effects(tx);
+                    if self.step_master_peek_inner(-1, false).is_some() {
+                        self.blur_master_composers_in_window(tx);
                     }
                     true
                 }
                 rune::Key::Text(ref ch) if !ev.mods.shift && ch == "r" => {
-                    if top_pair.is_some() {
-                        if self.is_master_focused_thread_chat_sheet_open() {
-                            self.composer.focused = true;
-                            tx.focus_when_shown("composer-input", false);
-                        } else {
-                            if let Some(top) = self.master_feed.sheet_stack.last_mut() {
-                                top.reply_input.focused = true;
-                            }
-                            tx.focus_when_shown("master-sheet-reply-input", false);
+                    if self.is_master_focused_thread_chat_sheet_open() {
+                        self.focus_active_master_composer_in_window(tx);
+                        return true;
+                    }
+                    if top_pair.is_some() && !self.is_master_focused_thread_sheet_open() {
+                        self.composer.focused = false;
+                        self.pending_focus_composer = false;
+                        self.pending_focus_composer_passes = 0;
+                        if let Some(top) = self.master_feed.sheet_stack.last_mut() {
+                            top.reply_input.focused = true;
+                        }
+                        self.pending_focus_key = Some("master-sheet-reply-input".to_owned());
+                        self.apply_pending_layout_effects(tx);
+                        return true;
+                    }
+                    false
+                }
+                rune::Key::Text(ref ch) if !ev.mods.shift && ch == "u" => {
+                    if let Some((env, tid)) = top_pair {
+                        if !tx.key_repeat() {
+                            return self.toggle_hub_thread_unread(&env, &tid);
+                        }
+                        return true;
+                    }
+                    if let Some(MasterSheetKind::CustomEvent { event_id }) =
+                        self.master_feed.sheet_stack.last().map(|layer| layer.kind.clone())
+                    {
+                        if !tx.key_repeat() {
+                            return self.toggle_custom_hub_event_unread(&event_id);
                         }
                         return true;
                     }
@@ -7057,8 +8153,34 @@ impl AppState {
                 }
                 rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
                     if top_pair.is_some() {
-                        self.settle_and_advance_master_sheet();
-                        self.apply_pending_layout_effects(tx);
+                        self.settle_and_advance_master_sheet_inner(false);
+                        self.blur_master_composers_in_window(tx);
+                        return true;
+                    }
+                    if let Some(MasterSheetKind::CustomEvent { event_id }) =
+                        self.master_feed.sheet_stack.last().map(|layer| layer.kind.clone())
+                    {
+                        let targets = self.master_triage_targets();
+                        let next_focus = targets
+                            .iter()
+                            .position(|(e, t, _)| e == CUSTOM_EVENT_ROW_ENV && t == &event_id)
+                            .and_then(|idx| {
+                                targets
+                                    .get(idx + 1)
+                                    .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
+                            })
+                            .map(|(e, t, _)| (e.clone(), t.clone()));
+                        self.resolve_custom_hub_event(&event_id);
+                        self.master_feed.focused_row_key = next_focus;
+                        if self
+                            .master_feed
+                            .sheet_stack
+                            .last()
+                            .is_some_and(|l| l.matches_custom_event(&event_id))
+                        {
+                            let _ = self.pop_master_sheet_unfocused();
+                        }
+                        self.blur_master_composers_in_window(tx);
                         return true;
                     }
                     false
@@ -7075,6 +8197,7 @@ impl AppState {
                             tid,
                             "master-sheet-snooze".to_owned(),
                             true,
+                            false,
                             tx,
                         );
                         return true;
@@ -7114,7 +8237,7 @@ impl AppState {
                     // row instead of yanking the viewport up to the oldest row at index 0.
                     // In `By repo` mode when scrolled up away from the bottom, `j`/`Down` starts
                     // at the top so top-down repo scanning stays natural.
-                    if this.master_feed.group_by_repo && this.master.away_from_bottom && delta >= 0
+                    if this.master_feed.group_by_repo && this.master.away_from_newest && delta >= 0
                     {
                         0
                     } else {
@@ -7185,6 +8308,19 @@ impl AppState {
                     false
                 }
             }
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "u" => {
+                if let Some((env, tid)) = focused_pair {
+                    if !tx.key_repeat() {
+                        if env == CUSTOM_EVENT_ROW_ENV {
+                            return self.toggle_custom_hub_event_unread(&tid);
+                        }
+                        return self.toggle_hub_thread_unread(&env, &tid);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
                 if let Some((env, tid)) = focused_pair {
                     let next_focus = targets
@@ -7199,7 +8335,7 @@ impl AppState {
                     if env == CUSTOM_EVENT_ROW_ENV {
                         self.resolve_custom_hub_event(&tid);
                     } else {
-                        self.settle_from_master(&env, &tid);
+                        self.settle_with_folded_events(&env, &tid);
                     }
                     self.master_feed.focused_row_key = next_focus;
                     true
@@ -7216,7 +8352,7 @@ impl AppState {
                 {
                     let anchor = format!("master-row-snooze/{env}/{tid}");
                     crate::ui::native_menus::open_master_snooze_menu(
-                        self, env, tid, anchor, false, tx,
+                        self, env, tid, anchor, false, false, tx,
                     );
                     true
                 } else {
@@ -7324,7 +8460,8 @@ impl AppState {
     }
 
     /// Opens Master Control Center (`WorkspaceTab::Master`) in the main window, docking any
-    /// detached HUD and hiding the companion chatbox.
+    /// detached HUD and hiding the companion chatbox. Returning to Hub closes any open sheets so
+    /// clicking `Hub` from a thread or sheet always lands cleanly on the Hub feed.
     pub fn open_master_home(&mut self, tx: &mut rune::Tx) {
         if self.needs_connection() {
             self.open_modal(ActiveModal::Connect);
@@ -7332,9 +8469,15 @@ impl AppState {
         }
         self.clear_active_tooltip();
         if self.active_tab == WorkspaceTab::Master {
+            if !self.master_feed.sheet_stack.is_empty() {
+                self.close_all_master_sheets();
+            }
             self.master_feed.focused_row_key = None;
             self.focus_active_master_composer_in_window(tx);
             return;
+        }
+        if !self.master_feed.sheet_stack.is_empty() {
+            self.close_all_master_sheets();
         }
         self.switch_tab(WorkspaceTab::Master);
         self.apply_pending_layout_effects(tx);
@@ -7344,6 +8487,9 @@ impl AppState {
     /// and performs debounced background flushes so UI/remote-server custom event updates persist
     /// cleanly even without focused-server bridge traffic.
     pub fn poll_hub_inbox(&mut self) -> bool {
+        if self.offer_github_onboarding() {
+            return true;
+        }
         let incoming = self
             .master_feed
             .hub_inbox_watcher
@@ -7381,7 +8527,21 @@ impl AppState {
         let mut to_alert: Vec<HubCustomEvent> = Vec::new();
         let allow_alert = origin.as_ref().is_none_or(|o| o.allow_alert);
 
-        for input in inputs {
+        for mut input in inputs {
+            let source_route = self.hub_source_route(&source_of(&input));
+            if input.action == CustomEventAction::Upsert
+                && let Some(route) = source_route
+            {
+                let Some(level) = route.level() else {
+                    continue;
+                };
+                input.level = level;
+            }
+            if input.action == CustomEventAction::Resolve
+                && source_route == Some(crate::hub_events::HubRoute::Off)
+            {
+                continue;
+            }
             let happened_ms = input.happened_ms.unwrap_or(default_now_ms);
             let env_id = input
                 .env_id
@@ -7441,9 +8601,12 @@ impl AppState {
                                 matched = true;
                                 continue;
                             }
+                            if ev.dismissed {
+                                matched = true;
+                                continue;
+                            }
                             ev.resolved = true;
                             ev.read = true;
-                            ev.dismissed = false;
                             ev.happened_ms = happened_ms.max(ev.happened_ms);
                             ev.after_master_msg_id = anchor.clone();
                             ev.disclosed_to_master = false;
@@ -7460,13 +8623,7 @@ impl AppState {
                         }
                     }
                     if !matched && let Some(title) = input.title.clone() {
-                        let source = input.source.clone().unwrap_or_else(|| {
-                            if input.pr.is_some() {
-                                "github".to_owned()
-                            } else {
-                                "custom".to_owned()
-                            }
-                        });
+                        let source = source_of(&input);
                         let fp = content_fingerprint(&input);
                         self.master_feed.custom_events.push(HubCustomEvent {
                             id: format!("custom-{}", Uuid::new_v4()),
@@ -7514,13 +8671,7 @@ impl AppState {
                     let Some(title) = input.title.clone() else {
                         continue;
                     };
-                    let source = input.source.clone().unwrap_or_else(|| {
-                        if input.pr.is_some() {
-                            "github".to_owned()
-                        } else {
-                            "custom".to_owned()
-                        }
-                    });
+                    let source = source_of(&input);
                     let fp = content_fingerprint(&input);
                     let is_receipt = input.level == CustomEventLevel::Receipt;
 
@@ -8012,6 +9163,154 @@ impl AppState {
         }
     }
 
+    pub fn can_toggle_custom_hub_event_unread(&self, ev: &HubCustomEvent) -> bool {
+        ev.is_active() && !ev.is_receipt()
+    }
+
+    pub fn mark_custom_hub_event_unread(&mut self, event_id: &str) -> bool {
+        let Some(ev) = self
+            .master_feed
+            .custom_events
+            .iter_mut()
+            .find(|e| e.id == event_id)
+            .filter(|e| e.is_active() && !e.is_receipt())
+        else {
+            return false;
+        };
+        if !ev.read {
+            return false;
+        }
+        ev.read = false;
+        self.master_feed.mark_custom_dirty();
+        self.sync_dock_badge();
+        self.set_notice_banner("Marked event unread");
+        true
+    }
+
+    pub fn toggle_custom_hub_event_unread(&mut self, event_id: &str) -> bool {
+        let Some(is_read) = self
+            .master_feed
+            .custom_events
+            .iter()
+            .find(|e| e.id == event_id)
+            .filter(|e| e.is_active() && !e.is_receipt())
+            .map(|e| e.read)
+        else {
+            return false;
+        };
+        if is_read {
+            self.mark_custom_hub_event_unread(event_id)
+        } else {
+            self.mark_custom_hub_event_read(event_id);
+            self.sync_dock_badge();
+            self.set_notice_banner("Marked event read");
+            true
+        }
+    }
+
+    /// The Hub feed item or open sheet currently targeted by `⇧⌘U` and Command Palette's
+    /// Mark unread/read command while on Hub.
+    pub fn hub_unread_target(&self) -> Option<HubUnreadTarget> {
+        if !self.is_master_page_active() {
+            return None;
+        }
+        if let Some(top) = self.master_feed.sheet_stack.last() {
+            return match &top.kind {
+                MasterSheetKind::Thread {
+                    env_id, thread_id, ..
+                } => Some(HubUnreadTarget::Thread {
+                    env_id: norm_env_id(env_id),
+                    thread_id: thread_id.clone(),
+                }),
+                MasterSheetKind::CustomEvent { event_id } => Some(HubUnreadTarget::CustomEvent {
+                    event_id: event_id.clone(),
+                }),
+                MasterSheetKind::PullRequest { .. } | MasterSheetKind::Recap => None,
+            };
+        }
+        let target_pair = |env: &str, id: &str| -> Option<HubUnreadTarget> {
+            if env == CUSTOM_EVENT_ROW_ENV {
+                self.custom_hub_event(id)
+                    .filter(|ev| self.can_toggle_custom_hub_event_unread(ev))
+                    .map(|_| HubUnreadTarget::CustomEvent {
+                        event_id: id.to_owned(),
+                    })
+            } else {
+                let norm = norm_env_id(env);
+                self.thread_in_env(&norm, id)
+                    .map(|_| HubUnreadTarget::Thread {
+                        env_id: norm,
+                        thread_id: id.to_owned(),
+                    })
+            }
+        };
+        if let Some((ref env, ref id)) = self.master_feed.focused_row_key
+            && let Some(target) = target_pair(env, id)
+        {
+            return Some(target);
+        }
+        if let Some((ref env, ref id)) = self.master_feed.hovered_row_key
+            && let Some(target) = target_pair(env, id)
+        {
+            return Some(target);
+        }
+        None
+    }
+
+    pub fn is_hub_unread_target_unread(&self, target: &HubUnreadTarget) -> bool {
+        match target {
+            HubUnreadTarget::Thread { env_id, thread_id } => self
+                .thread_in_env(env_id, thread_id)
+                .is_some_and(|t| self.is_hub_thread_unread(env_id, t)),
+            HubUnreadTarget::CustomEvent { event_id } => self
+                .custom_hub_event(event_id)
+                .is_some_and(|ev| ev.is_active() && !ev.is_receipt() && !ev.read),
+        }
+    }
+
+    pub fn can_toggle_hub_unread_target(&self, target: &HubUnreadTarget) -> bool {
+        match target {
+            HubUnreadTarget::Thread { env_id, thread_id } => self
+                .thread_in_env(env_id, thread_id)
+                .is_some_and(|t| self.can_toggle_hub_thread_unread(env_id, t)),
+            HubUnreadTarget::CustomEvent { event_id } => self
+                .custom_hub_event(event_id)
+                .is_some_and(|ev| self.can_toggle_custom_hub_event_unread(ev)),
+        }
+    }
+
+    pub fn hub_unread_shortcut_matches_thread(&self, env_id: &str, thread_id: &str) -> bool {
+        let env = norm_env_id(env_id);
+        matches!(
+            self.hub_unread_target(),
+            Some(HubUnreadTarget::Thread {
+                env_id: ref e,
+                thread_id: ref t,
+            }) if e == &env && t == thread_id
+        )
+    }
+
+    pub fn hub_unread_shortcut_matches_custom_event(&self, event_id: &str) -> bool {
+        matches!(
+            self.hub_unread_target(),
+            Some(HubUnreadTarget::CustomEvent { event_id: ref id }) if id == event_id
+        )
+    }
+
+    pub fn toggle_active_hub_unread(&mut self) -> bool {
+        let Some(target) = self.hub_unread_target() else {
+            return false;
+        };
+        match target {
+            HubUnreadTarget::Thread { env_id, thread_id } => {
+                self.toggle_hub_thread_unread(&env_id, &thread_id)
+            }
+            HubUnreadTarget::CustomEvent { event_id } => {
+                self.toggle_custom_hub_event_unread(&event_id)
+            }
+        }
+    }
+
     pub fn resolve_custom_hub_event(&mut self, event_id: &str) {
         if let Some(ev) = self
             .master_feed
@@ -8077,8 +9376,7 @@ impl AppState {
     }
 
     /// Primary click / Enter handler for a custom Hub event row: marks it read, then opens the
-    /// native PR sheet (when `repo` + `pr` are set), peeks the source thread (when live), opens
-    /// the `http(s)://` URL, or prefills `+ New work` when `prompt` is set.
+    /// native PR sheet (when `repo` + `pr` are set) or the sheet with all the event says.
     pub fn activate_custom_hub_event(&mut self, event_id: &str, tx: &mut rune::Tx) {
         let Some(ev) = self
             .master_feed
@@ -8098,30 +9396,11 @@ impl AppState {
                 .as_deref()
                 .map(norm_env_id)
                 .unwrap_or_else(|| self.home_master_env_id());
-            self.open_pr_from_master(&env, repo, num, ev.thread_id.as_deref(), tx);
+            self.open_pr_from_master_event(&env, repo, num, ev.thread_id.as_deref(), event_id, tx);
             return;
         }
-        if let Some(tid) = ev.thread_id.as_deref() {
-            let env = ev
-                .env_id
-                .as_deref()
-                .map(norm_env_id)
-                .unwrap_or_else(|| self.home_master_env_id());
-            if self.thread_in_env(&env, tid).is_some() {
-                self.master_peek_thread(env, tid.to_owned());
-                self.focus_active_master_composer_in_window(tx);
-                return;
-            }
-        }
-        if let Some(url) = ev.url.as_deref().and_then(validate_http_url) {
-            if let Err(why) = tx.open_url(&url) {
-                self.set_error_banner(format!("Couldn't open {url}: {why}"));
-            }
-            return;
-        }
-        if ev.prompt.is_some() {
-            self.launch_work_from_custom_hub_event(event_id, tx);
-        }
+        self.master_peek_custom_event(event_id);
+        self.focus_active_master_composer_in_window(tx);
     }
 
     pub fn open_custom_hub_event_url(&mut self, event_id: &str, tx: &mut rune::Tx) {
@@ -8154,8 +9433,7 @@ impl AppState {
             return;
         };
         self.mark_custom_hub_event_read(event_id);
-        let in_popout = super::in_popout_window(tx);
-        self.enter_master_new_work_mode_in(in_popout);
+        self.enter_master_new_work_mode();
         if !self.is_master_new_work_active() {
             return;
         }

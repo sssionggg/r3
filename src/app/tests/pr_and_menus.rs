@@ -326,7 +326,12 @@ fn multi_field_secret_request_interactive_focus_reveal_paste_and_escape_safety()
 
 #[test]
 fn left_rail_divider_mounts_below_toolbar_only_when_sidebar_is_visible() {
-    let mut rt = runtime(AppState::new_with_fixtures());
+    let mut state = AppState::new_with_fixtures();
+    let mut spec = state.custom.doc.spec.clone();
+    spec.layout.rail = Some(crate::custom::spec::RailSide::Left);
+    state.custom.look = std::rc::Rc::new(crate::ui::custom::Look::new(spec));
+    state.active_tab = WorkspaceTab::Chat;
+    let mut rt = runtime(state);
 
     let rail = rect_of(&rt, "nav-rail").expect("nav-rail rect");
     let div = rect_of(&rt, "rail-div").expect("rail-div mounted when rail + sidebar visible");
@@ -583,7 +588,7 @@ fn pr_list_up_down_navigation_and_calm_ordering_without_bouncing() {
     let pr100 = mk("proj-connect", "t3tools/connect", 100, "2026-12-20T01:00:00Z", "2026-12-20T09:00:00Z");
     let pr103 = mk("proj-t3code", "t3tools/t3code", 103, "2026-12-20T04:00:00Z", "2026-12-20T04:00:00Z");
 
-    // Conflicting PR #200 in Needs Fixing lane.
+    // Conflicting PR #200 shares Your move with the mergeable PRs.
     let mut pr200 = mk("proj-t3code", "t3tools/t3code", 200, "2026-12-20T05:00:00Z", "2026-12-20T05:00:00Z");
     pr200.mergeability = "conflicting".to_owned();
 
@@ -598,8 +603,7 @@ fn pr_list_up_down_navigation_and_calm_ordering_without_bouncing() {
             .collect()
     };
 
-    // Status order: Needs fixing (#200), then Ready to merge by immutable `created_at DESC`
-    // keeping stack (#101 pos 1 -> #102 pos 2) contiguous: [#200, #103, #101, #102, #100].
+    // Your move sorts by creation time, keeping stack #101 and #102 together in base-to-tip order.
     assert_eq!(flat_nums(&rt.state), vec![200, 103, 101, 102, 100]);
 
     // Volatile `updated_at` tick on #100 must NOT move it in Status mode!
@@ -615,8 +619,7 @@ fn pr_list_up_down_navigation_and_calm_ordering_without_bouncing() {
         "updated_at tick must never shuffle PR rows in Status mode"
     );
 
-    // Partial server refresh with `mergeability: "unknown"` preserves known `"conflicting"` so #200
-    // never bounces out of Needs fixing!
+    // A partial refresh reporting unknown mergeability should preserve the conflict on #200.
     let mut refreshed = rt.state.pull_requests.to_vec();
     if let Some(p) = refreshed.iter_mut().find(|p| p.number == 200) {
         p.mergeability = "unknown".to_owned();

@@ -4,21 +4,21 @@
 //! - Minimized dock pinned at the bottom of the thread sidebar (`sidebar_master_dock`),
 //!   falling back to a compact bottom-left pill (`master-dock-pill`) on pages without a sidebar
 //! - Non-modal, corner-resizable floating chatbox (`mount_master_chatbox`, toggled with `⌘.` / `⌘0`)
-//! - Shared composer, `@` mention picker, and header components reused by the detached
-//!   Floating Master HUD window (`src/ui/popout.rs`)
+//! - Shared composer, `@` mention picker, and header components reused by Hub (`src/ui/master_home.rs`)
 
 use rune::{
     Color, Cursor, El, FileDialogOptions, Phase, PointerButton, PointerEvent, ScrollSpec, Tx, col,
     el, icon, row, text,
 };
 use rune_kit::{
-    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, TextArea,
+    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, TextArea,
 };
 
 use crate::app::{
-    AppState, ComposerMenuItem, ComposerTrigger, ComposerTriggerKind, MASTER_ATTACHMENT_TARGET,
+    AppState, ComposerMenuItem, ComposerTrigger, ComposerTriggerKind, HubRecipient,
+    MASTER_ATTACHMENT_TARGET,
     MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W,
-    MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_POPOUT_INPUT_KEY, MASTER_SCROLL_KEY,
+    MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_SCROLL_KEY, MasterComposerMode,
     MasterMentionCandidate,
 };
 use crate::protocol::single_line_title;
@@ -27,13 +27,12 @@ use crate::ui::composer::{
     render_run_stop, round_action_icon_btn, side_chat_model_picker_popover, typing_card,
 };
 use crate::ui::theme::{
-    Button, CONTROL_H_TOOLBAR, ICON_ARROW_UP_RIGHT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
+    Button, CONTROL_H_TOOLBAR, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
     ICON_COMPOSE, ICON_FILE, ICON_FOLDER_GIT, ICON_MAXIMIZE, ICON_MIC, ICON_MINIMIZE,
     ICON_PAPERCLIP, ICON_PLUS, ICON_PR, ICON_SEND, ICON_SLASH, ICON_SPARK, ICON_STOP, SCROLL_FADE,
     TabStop as _, centered_status, close_icon_btn, elevate_floating, elevate_overlay, h_hairline,
-    h_rule, icon_tile, icon_tooltip, is_dark, loading_spinner, meta_medium_font,
-    neutral_selection_fill, pressable, scroll_pane, selection_fill, status_dot,
-    voice_listening_pill,
+    h_rule, icon_tile, icon_tooltip, is_dark, loading_spinner, neutral_selection_fill, pressable,
+    scroll_pane, selection_fill, status_dot, voice_listening_pill,
 };
 use crate::ui::timeline;
 
@@ -350,7 +349,6 @@ fn master_command_menu_popover(
         |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
             if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
                 && !tx.is_hovered(MASTER_INPUT_KEY)
-                && !tx.is_hovered(MASTER_POPOUT_INPUT_KEY)
             {
                 s.dismiss_master_menu();
             }
@@ -618,7 +616,6 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
             if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
                 && !tx.is_hovered("master-mention-trigger")
                 && !tx.is_hovered(MASTER_INPUT_KEY)
-                && !tx.is_hovered(MASTER_POPOUT_INPUT_KEY)
             {
                 s.master.mention_open = false;
             }
@@ -692,7 +689,6 @@ fn switch_thread_popover(s: &AppState, k: &Kit) -> Option<El> {
         |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
             if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
                 && !tx.is_hovered("master-chatbox-switch")
-                && !tx.is_hovered("popout-master-switch")
             {
                 s.master.switch_menu_open = false;
             }
@@ -775,10 +771,152 @@ fn starter_prompts_list(k: &Kit) -> El {
     box_col
 }
 
+/// Who gets the message, in front of the input on Hub's page. The first word of the message can
+/// change it, and the menu can start a thread instead.
+fn hub_to_pill(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let recipient = s.hub_recipient();
+    let (label, color, fill, border) = match recipient {
+        HubRecipient::Hub => ("To Hub", c.text_base, c.layer_02, c.border_weak),
+        HubRecipient::R3 => {
+            ("Changes r3", c.text_accent, c.bg_accent.alpha(0.14), c.bg_accent.alpha(0.40))
+        }
+        HubRecipient::Events => ("r3 hub", c.text_base, c.layer_03, c.border_base),
+    };
+    row()
+        .key("hub-to")
+        .role("button")
+        .tab_stop(k)
+        .expanded(s.master_feed.to_menu_open)
+        .label(format!("Recipient: {label}"))
+        .h(24.0)
+        .px(8.0)
+        .gap(4.0)
+        .radius(12.0)
+        .center_y()
+        .shrink_by(0.0)
+        .cursor(Cursor::Pointer)
+        .fill(fill)
+        .border(1.0, border)
+        .hover_fill(c.layer_03)
+        .on_press(|s: &mut AppState| {
+            s.master_feed.to_menu_open = !s.master_feed.to_menu_open;
+            s.master_feed.bump();
+        })
+        .child(text(label).font(k.ty.small_medium).color(color).nowrap())
+        .child(icon(&ICON_CHEVRON_DOWN, 9.5).color(c.text_faint))
+}
+
+/// The menu of [`hub_to_pill`], in the window's overlay layer.
+pub(crate) fn mount_hub_to_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.master_feed.to_menu_open {
+        return;
+    }
+    let c = &k.c;
+    let item = |key: String, title: String, detail: Option<String>, is_picked: bool| {
+        row()
+            .key(key)
+            .role("menuitem")
+            .tab_stop(k)
+            .label(title.clone())
+            .w_full()
+            .min_h(28.0)
+            .px(8.0)
+            .gap(8.0)
+            .radius(k.radius.sm)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .child(
+                row().w(12.0).center().shrink_by(0.0).children(
+                    is_picked.then(|| icon(&ICON_CHECK, 11.0).color(c.text_accent)),
+                ),
+            )
+            .child(
+                text(title)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.ui)
+                    .color(c.text_strong)
+                    .truncate(),
+            )
+            .children(detail.map(|words| {
+                text(words).font(k.ty.small).color(c.text_faint).nowrap()
+            }))
+    };
+    let env = s.home_master_env_id();
+    let projects: Vec<crate::protocol::ProjectShell> = s
+        .projects_in_env(&env)
+        .into_iter()
+        .filter(|p| p.archived_at.is_none() && !s.is_project_scratch_in_env(&env, p))
+        .collect();
+    let mut list = col().w_full().gap(1.0).child(
+        item(
+            "hub-to-item/hub".to_owned(),
+            "Hub".to_owned(),
+            Some("knows every thread".to_owned()),
+            s.hub_recipient() == HubRecipient::Hub,
+        )
+        .on_press(|s: &mut AppState, tx: &mut Tx| s.address_hub_message(None, tx)),
+    );
+    if !projects.is_empty() {
+        list = list.child(
+            row().w_full().h(24.0).px(8.0).center_y().child(
+                text("New thread in").font(k.ty.small_medium).color(c.text_faint).nowrap(),
+            ),
+        );
+    }
+    let is_long = projects.len() > 7;
+    for project in projects {
+        let id = project.id.clone();
+        list = list.child(
+            item(format!("hub-to-item/project/{}", project.id), project.title, None, false)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.address_hub_message(Some(id.clone()), tx);
+                }),
+        );
+    }
+    if is_long {
+        list = list.h(290.0).scroll(ScrollSpec { stick_bottom: false });
+    }
+    let body = col()
+        .key("hub-to-menu")
+        .role("menu")
+        .w_full()
+        .gap(4.0)
+        .child(list)
+        .child(h_hairline(k).key("hub-to-menu-div"))
+        .child(
+            row().w_full().px(8.0).py(3.0).child(
+                text("/ui changes r3 · /hub adds a line without an agent")
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap(),
+            ),
+        );
+    Popover::new("hub-to-menu-popover")
+        .anchor_key("hub-to")
+        .placement(Placement::TopStart)
+        .gutter(6.0)
+        .padding(6.0)
+        .width(300.0)
+        .label("Recipient")
+        .close_on_escape(true)
+        .open(true)
+        .on_close(|s: &mut AppState| {
+            s.master_feed.to_menu_open = false;
+            s.master_feed.bump();
+        })
+        .child(body)
+        .build_overlay(k, layer);
+}
+
+/// The composer of Hub's page (`on_page`), which says who gets the message, or of the chatbox.
 pub(crate) fn master_composer_area(
     s: &AppState,
     input_key: &'static str,
     composer_w: f32,
+    on_page: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -801,6 +939,8 @@ pub(crate) fn master_composer_area(
         crate::app::MasterComposerMode::Master | crate::app::MasterComposerMode::NewWork(_) => {
             if plan_mode {
                 "Describe what you want to plan…".to_owned()
+            } else if on_page {
+                "Ask, start work, or type /".to_owned()
             } else {
                 "Ask Hub… @ threads, projects, # PRs, $ skills, / commands".to_owned()
             }
@@ -853,9 +993,7 @@ pub(crate) fn master_composer_area(
                 return;
             }
             s.submit_master_message(tx);
-            if !crate::app::in_popout_window(tx) {
-                s.apply_pending_layout_effects(tx);
-            }
+            s.apply_pending_layout_effects(tx);
         })
         .build(&input_k);
     let input = crate::composer_md::apply_composer_textarea_decorations(input, input_strikes)
@@ -897,9 +1035,7 @@ pub(crate) fn master_composer_area(
                 s.interrupt_master_thread();
             } else {
                 s.submit_master_message(tx);
-                if !crate::app::in_popout_window(tx) {
-                    s.apply_pending_layout_effects(tx);
-                }
+                s.apply_pending_layout_effects(tx);
             }
         },
         k,
@@ -1136,7 +1272,19 @@ pub(crate) fn master_composer_area(
     }
     card = card
         .children(attached_chips_strip(s, can_operate, k))
-        .child(input)
+        .child(
+            // A direct reply has a line of its own above that says who gets it.
+            if on_page && matches!(s.master_feed.composer_mode, MasterComposerMode::Master | MasterComposerMode::NewWork(_)) {
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(hub_to_pill(s, k))
+                    .child(col().grow(1.0).shrink().min_w(0.0).child(input))
+            } else {
+                input
+            },
+        )
         .child(toolbar);
 
     let mut wrapper = col().w_full().gap(6.0);
@@ -1417,7 +1565,7 @@ pub(crate) fn master_timeline_stage(
         .min_h(0.0)
         .child(scroll_area);
 
-    attach_master_stage_popovers(stage, s, scroll_key_jump, include_model_picker, k)
+    attach_master_stage_popovers(stage, s, Some(scroll_key_jump), include_model_picker, k)
 }
 
 /// Pins Master's floating popovers (switch menu, scroll-to-bottom jump, model picker, `@` mention
@@ -1425,11 +1573,14 @@ pub(crate) fn master_timeline_stage(
 pub(crate) fn attach_master_stage_popovers(
     mut stage: El,
     s: &AppState,
-    scroll_key_jump: String,
+    // Chatbox scroll key for its own scroll-to-bottom pill; `None` on Hub's page, whose stream
+    // mounts `hub-scroll-newest` inside its own scroll container.
+    chat_scroll_key: Option<String>,
     include_model_picker: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
+    let by_composer = |inset: f32| col().pin(Some(inset), None, Some(inset), Some(6.0));
     if let Some(switch_menu) = switch_thread_popover(s, k) {
         stage = stage.child(
             col()
@@ -1438,7 +1589,9 @@ pub(crate) fn attach_master_stage_popovers(
         );
     }
 
-    if s.master.away_from_bottom {
+    if s.master.away_from_bottom
+        && let Some(scroll_key_jump) = chat_scroll_key.clone()
+    {
         let jump = icon_tooltip(
             icon_tile(
                 28.0,
@@ -1466,27 +1619,19 @@ pub(crate) fn attach_master_stage_popovers(
     let picker_target = s.master_model_picker_key();
     if include_model_picker && s.side_chat_model_picker_thread.as_deref() == Some(picker_target) {
         stage = stage.child(
-            row()
-                .pin(Some(8.0), None, Some(8.0), Some(6.0))
-                .justify_end()
+            by_composer(8.0)
+                .items_end()
                 .child(side_chat_model_picker_popover(s, picker_target, k)),
         );
     }
 
     if let Some(mentions) = mention_popover(s, k) {
-        stage = stage.child(
-            col()
-                .pin(Some(10.0), None, Some(10.0), Some(6.0))
-                .child(mentions),
-        );
+        stage = stage.child(by_composer(10.0).child(mentions));
     } else if !s.is_master_model_picker_open()
         && let Some((trigger, items)) = s.master_menu_items()
     {
-        stage = stage.child(
-            col()
-                .pin(Some(10.0), None, Some(10.0), Some(6.0))
-                .child(master_command_menu_popover(s, &trigger, &items, k)),
-        );
+        stage = stage
+            .child(by_composer(10.0).child(master_command_menu_popover(s, &trigger, &items, k)));
     }
 
     stage
@@ -1616,7 +1761,6 @@ pub fn mount_master_chatbox(
 
     let master_id = s.master_thread_id().map(str::to_owned);
     let is_busy = s.is_master_busy();
-    let show_float_label = width >= 380.0;
 
     let title_badge = row()
         .size(20.0, 20.0)
@@ -1686,52 +1830,6 @@ pub fn mount_master_chatbox(
         Placement::Bottom,
     );
 
-    let float_btn = if show_float_label {
-        let pill = row()
-            .role("button")
-            .tab_stop(k)
-            .label("Float in window")
-            .h(24.0)
-            .px(7.0)
-            .gap(4.0)
-            .radius(k.radius.sm)
-            .center_y()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .fill(c.layer_01)
-            .border(1.0, c.border_weak)
-            .hover_fill(c.layer_02)
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.pop_out_master_thread(tx))
-            .child(icon(&ICON_ARROW_UP_RIGHT, 11.5).color(c.icon_muted))
-            .child(
-                text("Float")
-                    .font(meta_medium_font(k))
-                    .color(c.text_muted)
-                    .nowrap(),
-            );
-        icon_tooltip(
-            pill,
-            "master-chatbox-popout",
-            "Float in window",
-            None,
-            Placement::Bottom,
-        )
-    } else {
-        let btn = IconButton::new(&ICON_ARROW_UP_RIGHT)
-            .label("Float in window")
-            .control_size(ControlSize::Small)
-            .variant(IconButtonVariant::GhostMuted)
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.pop_out_master_thread(tx))
-            .build(k);
-        icon_tooltip(
-            btn,
-            "master-chatbox-popout",
-            "Float in window",
-            None,
-            Placement::Bottom,
-        )
-    };
-
     let minimize_btn = icon_tooltip(
         IconButton::new(&ICON_CHEVRON_DOWN)
             .label("Minimize Hub")
@@ -1761,7 +1859,6 @@ pub fn mount_master_chatbox(
         .child(title_trigger)
         .child(el().grow(1.0))
         .child(expand_btn)
-        .child(float_btn)
         .child(minimize_btn);
 
     let feed_w = (width - 28.0).max(200.0).floor();
@@ -1773,7 +1870,7 @@ pub fn mount_master_chatbox(
         .pt(6.0)
         .pb(10.0)
         .shrink_by(0.0)
-        .child(master_composer_area(s, MASTER_INPUT_KEY, (width - 20.0).max(260.0), k));
+        .child(master_composer_area(s, MASTER_INPUT_KEY, (width - 20.0).max(260.0), false, k));
 
     let border_col = if is_dark(k) {
         c.bg_accent.alpha(0.36)
