@@ -79,7 +79,7 @@ fn page(viewer: serde_json::Value) -> (Runtime<AppState>, Receiver<ClientCommand
     state.open_pull_request_entry(&entry);
     let mut rt = runtime(state);
     detail_is(&mut rt, "abc", "open", viewer);
-    rt.update(|s, _| s.set_pr_page_tab(PrViewTab::Files));
+    rt.update(|s, _| s.set_pr_view_tab(PrViewTab::Files));
     diff_is(&mut rt, PATCH);
     rt.update(|s, _| s.active_pr_view.as_mut().expect("a view").set_diff_collapsed_all(false));
     settle(&mut rt);

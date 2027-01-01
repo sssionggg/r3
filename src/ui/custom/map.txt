@@ -319,22 +319,24 @@ rail-shell
                pr-row/*
                pr-done-toggle
             pr-page-detail
-             pr-page-title
-             pr-page-open-host
-             pr-page-open-agent
-              label
-             pr-status-card/*
-             pr-page-tab/*
-             pr-page-scroll/*
-             pr-thread-bar
-              pr-thread-new
-               icon
+             pr-detail
+              pr-page-open-host
+              pr-page-open-agent
                label
-              pr-thread-open
-               label
-              pr-thread-input
-               scroll
-                input
+              pr-view-refresh
+              pr-page-title
+              pr-page-tab/*
+              pr-page-scroll/*
+               pr-status-card/*
+              pr-thread-bar
+               pr-thread-new
+                icon
+                label
+               pr-thread-open
+                label
+               pr-thread-input
+                scroll
+                 input
            chat-workspace
             new-thread-hero
              draft-hero-top
@@ -759,21 +761,17 @@ rail-shell
                 rp-launch-terminal
                 rp-launch-browser
                 rp-launch-details
-               pr-detail-drawer
-                pr-view-open-github
+               pr-detail
+                pr-page-open-host
                 pr-page-open-agent
                  label
                 pr-view-refresh
                 pr-view-switcher
                  pr-switch/*
-                pr-view-actions-bar
-                 pr-view-more
-                  icon
-                pr-tab-overview
-                pr-tab-files
-                pr-tab-checks
-                pr-tab-commits
-                pr-detail-scroll
+                pr-page-title
+                pr-page-tab/*
+                pr-page-scroll/*
+                 pr-status-card/*
                  label
                  pr-desc-md/*
                   b0

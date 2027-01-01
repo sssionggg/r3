@@ -28,6 +28,7 @@ pub(crate) fn line_comment_card(
     s: &AppState,
     view: &OpenPullRequestView,
     comment: &LineComment,
+    text_w: f32,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -71,7 +72,7 @@ pub(crate) fn line_comment_card(
     card.child(head).child(pr_markdown_memo(
         format!("pr-md/line/{}", comment.id),
         comment.body.text.trim(),
-        656.0,
+        text_w,
         k,
     ))
 }
@@ -197,7 +198,7 @@ pub(crate) fn more_button(gate: &PrGate, compact: bool, k: &Kit) -> Option<El> {
     if gate.verdicts.is_empty() && !gate.can_close {
         return None;
     }
-    let key = if compact { "pr-view-more" } else { "pr-page-more" };
+    let key = "pr-page-more";
     let mut button = IconButton::new(&ICON_MORE_HORIZONTAL)
         .variant(IconButtonVariant::GhostMuted)
         .label("More actions")
@@ -226,7 +227,7 @@ pub(crate) fn reopen_button(
     let busy = view.action_busy.is_some();
     gate.can_reopen.then(|| {
         if compact {
-            small_button("pr-view-reopen", label, ButtonVariant::Outline)
+            small_button("pr-page-reopen", label, ButtonVariant::Outline)
                 .disabled(busy)
                 .on_press(press)
                 .build(k)

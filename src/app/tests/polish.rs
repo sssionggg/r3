@@ -180,11 +180,10 @@ fn a_pull_request_has_the_same_tabs_on_its_page_and_in_the_panel() {
         found.into_iter().map(|(_, label)| label).collect::<Vec<_>>()
     };
     let drawer = runtime(scene("chat-pr-view"));
-    let keys = ["pr-tab-overview", "pr-tab-files", "pr-tab-checks", "pr-tab-commits"];
-    assert_eq!(tabs(&drawer, keys), names);
-    let page = runtime(scene("prs-linked-threads"));
     let keys =
         ["pr-page-tab/conversation", "pr-page-tab/files", "pr-page-tab/checks", "pr-page-tab/commits"];
+    assert_eq!(tabs(&drawer, keys), names);
+    let page = runtime(scene("prs-linked-threads"));
     assert_eq!(tabs(&page, keys), names);
 }
 

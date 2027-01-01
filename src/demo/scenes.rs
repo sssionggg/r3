@@ -322,7 +322,7 @@ fn preview_review(s: &mut AppState, dark: bool) {
     let Ok(detail) = serde_json::from_value(detail) else { return };
     let key = entry.key();
     s.apply_event(ClientEvent::PullRequestDetailLoaded { key: key.clone(), detail });
-    s.set_pr_page_tab(PrViewTab::Files);
+    s.set_pr_view_tab(PrViewTab::Files);
     let diff = PullRequestDiffResult { patch: REVIEW_PATCH.to_owned(), ..Default::default() };
     s.apply_event(ClientEvent::PullRequestDiffLoaded { key, diff });
     if let Some(view) = s.active_pr_view.as_mut() {
