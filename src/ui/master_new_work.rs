@@ -6,12 +6,16 @@
 //! Reasoning Effort picker, Plan/Build toggle, attachments, and permissions — launching
 //! deterministically at 0 Hub tokens (`↩` background, `⌘↩` open).
 
-use rune::{Color, Cursor, El, FileDialogOptions, Key, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, El, FileDialogOptions, Key, PointerButton, PointerEvent, ScrollSpec, TextEdit,
+    Tx, col, el, icon, row, text,
+};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, TextArea, TextInput};
 
 use crate::app::{
-    AppState, MASTER_NEW_WORK_ATTACHMENT_TARGET, MASTER_NEW_WORK_INPUT_KEY,
-    MASTER_NEW_WORK_MODEL_TARGET, Reach,
+    AppState, ComposerTriggerKind, MASTER_NEW_WORK_ATTACHMENT_TARGET,
+    MASTER_NEW_WORK_COMMAND_LIST_KEY, MASTER_NEW_WORK_INPUT_KEY, MASTER_NEW_WORK_MODEL_TARGET,
+    Reach,
 };
 use crate::protocol::single_line_title;
 use crate::ui::composer::{
@@ -20,10 +24,11 @@ use crate::ui::composer::{
 };
 use crate::ui::sidebar::project_monogram_badge;
 use crate::ui::theme::{
-    CONTROL_H_LG, CONTROL_H_MD, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_MIC,
-    ICON_MONITOR, ICON_PAPERCLIP, ICON_SEARCH, ICON_SEND, ICON_SHIELD, SCROLL_FADE, close_icon_btn,
-    elevate_overlay, h_rule, icon_tooltip, menu_option_row, meta_font, pill_segment, pill_track,
-    pr_look, selection_fill, status_dot, voice_listening_pill,
+    CONTROL_H_LG, CONTROL_H_MD, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_FILE, ICON_FOLDER,
+    ICON_MIC, ICON_MONITOR, ICON_PAPERCLIP, ICON_PR, ICON_SEARCH, ICON_SEND, ICON_SHIELD,
+    ICON_SLASH, ICON_SPARK, SCROLL_FADE, close_icon_btn, elevate_floating, elevate_overlay, h_rule,
+    icon_tooltip, menu_option_row, meta_font, pill_segment, pill_track, pr_look, selection_fill,
+    status_dot, voice_listening_pill,
 };
 
 type NewWorkBasePrRow = (u64, String, String, String, String, bool);
@@ -392,7 +397,7 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
     let placeholder = if plan_mode {
         "Describe what you want to plan…"
     } else {
-        "Ask anything…"
+        "Ask anything. @ files, # pull requests, $ skills, / commands"
     };
 
     let input = TextArea::new(&s.master_feed.new_work.input)
@@ -404,6 +409,9 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
         .scroll_bar(true)
         .decorations(input_decos.spans)
         .on_edit(|s: &mut AppState| &mut s.master_feed.new_work.input)
+        .on_change(|s: &mut AppState, tx| {
+            s.after_master_new_work_text_edit(tx);
+        })
         .on_input_paste(|s: &mut AppState, content, tx| {
             let env = s.master_new_work_env_id();
             if !s.can_operate_in_env(&env) {
@@ -425,7 +433,7 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
                 content.text(),
                 content.html(),
             ) {
-                let _ = tx;
+                s.after_master_new_work_text_edit(tx);
                 return true;
             }
             false
@@ -442,6 +450,10 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
                     s.master_feed.bump();
                     return true;
                 }
+                if s.master_new_work_menu_items().is_some() {
+                    s.dismiss_master_new_work_menu();
+                    return true;
+                }
                 if s.speech_listening && s.dictating_master_new_work() {
                     s.stop_dictation();
                     return true;
@@ -449,6 +461,39 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
                 s.reset_master_composer_mode();
                 s.restore_focus_after_master_new_work(tx);
                 return true;
+            }
+            if !s.is_master_new_work_model_picker_open()
+                && !s.master_feed.new_work.has_open_submenu()
+                && let Some((_, items)) = s.master_new_work_menu_items()
+            {
+                match ev.key {
+                    Key::Up | Key::Down if !items.is_empty() => {
+                        let delta = if ev.key == Key::Up { -1 } else { 1 };
+                        s.master_feed.new_work.menu_index = crate::app::step_selection(
+                            s.master_feed.new_work.menu_index,
+                            items.len(),
+                            delta,
+                        );
+                        tx.scroll_into_view(format!(
+                            "master-launch-cmd/{}",
+                            items[s.master_feed.new_work.menu_index].id
+                        ));
+                        s.master_feed.bump();
+                        return true;
+                    }
+                    Key::Tab
+                        if !ev.mods.shift
+                            && !ev.mods.cmd
+                            && !ev.mods.ctrl
+                            && !ev.mods.alt
+                            && !items.is_empty() =>
+                    {
+                        let idx = s.master_feed.new_work.menu_index.min(items.len() - 1);
+                        s.master_new_work_menu_accept(idx, tx);
+                        return true;
+                    }
+                    _ => {}
+                }
             }
             if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
                 if !tx.key_repeat() {
@@ -496,7 +541,7 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
             }
             false
         })
-        .on_key(|s: &mut AppState, ev, _| {
+        .on_key(|s: &mut AppState, ev, tx| {
             if ev.is_command('x')
                 && ev.mods.shift
                 && !ev.mods.alt
@@ -505,9 +550,23 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
             {
                 return false;
             }
-            crate::composer_md::handle_markdown_key(&mut s.master_feed.new_work.input, ev)
+            let before = s.master_feed.new_work.input.text.clone();
+            let handled = crate::composer_md::handle_markdown_key(&mut s.master_feed.new_work.input, ev);
+            if handled && s.master_feed.new_work.input.text != before {
+                s.after_master_new_work_text_edit(tx);
+            }
+            handled
         })
         .on_submit(|s: &mut AppState, tx: &mut Tx| {
+            if !s.is_master_new_work_model_picker_open()
+                && !s.master_feed.new_work.has_open_submenu()
+                && let Some((_, items)) = s.master_new_work_menu_items()
+                && !items.is_empty()
+            {
+                let idx = s.master_feed.new_work.menu_index.min(items.len() - 1);
+                s.master_new_work_menu_accept(idx, tx);
+                return;
+            }
             s.submit_master_new_work_popup(false, tx);
         })
         .build(&input_k);
@@ -796,6 +855,224 @@ pub fn mount_master_new_work_popup(
 
     layer.push(scrim);
     layer.push(positioned);
+}
+
+/// Floating autocomplete menu anchored to the New Work popup's composer card
+/// (`@` workspace files, `#` pull requests, `$`/`:` skills, `/` commands).
+pub fn mount_master_new_work_command_popover(
+    s: &AppState,
+    win_size: (f32, f32),
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    if !s.is_master_new_work_popup_visible()
+        || s.is_master_new_work_model_picker_open()
+        || s.master_feed.new_work.has_open_submenu()
+        || s.active_modal != crate::app::ActiveModal::None
+    {
+        return;
+    }
+    let Some((trigger, items)) = s.master_new_work_menu_items() else {
+        return;
+    };
+    let c = &k.c;
+    let card_w = popup_card_width(win_size.0);
+    let inner_w = (card_w - 2.0 * popup_pad_x(card_w)).max(260.0);
+    let (heading, trigger_icon) = match trigger.kind {
+        ComposerTriggerKind::SlashCommand => ("Commands", &ICON_SLASH),
+        ComposerTriggerKind::Skill => ("Skills", &ICON_SPARK),
+        ComposerTriggerKind::PullRequest => ("Pull requests", &ICON_PR),
+        ComposerTriggerKind::Path => ("Workspace files", &ICON_FILE),
+    };
+    let active_idx = if items.is_empty() {
+        0
+    } else {
+        s.master_feed.new_work.menu_index.min(items.len() - 1)
+    };
+
+    let header = row()
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(trigger_icon, 12.0).color(c.text_faint))
+        .child(text(heading).font(k.ty.small_medium).color(c.text_muted))
+        .child(el().grow(1.0))
+        .child(
+            text("↑↓ Navigate · ↵ Select · Esc")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+
+    let mut list = col()
+        .key(MASTER_NEW_WORK_COMMAND_LIST_KEY)
+        .w_full()
+        .max_h(240.0)
+        .min_h(0.0)
+        .shrink()
+        .px(6.0)
+        .py(5.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(SCROLL_FADE);
+
+    if items.is_empty() {
+        let empty_text = if trigger.kind == ComposerTriggerKind::Path
+            && s.is_master_new_work_file_index_loading()
+        {
+            "Loading files…".to_owned()
+        } else if matches!(
+            trigger.kind,
+            ComposerTriggerKind::Skill | ComposerTriggerKind::SlashCommand
+        ) && s.is_master_new_work_skills_scanning()
+        {
+            "Searching workspace skills…".to_owned()
+        } else if trigger.kind == ComposerTriggerKind::Skill && trigger.query.trim().is_empty() {
+            "No skills found. Try / to browse provider commands.".to_owned()
+        } else {
+            format!("No matching {heading}")
+        };
+        list = list.child(
+            row().w_full().px(8.0).py(10.0).child(
+                text(empty_text)
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            ),
+        );
+    } else {
+        for (idx, item) in items.iter().enumerate() {
+            let is_active = idx == active_idx;
+            let show_leading_icon = trigger.kind != ComposerTriggerKind::SlashCommand;
+            let mut row_el = row()
+                .key(format!("master-launch-cmd/{}", item.id))
+                .role("button")
+                .label(format!("{} — {}", item.label, item.description))
+                .w_full()
+                .min_h(29.0)
+                .px(8.0)
+                .gap(8.0)
+                .radius(7.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .a11y_selected(is_active)
+                .hover_fill(c.layer_02)
+                .fill(if is_active {
+                    selection_fill(k)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.master_new_work_menu_accept(idx, tx);
+                });
+
+            if show_leading_icon {
+                row_el = row_el.child(icon(trigger_icon, 12.5).color(if is_active {
+                    c.text_base
+                } else {
+                    c.text_faint
+                }));
+            }
+
+            if trigger.kind == ComposerTriggerKind::Path {
+                row_el = row_el
+                    .child(
+                        text(item.label.clone())
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .font(k.ty.small_medium)
+                            .color(if is_active {
+                                c.text_strong
+                            } else {
+                                c.text_base
+                            })
+                            .truncate(),
+                    )
+                    .child(
+                        text(item.description.clone())
+                            .shrink_by(0.0)
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .nowrap(),
+                    );
+            } else {
+                row_el = row_el
+                    .child(
+                        text(item.label.clone())
+                            .shrink_by(0.0)
+                            .font(k.ty.small_medium)
+                            .color(if is_active {
+                                c.text_strong
+                            } else {
+                                c.text_base
+                            })
+                            .nowrap(),
+                    )
+                    .child(
+                        text(item.description.clone())
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .truncate(),
+                    );
+            }
+
+            if let Some(badge) = item.badge.as_deref() {
+                row_el = row_el.child(
+                    row()
+                        .px(6.0)
+                        .py(1.5)
+                        .radius(4.0)
+                        .shrink_by(0.0)
+                        .fill(c.layer_03)
+                        .child(text(badge).font(k.ty.small).color(c.text_muted)),
+                );
+            }
+            list = list.child(row_el);
+        }
+    }
+
+    let menu = col()
+        .key("master-launch-command-menu")
+        .w_full()
+        .radius(12.0)
+        .fill(c.surface_float)
+        .border(1.0, c.border_base)
+        .clip_rounded(12.0)
+        .on_press(|_: &mut AppState| {})
+        .child(header)
+        .child(h_rule(k))
+        .child(list);
+
+    let popover = elevate_floating(menu, k).on_any_press(
+        |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
+            if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+                && !tx.is_hovered(MASTER_NEW_WORK_INPUT_KEY)
+            {
+                s.dismiss_master_new_work_menu();
+            }
+        },
+    );
+
+    layer.push(
+        col()
+            .key("master-launch-command-popover")
+            .w(inner_w)
+            .min_h(0.0)
+            .child(popover.shrink().min_h(0.0))
+            .anchored_fit(
+                "master-launch-composer-card",
+                rune::Side::Top,
+                rune::Align::Start,
+                6.0,
+            )
+            .anchored_round(),
+    );
 }
 
 /// 3-pane Model + Reasoning Effort + Speed + Permissions popover anchored to the New Work popup's

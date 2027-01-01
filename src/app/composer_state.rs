@@ -200,7 +200,7 @@ fn over_limit_message(name: &str, limit: u64) -> String {
 
 /// The paths that match `query`, those whose file name does first. One with a folder in it is
 /// matched from the start of the path.
-fn matching_paths<'a>(entries: &'a [ProjectEntry], query: &str) -> Vec<&'a ProjectEntry> {
+pub(super) fn matching_paths<'a>(entries: &'a [ProjectEntry], query: &str) -> Vec<&'a ProjectEntry> {
     if query.is_empty() {
         return entries.iter().take(MAX_PATH_MATCHES).collect();
     }
@@ -223,6 +223,64 @@ fn matching_paths<'a>(entries: &'a [ProjectEntry], query: &str) -> Vec<&'a Proje
     });
     found.truncate(MAX_PATH_MATCHES);
     found
+}
+
+/// Detects an active composer trigger token (`/`, `$`, `:`, `#`, `@`) at the current caret
+/// position in `edit`, matching `packages/shared/src/composerTrigger.ts`.
+pub(super) fn detect_trigger_in_edit(
+    edit: &TextEdit,
+    dismissed_text: Option<&str>,
+) -> Option<ComposerTrigger> {
+    let text = edit.text.as_str();
+    if text.is_empty() || edit.anchor != edit.focus {
+        return None;
+    }
+    if dismissed_text == Some(text) {
+        return None;
+    }
+    let mut caret = edit.focus.min(text.len());
+    while caret > 0 && !text.is_char_boundary(caret) {
+        caret -= 1;
+    }
+    if crate::composer_md::is_in_code_fence(text, caret) {
+        return None;
+    }
+    let before = &text[..caret];
+    let token_start = before
+        .rfind(|c: char| c.is_whitespace())
+        .map(|idx| idx + before[idx..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token = &before[token_start..];
+    let mut chars = token.chars();
+    let trigger_ch = chars.next()?;
+    let query = chars.as_str();
+    let kind = match trigger_ch {
+        '/' => {
+            // Only match slash commands at the start of the prompt (no paths like `/usr/bin`).
+            if !before[..token_start].trim().is_empty() || query.contains('/') {
+                return None;
+            }
+            ComposerTriggerKind::SlashCommand
+        }
+        '$' | ':' => {
+            // Ignore currency amounts like `$10k` or `$25`.
+            if trigger_ch == '$'
+                && query.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
+            ComposerTriggerKind::Skill
+        }
+        '#' => ComposerTriggerKind::PullRequest,
+        '@' => ComposerTriggerKind::Path,
+        _ => return None,
+    };
+    Some(ComposerTrigger {
+        kind,
+        query: query.to_owned(),
+        range_start: token_start,
+        range_end: caret,
+    })
 }
 
 impl AppState {
@@ -2682,6 +2740,9 @@ impl AppState {
         self.disarm_esc_stop();
         self.prompt_history_cursor = None;
         self.composer_menu_index = 0;
+        if self.composer_menu_dismissed_text.as_deref() != Some(self.composer.text.as_str()) {
+            self.composer_menu_dismissed_text = None;
+        }
         self.ensure_active_workspace_snapshot(false);
         self.maybe_prepare_worktree_ahead();
         if let Some(trigger) = self.detect_composer_trigger() {
@@ -2695,58 +2756,7 @@ impl AppState {
     /// Detects an active composer trigger token (`/`, `$`, `:`, `#`, `@`) at the current caret
     /// position, matching `packages/shared/src/composerTrigger.ts`.
     pub fn detect_composer_trigger(&self) -> Option<ComposerTrigger> {
-        let text = self.composer.text.as_str();
-        if text.is_empty() || self.composer.anchor != self.composer.focus {
-            return None;
-        }
-        if self.composer_menu_dismissed_text.as_deref() == Some(text) {
-            return None;
-        }
-        let caret = self.composer.focus.min(text.len());
-        let caret = if text.is_char_boundary(caret) {
-            caret
-        } else {
-            text.len()
-        };
-        if crate::composer_md::is_in_code_fence(text, caret) {
-            return None;
-        }
-        let before = &text[..caret];
-        let token_start = before
-            .rfind(|c: char| c.is_whitespace())
-            .map(|idx| idx + before[idx..].chars().next().map_or(1, char::len_utf8))
-            .unwrap_or(0);
-        let token = &before[token_start..];
-        let mut chars = token.chars();
-        let trigger_ch = chars.next()?;
-        let query = chars.as_str();
-        let kind = match trigger_ch {
-            '/' => {
-                // Only match slash commands at the start of the prompt (no paths like `/usr/bin`).
-                if !before[..token_start].trim().is_empty() || query.contains('/') {
-                    return None;
-                }
-                ComposerTriggerKind::SlashCommand
-            }
-            '$' | ':' => {
-                // Ignore currency amounts like `$10k` or `$25`.
-                if trigger_ch == '$'
-                    && query.chars().next().is_some_and(|c| c.is_ascii_digit())
-                {
-                    return None;
-                }
-                ComposerTriggerKind::Skill
-            }
-            '#' => ComposerTriggerKind::PullRequest,
-            '@' => ComposerTriggerKind::Path,
-            _ => return None,
-        };
-        Some(ComposerTrigger {
-            kind,
-            query: query.to_owned(),
-            range_start: token_start,
-            range_end: caret,
-        })
+        detect_trigger_in_edit(&self.composer, self.composer_menu_dismissed_text.as_deref())
     }
 
     pub fn dismiss_composer_menu(&mut self) {
@@ -4140,6 +4150,7 @@ impl AppState {
             if let super::MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
                 d.model_selection = Some(resolved);
             }
+            self.ensure_master_new_work_workspace_snapshot(false);
             self.master_feed.bump();
             return;
         }

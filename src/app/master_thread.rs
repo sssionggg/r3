@@ -35,6 +35,7 @@ pub const MASTER_NEW_WORK_ATTACHMENT_TARGET: &str = "__master_new_work__";
 pub const MASTER_MODEL_TARGET: &str = "__master__";
 pub const MASTER_NEW_WORK_MODEL_TARGET: &str = "__master_new_work__";
 pub const MASTER_COMMAND_LIST_KEY: &str = "master-command-list";
+pub const MASTER_NEW_WORK_COMMAND_LIST_KEY: &str = "master-launch-command-list";
 pub const MASTER_CHATBOX_DEFAULT_W: f32 = 400.0;
 pub const MASTER_CHATBOX_DEFAULT_H: f32 = 520.0;
 pub const MASTER_CHATBOX_MIN_W: f32 = 320.0;
@@ -1419,6 +1420,9 @@ impl AppState {
         self.maybe_freeze_master_refs_on_input();
         self.master.prompt_history_cursor = None;
         self.master.menu_index = 0;
+        if self.master.menu_dismissed_text.as_deref() != Some(self.master.input.text.as_str()) {
+            self.master.menu_dismissed_text = None;
+        }
         if master_at_query(&self.master.input).is_some() {
             self.master.mention_open = true;
             self.master.mention_selected = 0;
@@ -1427,7 +1431,16 @@ impl AppState {
         }
         if self.detect_master_trigger().is_some() {
             tx.scroll_to_y(MASTER_COMMAND_LIST_KEY, 0.0);
-            self.ensure_active_workspace_snapshot(false);
+            if let (Some(prov), Some(cwd)) =
+                (self.master_composer_provider(), self.master_composer_cwd())
+            {
+                let instance_id = prov.instance_id.clone();
+                let cwd = cwd.to_owned();
+                let home_env = self.home_master_env_id();
+                self.ensure_workspace_snapshot_in_env(&home_env, &instance_id, &cwd, false);
+            } else {
+                self.ensure_active_workspace_snapshot(false);
+            }
         }
     }
 

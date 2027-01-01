@@ -3233,11 +3233,23 @@ impl AppState {
             } => {
                 if let Some(dir) = directory_path {
                     self.file_tree.listing_loaded(&cwd, &dir, entries);
-                } else if self.active_workspace_cwd().as_deref() == Some(cwd.as_str()) {
-                    self.file_entries = entries;
-                    self.file_index_requested = None;
-                    self.file_entries_cwd = Some(cwd);
-                    self.refresh_terminal_link();
+                } else {
+                    let focused_env = self.environment.environment_id.clone();
+                    if self.active_workspace_cwd().as_deref() == Some(cwd.as_str()) {
+                        self.file_entries = entries;
+                        self.file_index_requested = None;
+                        self.file_entries_cwd = Some(cwd.clone());
+                        self.master_feed
+                            .new_work
+                            .file_index_requested
+                            .remove(&(super::master_feed::norm_env_id(&focused_env), cwd));
+                        self.refresh_terminal_link();
+                        if self.is_master_new_work_active() {
+                            self.master_feed.bump();
+                        }
+                    } else {
+                        self.record_new_work_file_entries_for_env(&focused_env, &cwd, entries);
+                    }
                 }
                 if !self.file_tree.is_loading() {
                     self.finish_refresh_spin(RefreshTarget::Files);
@@ -3247,6 +3259,8 @@ impl AppState {
                 if self.file_index_requested.as_ref() == Some(&cwd) {
                     self.file_index_requested = None;
                 }
+                let focused_env = self.environment.environment_id.clone();
+                self.handle_new_work_file_index_failed_for_env(&focused_env, &cwd);
             }
             ClientEvent::ProjectEntriesFound { cwd, query, result } => {
                 self.file_names_found(&cwd, query, result);
