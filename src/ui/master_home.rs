@@ -5936,8 +5936,6 @@ fn render_top_sheet_contents(
             let a_env = env_id.clone();
             let a_tid = thread_id.clone();
             let a_title = title.clone();
-            let o_env = env_id.clone();
-            let o_tid = thread_id.clone();
 
             let mut header = row()
                 .w_full()
@@ -6356,10 +6354,6 @@ fn render_top_sheet_contents(
                 ));
             }
 
-            let open_btn = small_button("", "↗", ButtonVariant::Ghost)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_thread_from_master(&o_env, &o_tid, tx);
-                });
             header = header
                 .child(
                     small_button("master-sheet-ask", "Ask Hub", ButtonVariant::Outline)
@@ -6370,13 +6364,6 @@ fn render_top_sheet_contents(
                         })
                         .build(k),
                 )
-                .child(icon_tooltip(
-                    open_btn.build(k),
-                    "master-sheet-open",
-                    "Open full thread",
-                    Some("↵"),
-                    Placement::Bottom,
-                ))
                 .child(icon_tooltip(
                     small_button("", "✕", ButtonVariant::Ghost)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {

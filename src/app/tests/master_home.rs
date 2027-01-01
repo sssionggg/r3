@@ -3764,7 +3764,7 @@ fn hub_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
     assert!(rt.find("master-sheet-prev").is_some());
     assert!(rt.find("master-sheet-next").is_some());
     assert!(rt.find("master-sheet-settle-next").is_some());
-    assert!(rt.find("master-sheet-open").is_some());
+    assert!(rt.find("master-sheet-open").is_none());
     assert!(rt.find("master-sheet-close").is_some());
     assert!(rt.duplicate_keys().is_empty());
 
@@ -3802,6 +3802,7 @@ fn hub_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
     rt.click("master-row-peek/env-remote/t-rem-1");
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.is_sheet_reply_focused());
+    assert!(rt.find("master-sheet-open").is_none());
     assert!(rt.find("master-sheet-reply-hint").is_none());
 
     rt.update(|s, tx| {
@@ -6000,8 +6001,8 @@ fn hub_cmd_brackets_and_toolbar_track_sheets_and_cross_tab() {
         }]
     );
 
-    // 3. Cross-tab `↗` Open full thread from Hub sheet -> Cmd+[ returns directly to Hub sheet A!
-    rt.click("master-sheet-open");
+    // 3. Cross-tab Open full thread from Hub sheet -> Cmd+[ returns directly to Hub sheet A!
+    rt.update(|s, tx| s.open_thread_from_master("env-home", "t-hub-nav-a", tx));
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert_eq!(rt.state.selected_thread.as_deref(), Some("t-hub-nav-a"));
