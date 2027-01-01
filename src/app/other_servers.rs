@@ -843,6 +843,7 @@ impl AppState {
                 return;
             }
         }
+        server.live.scheduled_tasks_subscribed = false;
         server.bridge = Some(bridge);
     }
 
@@ -1558,6 +1559,7 @@ impl AppState {
         let mut bump_master_feed = false;
         let mut clear_prefetches = false;
         let mut resubscribe_home_master = false;
+        let subscribe_hub_tasks = self.is_master_page_active();
         let Some(server) = self.other_servers.get_mut(id) else { return };
         // Which thread there may be news of: one of them, or any.
         let news: Option<String> = match event {
@@ -1584,6 +1586,17 @@ impl AppState {
                 {
                     cat.machine_kind = Some(mk);
                 }
+                if ws_live
+                    && subscribe_hub_tasks
+                    && !server.live.scheduled_tasks_subscribed
+                    && let Some(bridge) = server.bridge.as_ref()
+                {
+                    bridge.send(ClientCommand::SubscribeScheduledTasks);
+                    server.live.scheduled_tasks_subscribed = true;
+                    if server.live.scheduled_tasks.is_empty() {
+                        server.live.scheduled_tasks_feed = FeedState::Loading;
+                    }
+                }
                 self.remember_server_name(id, &label);
                 return;
             }
@@ -1602,6 +1615,16 @@ impl AppState {
                 server.live.active_route_id = Some(route_id);
                 server.live.connected_via_t3_connect = via_t3_connect;
                 server.live.refused_route_ids.clear();
+                if subscribe_hub_tasks
+                    && !server.live.scheduled_tasks_subscribed
+                    && let Some(bridge) = server.bridge.as_ref()
+                {
+                    bridge.send(ClientCommand::SubscribeScheduledTasks);
+                    server.live.scheduled_tasks_subscribed = true;
+                    if server.live.scheduled_tasks.is_empty() {
+                        server.live.scheduled_tasks_feed = FeedState::Loading;
+                    }
+                }
                 return;
             }
             ClientEvent::RouteStatusUpdated {
@@ -2034,6 +2057,8 @@ impl AppState {
                 server.live.scheduled_tasks = res.tasks;
                 server.live.scheduled_tasks_zone = res.time_zone;
                 server.live.scheduled_tasks_feed = FeedState::Ready;
+                server.live.scheduled_tasks_subscribed = true;
+                self.master_feed.bump();
                 return;
             }
             ClientEvent::ScheduledTasksFailed(err) => {

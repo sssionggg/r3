@@ -4362,6 +4362,7 @@ impl AppState {
                 self.master.mention_open = false;
                 self.master.switch_menu_open = false;
                 self.ensure_master_subscribed();
+                self.ensure_hub_scheduled_tasks_subscribed();
                 self.refresh_open_pull_requests_if_stale();
                 self.prefetch_recent_master_previews();
                 self.sync_top_master_sheet_native_thread();
@@ -5770,6 +5771,32 @@ impl AppState {
             }
             if diff {
                 self.request_active_pr_diff(false);
+            }
+        }
+    }
+
+    /// Subscribes to scheduled tasks on the focused server and all live pooled servers when Hub
+    /// is active so bound automation threads are classified without extra traffic on non-Hub tabs.
+    pub(super) fn ensure_hub_scheduled_tasks_subscribed(&mut self) {
+        if self.connection.is_live()
+            && !self.scheduled_tasks_subscribed
+            && self.send_live(ClientCommand::SubscribeScheduledTasks)
+        {
+            self.scheduled_tasks_subscribed = true;
+            if self.scheduled_tasks.is_empty() {
+                self.scheduled_tasks_feed = FeedState::Loading;
+            }
+        }
+        for server in self.other_servers.list_mut() {
+            if server.reach == super::Reach::Live
+                && !server.live.scheduled_tasks_subscribed
+                && let Some(bridge) = server.bridge.as_ref()
+            {
+                bridge.send(ClientCommand::SubscribeScheduledTasks);
+                server.live.scheduled_tasks_subscribed = true;
+                if server.live.scheduled_tasks.is_empty() {
+                    server.live.scheduled_tasks_feed = FeedState::Loading;
+                }
             }
         }
     }
@@ -7798,6 +7825,7 @@ impl AppState {
             self.send_live(ClientCommand::DeleteScheduledTask(id));
         } else {
             self.scheduled_tasks.retain(|t| t.id != id);
+            self.master_feed.bump();
         }
     }
 }

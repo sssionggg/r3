@@ -897,6 +897,7 @@ impl AppState {
             ..before
         };
         self.scheduled_tasks.insert(at.unwrap_or(0), saved);
+        self.master_feed.bump();
     }
 
     /// The form keeps what was written until the server has the task.
@@ -998,6 +999,7 @@ impl AppState {
         {
             self.edit_scheduled_task(&pending_id);
         }
+        self.master_feed.bump();
     }
 
     /// Answers a workflow's question. A choice that needs a reason asks for one first.

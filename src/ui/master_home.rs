@@ -48,7 +48,7 @@ use crate::ui::master_thread::{
 use crate::ui::theme::{
     Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_ALERT, ICON_CHECK, ICON_CHECK_CIRCLE,
     ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_MAIL,
-    ICON_MAIL_OPEN, ICON_PR, ICON_SHIELD, ICON_SPARK, SCROLL_FADE, TabStop as _,
+    ICON_MAIL_OPEN, ICON_PR, ICON_SHIELD, ICON_SPARK, ICON_ZAP, SCROLL_FADE, TabStop as _,
     centered_status, elevate_overlay, h_hairline, icon_tile, icon_tooltip, is_dark,
     loading_spinner, pressable, provider_badge_mark, scroll_pane, selection_fill, small_button,
     status_dot, v_hairline,
@@ -98,6 +98,7 @@ enum MasterVirtualRow {
         headline: String,
     },
     StarterEmpty,
+    EmptyAutomationsNotice,
     HiddenReadNotice {
         count: usize,
     },
@@ -182,6 +183,7 @@ impl MasterVirtualRow {
         match self {
             Self::RecapBanner { .. } => "master-recap-banner".to_owned(),
             Self::StarterEmpty => "master-starter-empty".to_owned(),
+            Self::EmptyAutomationsNotice => "master-empty-automations-notice".to_owned(),
             Self::HiddenReadNotice { .. } => "master-hidden-read-notice".to_owned(),
             Self::MasterTurn { span, .. } => format!("master-turn/{}", span.id),
             Self::BandHeader { band_id, .. } => format!("master-band/{band_id}"),
@@ -473,6 +475,27 @@ pub(crate) fn chip_pill(label: impl Into<String>, fg: Color, bg: Color, k: &Kit)
                 .font(k.ty.small_medium)
                 .color(fg)
                 .truncate(),
+        )
+}
+
+fn automation_badge_pill(key: String, k: &Kit) -> El {
+    let c = &k.c;
+    row()
+        .key(key)
+        .h(18.0)
+        .px(6.0)
+        .gap(3.5)
+        .radius(4.5)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(c.layer_02)
+        .border(1.0, c.border_weak)
+        .child(icon(&ICON_ZAP, 9.5).color(c.text_muted))
+        .child(
+            text("Automation")
+                .font(k.ty.small_medium)
+                .color(c.text_muted)
+                .nowrap(),
         )
 }
 
@@ -1055,9 +1078,13 @@ fn is_multi_member_batch(s: &AppState, row: &HqThreadRow) -> bool {
         >= 2
 }
 
-fn shows_thread_for(from: &HubFrom, row: &HqThreadRow) -> bool {
+fn shows_thread_for(s: &AppState, from: &HubFrom, row: &HqThreadRow) -> bool {
     match from {
-        HubFrom::Everything | HubFrom::Agents => true,
+        HubFrom::Everything => {
+            !row.is_automation || row.is_automation_exception() || is_peeked_thread_row(s, row)
+        }
+        HubFrom::Agents => !row.is_automation,
+        HubFrom::Automations => row.is_automation,
         HubFrom::Source(source) => row
             .folded
             .iter()
@@ -1069,7 +1096,7 @@ fn shows_event_for(from: &HubFrom, ev: &HqCustomEventRow) -> bool {
     ev.level != HqRowLevel::Decide
         && match from {
             HubFrom::Everything => true,
-            HubFrom::Agents => false,
+            HubFrom::Agents | HubFrom::Automations => false,
             HubFrom::Source(source) => ev.source.trim().eq_ignore_ascii_case(source),
         }
 }
@@ -1082,7 +1109,7 @@ fn collect_clearable_read(s: &AppState, proj: &HqProjection) -> (usize, Vec<Stri
     let mut entry_ids: Vec<String> = Vec::new();
     for band in &proj.bands {
         for row in &band.rows {
-            if !shows_thread_for(&from, row) || is_multi_member_batch(s, row) {
+            if !shows_thread_for(s, &from, row) || is_multi_member_batch(s, row) {
                 continue;
             }
             if is_clearable_read_thread(row) {
@@ -1135,7 +1162,8 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
     };
     let shows_receipt = |rcpt: &HqReceiptItem| match &from {
         HubFrom::Everything => true,
-        HubFrom::Agents => rcpt.custom_event.is_none(),
+        HubFrom::Agents => rcpt.custom_event.is_none() && !rcpt.is_automation,
+        HubFrom::Automations => rcpt.custom_event.is_none() && rcpt.is_automation,
         HubFrom::Source(source) => rcpt
             .custom_event
             .as_ref()
@@ -1186,7 +1214,7 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
         let mut seen_batches: HashSet<(&str, &str)> = HashSet::new();
         // Walk newest-first only so each parallel batch takes its newest member's timestamp;
         // `items.sort_by(...)` below places everything in chronological (oldest-to-newest) order.
-        for row in band.rows.iter().rev().filter(|row| shows_thread_for(&from, row)) {
+        for row in band.rows.iter().rev().filter(|row| shows_thread_for(s, &from, row)) {
             if let Some(ref gid) = row.batch_group_id {
                 let members: Vec<String> = s
                     .threads_in_env(&row.env_id)
@@ -1311,7 +1339,13 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                         .thread_in_env(&row.env_id, &row.thread_id)
                         .map(|t| s.project_title_in_env(&row.env_id, &t.project_id))
                         .filter(|p| !p.is_empty())
-                        .unwrap_or_else(|| "General".to_owned()),
+                        .unwrap_or_else(|| {
+                            if row.is_automation {
+                                "Automations".to_owned()
+                            } else {
+                                "General".to_owned()
+                            }
+                        }),
                     BandRowItem::Custom(ev) => ev
                         .repo
                         .as_deref()
@@ -1401,6 +1435,8 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
             rows.push(MasterVirtualRow::HiddenReadNotice {
                 count: hidden_read_count,
             });
+        } else if from == HubFrom::Automations {
+            rows.push(MasterVirtualRow::EmptyAutomationsNotice);
         } else {
             rows.push(MasterVirtualRow::StarterEmpty);
         }
@@ -2570,7 +2606,13 @@ fn render_thread_row(
             Some(c.success.fg),
         )
     } else if is_read {
-        (icon(&ICON_CHECK, 10.5).color(c.text_faint), None)
+        if row_data.is_automation {
+            (icon(&ICON_ZAP, 11.0).color(c.text_faint), None)
+        } else {
+            (icon(&ICON_CHECK, 10.5).color(c.text_faint), None)
+        }
+    } else if row_data.is_automation {
+        (icon(&ICON_ZAP, 11.5).color(c.text_accent), Some(c.text_accent))
     } else {
         let provider = thr
             .and_then(|t| t.model_selection.instance_id.as_deref())
@@ -2759,8 +2801,17 @@ fn render_thread_row(
     };
     let show_woke = row_data.woke_at_ms.is_some()
         && !(very_narrow && (status_chip.is_some() || !pr_pills.is_empty()));
+    let line1_hover_dock = compact && show_actions;
+    let show_auto_badge = row_data.is_automation
+        && s.hub_from() != HubFrom::Automations
+        && !line1_hover_dock
+        && !(very_narrow && (status_chip.is_some() || !pr_pills.is_empty()));
     let crowded_for_repo = narrow
-        && (status_chip.is_some() || !pr_pills.is_empty() || env_label.is_some() || show_woke);
+        && (status_chip.is_some()
+            || !pr_pills.is_empty()
+            || env_label.is_some()
+            || show_woke
+            || show_auto_badge);
     let repo_max_w = if very_narrow {
         72.0
     } else if narrow {
@@ -2768,7 +2819,6 @@ fn render_thread_row(
     } else {
         140.0
     };
-    let line1_hover_dock = compact && show_actions;
     let mut line1_right = row()
         .key(format!("master-row-meta/{env_id}/{thread_id}"))
         .h(22.0)
@@ -2786,6 +2836,12 @@ fn render_thread_row(
                 .color(c.text_faint)
                 .truncate(),
         );
+    }
+    if show_auto_badge {
+        line1_right = line1_right.child(automation_badge_pill(
+            format!("master-row-auto/{env_id}/{thread_id}"),
+            k,
+        ));
     }
     if let Some(elbl) = env_label
         && !line1_hover_dock
@@ -3947,6 +4003,7 @@ fn estimate_master_virtual_row_height(row: &MasterVirtualRow) -> f32 {
     match row {
         MasterVirtualRow::RecapBanner { .. } => 44.0,
         MasterVirtualRow::StarterEmpty => 210.0,
+        MasterVirtualRow::EmptyAutomationsNotice => 40.0,
         MasterVirtualRow::HiddenReadNotice { .. } => 40.0,
         MasterVirtualRow::MasterTurn { folded: true, .. } => 36.0,
         MasterVirtualRow::MasterTurn { folded: false, .. } => 160.0,
@@ -4095,6 +4152,52 @@ fn master_virtual_stream(
                     }
                     MasterVirtualRow::StarterEmpty => {
                         col().w_full().py(4.0).child(render_starter_empty(&k_rc))
+                    }
+                    MasterVirtualRow::EmptyAutomationsNotice => {
+                        let c = &k_rc.c;
+                        col().w_full().py(6.0).child(
+                            row()
+                                .w_full()
+                                .h(28.0)
+                                .px(10.0)
+                                .gap(8.0)
+                                .radius(k_rc.radius.sm)
+                                .center_y()
+                                .fill(c.layer_01)
+                                .border(1.0, c.border_weak)
+                                .child(icon(&ICON_ZAP, 11.0).color(c.text_faint))
+                                .child(
+                                    text("No active automation threads")
+                                        .grow(1.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .font(k_rc.ty.small)
+                                        .color(c.text_muted)
+                                        .truncate(),
+                                )
+                                .child(
+                                    small_button(
+                                        "hub-empty-auto-manage",
+                                        "Automations",
+                                        ButtonVariant::Ghost,
+                                    )
+                                    .on_press(|s: &mut AppState| {
+                                        s.switch_tab(crate::app::WorkspaceTab::Automations);
+                                    })
+                                    .build(&k_rc),
+                                )
+                                .child(
+                                    small_button(
+                                        "hub-empty-auto-everything",
+                                        "Show everything",
+                                        ButtonVariant::Ghost,
+                                    )
+                                    .on_press(|s: &mut AppState| {
+                                        s.set_hub_from(HubFrom::Everything);
+                                    })
+                                    .build(&k_rc),
+                                ),
+                        )
                     }
                     MasterVirtualRow::HiddenReadNotice { count } => {
                         let c = &k_rc.c;
@@ -6701,30 +6804,41 @@ fn master_composer_banner(s: &AppState, k: &Kit) -> Option<El> {
     }
 }
 
-/// Whose rows the stream shows: everyone's, the agents', or those of one source of events.
+/// Whose rows the stream shows: everyone's, the agents', automations, or those of one source of
+/// events.
 /// Sticky Hub toolbar sitting above the pinned Action Deck and scrollable stream: source filter
-/// chips (`Everything`, `Agents`, custom sources) on the left, and always-reachable density /
-/// visibility / repo-grouping controls (`1-line read`, `Hide read`, `Clear read`, `Feed | By repo`)
-/// on the right so they never scroll off the top of the viewport.
+/// chips (`Everything`, `Agents`, `Automations`, custom sources) on the left, and always-reachable
+/// density / visibility / repo-grouping controls (`1-line read`, `Hide read`, `Clear read`,
+/// `Feed | By repo`) on the right so they never scroll off the top of the viewport.
 fn hub_from_bar(
     s: &AppState,
+    automations: (usize, bool),
     clearable_read_count: usize,
     clearable_read_ids: Vec<String>,
     has_any_repo_choice: bool,
     content_w: f32,
     k: &Kit,
 ) -> El {
+    let (automation_count, has_automations) = automations;
     let c = &k.c;
     let narrow = content_w < ROW_NARROW_W;
     let current = s.hub_from();
-    let mut choices = vec![
-        ("everything".to_owned(), "Everything".to_owned(), HubFrom::Everything),
-        ("agents".to_owned(), "Agents".to_owned(), HubFrom::Agents),
+    let mut choices: Vec<(String, String, Option<usize>, HubFrom)> = vec![
+        ("everything".to_owned(), "Everything".to_owned(), None, HubFrom::Everything),
+        ("agents".to_owned(), "Agents".to_owned(), None, HubFrom::Agents),
     ];
+    if has_automations || current == HubFrom::Automations {
+        choices.push((
+            "automations".to_owned(),
+            "Automations".to_owned(),
+            (automation_count > 0).then_some(automation_count),
+            HubFrom::Automations,
+        ));
+    }
     choices.extend(s.hub_sources().into_iter().map(|(source, _)| {
-        (format!("source/{source}"), source_label(&source), HubFrom::Source(source))
+        (format!("source/{source}"), source_label(&source), None, HubFrom::Source(source))
     }));
-    let chips = choices.into_iter().map(|(name, label, from)| {
+    let chips = choices.into_iter().map(|(name, label, count, from)| {
         let is_on = from == current;
         row()
             .key(format!("hub-from-item/{name}"))
@@ -6734,6 +6848,7 @@ fn hub_from_bar(
             .label(format!("Show {label}"))
             .h(22.0)
             .px(8.0)
+            .gap(4.0)
             .radius(11.0)
             .center()
             .shrink_by(0.0)
@@ -6747,6 +6862,12 @@ fn hub_from_bar(
                     .color(if is_on { c.text_strong } else { c.text_muted })
                     .nowrap(),
             )
+            .children(count.map(|n| {
+                text(n.to_string())
+                    .font(k.ty.small.mono())
+                    .color(if is_on { c.text_muted } else { c.text_faint })
+                    .nowrap()
+            }))
     });
 
     let compact_read = s.hub_compact_read_rows();
@@ -7441,6 +7562,7 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         .filter(|sl| matches!(sl, NeedsYouSlot::Live(_)))
         .count()
         + events.len();
+    let (automation_count, has_automations) = AppState::hub_automation_counts_in(&proj);
     let (clearable_read_count, clearable_read_ids) = collect_clearable_read(s, &proj);
     let has_any_repo_choice = proj.bands.iter().any(|b| b.distinct_repo_count >= 2);
     let stream_rows = build_master_virtual_rows_from(s, &proj);
@@ -7494,6 +7616,7 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         .children(github_setup_banner(s, k))
         .child(hub_from_bar(
             s,
+            (automation_count, has_automations),
             clearable_read_count,
             clearable_read_ids,
             has_any_repo_choice,
@@ -7861,6 +7984,7 @@ mod tests {
                 happened_ms: 1_798_607_500_000,
                 merged_pr: Some(("acme/market-svc".to_owned(), 4072)),
                 custom_event: None,
+                is_automation: false,
             }];
             col()
                 .w_full()

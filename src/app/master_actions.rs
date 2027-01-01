@@ -678,7 +678,9 @@ impl AppState {
         self.master_feed.stream_hover_frozen = false;
         self.master_feed.frozen_row_order.clear();
         self.master_feed.composer_mode = MasterComposerMode::Master;
-        if !open_after && matches!(self.master_feed.from, HubFrom::Source(_)) {
+        if !open_after
+            && matches!(self.master_feed.from, HubFrom::Source(_) | HubFrom::Automations)
+        {
             self.master_feed.from = HubFrom::Everything;
         }
         self.master_feed.bump();
