@@ -807,6 +807,13 @@ pub const SCENES: &[SceneEntry] = &[
         preview_workspace(s, true);
         s.switch_tab(WorkspaceTab::Master);
     }),
+    ("master-mention-picker", |s| {
+        preview_workspace(s, true);
+        s.sidebar.set_open(false);
+        s.switch_tab(WorkspaceTab::Master);
+        s.master.input = crate::composer_md::new_edit("run @");
+        s.master.mention_open = true;
+    }),
     ("master-new-work", |s| {
         preview_workspace(s, true);
         s.switch_tab(WorkspaceTab::Master);

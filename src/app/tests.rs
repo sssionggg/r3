@@ -10734,12 +10734,12 @@ fn sticky_prompt_preserves_bullet_lines_and_toggles_inline_expand() {
         rt.frame(i as f64 / 60.0);
     }
 
-    // Collapsed shows lines 1 & 2 preserved separately + "+2 lines" expand chip + jump button.
+    // Collapsed preserves line breaks, clamps to 2 visual lines, and shows "More" + jump button.
     let collapsed_rect = rect_of(&rt, "timeline-sticky-prompt").expect("sticky prompt visible");
     assert!(rt.find("timeline-sticky-prompt-expand").is_some());
     assert!(rt.find("timeline-sticky-prompt-jump").is_some());
     assert!(rt.find("timeline-sticky-prompt-expanded").is_none());
-    let texts_in_rect = |rt: &Runtime<AppState>, box_r: (f32, f32, f32, f32)| -> Vec<String> {
+    let elems_in_rect = |rt: &Runtime<AppState>, box_r: (f32, f32, f32, f32)| -> Vec<_> {
         rt.elements()
             .into_iter()
             .filter(|e| {
@@ -10748,19 +10748,40 @@ fn sticky_prompt_preserves_bullet_lines_and_toggles_inline_expand() {
                     && e.rect[0] + e.rect[2] <= box_r.0 + box_r.2 + 1.0
                     && e.rect[1] + e.rect[3] <= box_r.1 + box_r.3 + 1.0
             })
-            .filter_map(|e| e.text)
             .collect()
     };
-    let shown_texts = texts_in_rect(&rt, collapsed_rect);
-    assert!(shown_texts.iter().any(|t| t == "- implement the fix above as a PR"));
-    assert!(shown_texts.iter().any(|t| t == "- if a swap has no token mint, add a fallback"));
-    assert!(shown_texts.iter().any(|t| t == "+2 lines"));
+    let collapsed_els = elems_in_rect(&rt, collapsed_rect);
+    let collapsed_prompt_el = collapsed_els
+        .iter()
+        .find(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("- implement the fix above as a PR"))
+        })
+        .expect("collapsed sticky prompt text present");
     assert!(
-        !shown_texts.iter().any(|t| t.contains("verify release build")),
-        "lines 3-4 stay collapsed inside sticky prompt until expanded: {shown_texts:?}"
+        collapsed_prompt_el
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("- implement the fix above as a PR\n- if a swap has no token mint, add a fallback")),
+        "bullet line breaks stay preserved in collapsed preview: {:?}",
+        collapsed_prompt_el.text
+    );
+    assert!(
+        collapsed_prompt_el.text_cut,
+        "4-line bullet prompt must clamp at 2 visual lines when collapsed"
+    );
+    let collapsed_text_h = collapsed_prompt_el.text_size.expect("laid-out text size")[1];
+    assert!(
+        collapsed_text_h > 26.0 && collapsed_text_h <= 42.0,
+        "collapsed sticky prompt text must measure 2 visual lines, got {collapsed_text_h}"
+    );
+    assert!(
+        collapsed_els.iter().any(|e| e.text.as_deref() == Some("More")),
+        "collapsed overflowing sticky prompt must show More button"
     );
 
-    // Clicking "+2 lines" expands inline without scrolling away from the current response.
+    // Clicking "More" expands inline without scrolling away from the current response.
     rt.click("timeline-sticky-prompt-expand");
     for i in 8..14 {
         rt.frame(i as f64 / 60.0);
@@ -10768,10 +10789,13 @@ fn sticky_prompt_preserves_bullet_lines_and_toggles_inline_expand() {
     let expanded_rect = rect_of(&rt, "timeline-sticky-prompt").expect("sticky prompt stays visible");
     assert!(rt.find("timeline-sticky-prompt-expanded").is_some());
     assert!(
-        expanded_rect.3 > collapsed_rect.3 + 20.0,
-        "expanding must reveal all lines inline ({expanded_rect:?} vs {collapsed_rect:?})"
+        expanded_rect.3 > collapsed_rect.3 + 20.0 && expanded_rect.3 < 150.0,
+        "expanding must size naturally to all 4 lines inline ({expanded_rect:?} vs {collapsed_rect:?})"
     );
-    let expanded_texts = texts_in_rect(&rt, expanded_rect);
+    let expanded_texts: Vec<String> = elems_in_rect(&rt, expanded_rect)
+        .into_iter()
+        .filter_map(|e| e.text)
+        .collect();
     assert!(expanded_texts.iter().any(|t| t.contains("add regression unit tests")));
     assert!(expanded_texts.iter().any(|t| t.contains("verify release build")));
     assert!(expanded_texts.iter().any(|t| t == "Less"));
@@ -10791,6 +10815,169 @@ fn sticky_prompt_preserves_bullet_lines_and_toggles_inline_expand() {
     }
     assert!(rt.state.visible_user_prompts.contains("u-sticky-bullets"));
     assert!(rt.find("timeline-sticky-prompt").is_none());
+}
+
+#[test]
+fn sticky_prompt_wraps_two_lines_by_default_before_showing_more() {
+    let make_rt = |prompt: &str| {
+        let mut state = AppState::new_with_fixtures();
+        let tid = "thr-ws-backpressure".to_owned();
+        state.select_thread(tid.clone());
+        let long_reply = (0..60)
+            .map(|i| format!("Paragraph {i}: long response pushing the user prompt off-screen."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        state.timelines.insert(
+            tid,
+            vec![
+                user_msg("u-sticky-wrap", prompt),
+                assistant_msg("a-sticky-wrap", &long_reply),
+            ],
+        );
+        let mut rt = Runtime::new(state, view, (1280.0, 680.0), Env::new(true, 1.0));
+        rt.on_key = Some(handle_key);
+        for i in 0..8 {
+            rt.frame(i as f64 / 60.0);
+        }
+        rt
+    };
+
+    let sticky_text = |rt: &Runtime<AppState>, needle: &str| {
+        let bar = rect_of(rt, "timeline-sticky-prompt").expect("sticky prompt visible");
+        let el = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.rect[0] >= bar.0 - 1.0
+                    && e.rect[1] >= bar.1 - 1.0
+                    && e.rect[0] + e.rect[2] <= bar.0 + bar.2 + 1.0
+                    && e.rect[1] + e.rect[3] <= bar.1 + bar.3 + 1.0
+                    && e.text.as_deref().is_some_and(|t| t.contains(needle))
+            })
+            .expect("sticky prompt text element");
+        (bar, el)
+    };
+
+    // 1. A single paragraph that wraps onto 2 lines shows all 2 lines with no truncation and no More chip.
+    let two_line_prompt = "what do you think makes the most sense? i want to keep the automation still and refresh the onboarding flow cleanly for existing users.";
+    let rt_two = make_rt(two_line_prompt);
+    let (two_bar, two_el) = sticky_text(&rt_two, "what do you think makes the most sense?");
+    let two_h = two_el.text_size.expect("two-line text size")[1];
+    assert!(
+        two_h > 26.0 && two_h <= 42.0,
+        "2-line single-paragraph prompt must wrap across 2 visual lines, got height {two_h} (bar {two_bar:?})"
+    );
+    assert!(
+        !two_el.text_cut,
+        "2-line prompt fitting completely must not elide"
+    );
+    assert!(
+        rt_two.find("timeline-sticky-prompt-expand").is_none(),
+        "2-line prompt fitting completely must not show More button"
+    );
+
+    // 2. A longer single paragraph wraps across 2 lines first, then elides with a More toggle that expands inline.
+    let long_prompt = "what do you think makes the most sense? i want to keep the automation still and refresh the onboarding flow so existing users never get stuck when their session expires, and also verify the retry and fallback paths before we cut the next release build.";
+    let mut rt_long = make_rt(long_prompt);
+    let (long_bar, long_el) = sticky_text(&rt_long, "what do you think makes the most sense?");
+    let long_h = long_el.text_size.expect("clamped text size")[1];
+    assert!(
+        long_h > 26.0 && long_h <= 42.0,
+        "overflowing single-paragraph prompt must show 2 visual lines before eliding, got height {long_h} (bar {long_bar:?})"
+    );
+    assert!(long_el.text_cut, "3+-line paragraph must elide at 2 lines");
+    assert!(
+        rt_long.find("timeline-sticky-prompt-expand").is_some(),
+        "3+-line paragraph must show More button"
+    );
+    assert!(
+        rt_long
+            .elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("More")),
+        "expand button label must say More"
+    );
+
+    rt_long.click("timeline-sticky-prompt-expand");
+    for i in 8..14 {
+        rt_long.frame(i as f64 / 60.0);
+    }
+    let (exp_bar, exp_el) = sticky_text(&rt_long, "what do you think makes the most sense?");
+    assert!(rt_long.find("timeline-sticky-prompt-expanded").is_some());
+    assert!(
+        exp_bar.3 > long_bar.3 + 10.0,
+        "expanding must reveal the hidden wrapped line(s): {exp_bar:?} vs {long_bar:?}"
+    );
+    assert!(!exp_el.text_cut, "expanded prompt text must not be elided");
+    assert!(
+        rt_long
+            .elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("Less")),
+        "expanded button label must say Less"
+    );
+
+    // 3. Sweep prompt lengths across 1x/2x scale (and with an attachment badge) so More matches real 2-line elision.
+    let base_words = "what do you think makes the most sense for keeping the automation active while refreshing onboarding ";
+    for scale in [1.0, 2.0] {
+        for word_count in [6, 12, 16, 20, 24, 28, 34, 42] {
+            let prompt = base_words
+                .split_whitespace()
+                .cycle()
+                .take(word_count)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut state = AppState::new_with_fixtures();
+            let tid = "thr-ws-backpressure".to_owned();
+            state.select_thread(tid.clone());
+            let long_reply = (0..60)
+                .map(|i| format!("Paragraph {i}: long response pushing the user prompt off-screen."))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut msg = user_msg("u-sticky-sweep", &prompt);
+            if word_count == 24
+                && let TimelineItem::UserMessage { attachments, .. } = &mut msg
+            {
+                attachments.push(crate::protocol::ChatAttachmentSummary {
+                    kind: "image".to_owned(),
+                    id: "att-1".to_owned(),
+                    name: "screenshot-1.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    size_bytes: 1024,
+                });
+            }
+            state
+                .timelines
+                .insert(tid, vec![msg, assistant_msg("a-sticky-sweep", &long_reply)]);
+            let mut rt = Runtime::new(state, view, (1280.0, 680.0), Env::new(true, scale));
+            for i in 0..8 {
+                rt.frame(i as f64 / 60.0);
+            }
+            let (_, el) = sticky_text(&rt, "what do you think");
+            let has_more = rt.find("timeline-sticky-prompt-expand").is_some();
+            assert_eq!(
+                has_more, el.text_cut,
+                "More chip must match actual 2-line elision at scale={scale} for {word_count} words ({} chars)",
+                prompt.len()
+            );
+        }
+    }
+
+    // 4. Very tall expanded prompt caps height at the scrollable expanded maximum.
+    let huge_prompt = (0..30)
+        .map(|i| format!("- checklist item {i}: verify every line scrolls inside the expanded card"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut rt_huge = make_rt(&huge_prompt);
+    rt_huge.click("timeline-sticky-prompt-expand");
+    for i in 8..14 {
+        rt_huge.frame(i as f64 / 60.0);
+    }
+    let huge_bar = rect_of(&rt_huge, "timeline-sticky-prompt").expect("expanded sticky prompt");
+    assert!(
+        huge_bar.3 <= 250.0 && huge_bar.3 >= 210.0,
+        "very long expanded sticky prompt must cap height and scroll: {huge_bar:?}"
+    );
 }
 
 #[test]

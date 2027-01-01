@@ -18,8 +18,8 @@ use crate::app::{
     AppState, ComposerMenuItem, ComposerTrigger, ComposerTriggerKind, HubRecipient,
     MASTER_ATTACHMENT_TARGET,
     MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W,
-    MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_SCROLL_KEY, MasterComposerMode,
-    MasterMentionCandidate,
+    MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_MENTION_LIST_KEY, MASTER_SCROLL_KEY,
+    MasterComposerMode, MasterMentionCandidate,
 };
 use crate::protocol::single_line_title;
 use crate::ui::composer::{
@@ -356,39 +356,73 @@ fn master_command_menu_popover(
     )
 }
 
-fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
+/// Horizontal bounds and sizing for composer-anchored popovers inside a Master timeline stage.
+#[derive(Clone, Copy)]
+pub(crate) struct MasterPopoverLane {
+    /// Horizontal outer inset matching the composer container's `px(...)`.
+    pub inset_x: f32,
+    /// Optional maximum width when the composer is centered inside a wider stage
+    /// (e.g. Hub's `STREAM_MAX_W`).
+    pub max_w: Option<f32>,
+    /// Available composer width in points, used for responsive metadata widths and compact hints.
+    pub composer_w: f32,
+    /// Maximum scrollable list height for the `@` reference picker.
+    pub mention_max_h: f32,
+}
+
+fn mention_popover(s: &AppState, compact: bool, max_list_h: f32, k: &Kit) -> Option<El> {
     if !s.master.mention_open {
         return None;
     }
     let c = &k.c;
     let candidates = s.master_mention_items();
     let selected = s.master.mention_selected.min(candidates.len().saturating_sub(1));
+    let meta_max_w = if compact { 96.0 } else { 180.0 };
+    let env_max_w = if compact { 110.0 } else { 180.0 };
 
-    let mut list = col()
-        .key("master-mention-popover")
+    let header = row()
         .w_full()
-        .px(6.0)
+        .px(10.0)
         .py(6.0)
-        .gap(2.0)
-        .radius(k.radius.md)
-        .fill(c.surface_float)
-        .border(1.0, c.border_base)
-        .on_press(|_: &mut AppState| {})
+        .gap(6.0)
+        .center_y()
         .child(
             text("Reference a project or thread (@)")
-                .px(6.0)
-                .py(2.0)
+                .shrink()
+                .min_w(0.0)
                 .font(k.ty.small_medium)
-                .color(c.text_faint),
-        );
+                .color(c.text_muted)
+                .truncate(),
+        )
+        .child(el().grow(1.0))
+        .children((!compact).then(|| {
+            text("↑↓ · ↵ · Esc")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .nowrap()
+        }));
+
+    let mut list = col()
+        .key(MASTER_MENTION_LIST_KEY)
+        .w_full()
+        .max_h(max_list_h)
+        .min_h(0.0)
+        .shrink()
+        .px(6.0)
+        .py(5.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(SCROLL_FADE);
 
     if candidates.is_empty() {
         list = list.child(
-            text("No matching projects or threads")
-                .px(6.0)
-                .py(6.0)
-                .font(k.ty.small)
-                .color(c.text_muted),
+            row().w_full().px(8.0).py(10.0).child(
+                text("No matching projects or threads")
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            ),
         );
     } else {
         let has_projects = candidates
@@ -411,14 +445,14 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
             .iter()
             .any(|cnd| matches!(cnd, MasterMentionCandidate::Thread { snoozed: true, .. }));
 
-        let section_div = |key_suffix: &str, lbl: &str| {
+        let section_div = |key_suffix: &str, lbl: &str, first: bool| {
             row()
                 .key(format!("master-mention-section-div/{key_suffix}"))
                 .w_full()
                 .px(6.0)
-                .pt(4.0)
+                .pt(if first { 2.0 } else { 6.0 })
                 .pb(2.0)
-                .gap(6.0)
+                .gap(8.0)
                 .center_y()
                 .child(
                     text(lbl)
@@ -427,19 +461,22 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                         .nowrap(),
                 )
                 .child(
-                    h_hairline(k)
-                        .key(format!("master-mention-section-line-div/{key_suffix}"))
-                        .grow(1.0),
+                    el().key(format!("master-mention-section-line-div/{key_suffix}"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h(1.0)
+                        .fill(c.border_weak),
                 )
         };
 
         let mut inserted_projects_hdr = false;
         let mut inserted_threads_hdr = false;
         let mut inserted_settled_div = false;
-        let mut rows = col().w_full().gap(2.0);
 
         for (idx, item) in candidates.into_iter().enumerate() {
             let active = idx == selected;
+            let pill_fill = if active { c.layer_03 } else { c.layer_02 };
             match item {
                 MasterMentionCandidate::Project {
                     ref env_id,
@@ -449,7 +486,7 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                 } => {
                     if has_threads && !inserted_projects_hdr {
                         inserted_projects_hdr = true;
-                        rows = rows.child(section_div("projects", "Projects"));
+                        list = list.child(section_div("projects", "Projects", true));
                     }
                     let pick_item = item.clone();
                     let row_el = row()
@@ -463,6 +500,7 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                         .radius(6.0)
                         .center_y()
                         .cursor(Cursor::Pointer)
+                        .a11y_selected(active)
                         .fill(if active {
                             neutral_selection_fill(k)
                         } else {
@@ -490,21 +528,23 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                                 .radius(4.0)
                                 .center()
                                 .shrink_by(0.0)
-                                .fill(c.layer_02)
+                                .fill(pill_fill)
                                 .child(
                                     text(elbl.clone())
+                                        .max_w(env_max_w)
                                         .font(k.ty.small)
                                         .color(c.text_faint)
-                                        .nowrap(),
+                                        .truncate(),
                                 )
                         }))
                         .child(
                             text("Project")
+                                .shrink_by(0.0)
                                 .font(k.ty.small)
                                 .color(c.text_faint)
                                 .nowrap(),
                         );
-                    rows = rows.child(row_el);
+                    list = list.child(row_el);
                 }
                 MasterMentionCandidate::Thread {
                     ref thread_id,
@@ -518,7 +558,11 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                 } => {
                     if has_projects && !inserted_threads_hdr {
                         inserted_threads_hdr = true;
-                        rows = rows.child(section_div("threads", "Threads"));
+                        list = list.child(section_div(
+                            "threads",
+                            "Threads",
+                            !inserted_projects_hdr,
+                        ));
                     }
                     let inactive = settled || snoozed;
                     if has_active_thread && inactive && !inserted_settled_div {
@@ -528,7 +572,11 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                         } else {
                             "Settled"
                         };
-                        rows = rows.child(section_div("settled", section_lbl));
+                        list = list.child(section_div(
+                            "settled",
+                            section_lbl,
+                            !inserted_projects_hdr && !inserted_threads_hdr && idx == 0,
+                        ));
                     }
 
                     let tid = thread_id.clone();
@@ -561,6 +609,7 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                         .radius(6.0)
                         .center_y()
                         .cursor(Cursor::Pointer)
+                        .a11y_selected(active)
                         .fill(if active {
                             neutral_selection_fill(k)
                         } else {
@@ -592,26 +641,35 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                                 .radius(4.0)
                                 .center()
                                 .shrink_by(0.0)
-                                .fill(c.layer_02)
+                                .fill(pill_fill)
                                 .child(text(lbl).font(k.ty.small).color(c.text_faint).nowrap())
                         }))
                         .child(
                             text(project_title.clone())
-                                .max_w(90.0)
+                                .max_w(meta_max_w)
                                 .font(k.ty.small)
                                 .color(c.text_faint)
                                 .truncate(),
                         );
-                    rows = rows.child(row_el);
+                    list = list.child(row_el);
                 }
             }
         }
-        list = list.child(
-            rows.max_h(280.0)
-                .scroll(ScrollSpec { stick_bottom: false }),
-        );
     }
-    Some(elevate_floating(list, k).on_any_press(
+
+    let menu = col()
+        .key("master-mention-popover")
+        .w_full()
+        .radius(k.radius.md)
+        .fill(c.surface_float)
+        .border(1.0, c.border_base)
+        .clip_rounded(k.radius.md)
+        .on_press(|_: &mut AppState| {})
+        .child(header)
+        .child(h_rule(k))
+        .child(list);
+
+    Some(elevate_floating(menu, k).on_any_press(
         |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
             if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
                 && !tx.is_hovered("master-mention-trigger")
@@ -1484,6 +1542,7 @@ pub(crate) fn master_timeline_stage(
     feed_w: f32,
     scroll_key: String,
     include_model_picker: bool,
+    popover_lane: MasterPopoverLane,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -1565,7 +1624,14 @@ pub(crate) fn master_timeline_stage(
         .min_h(0.0)
         .child(scroll_area);
 
-    attach_master_stage_popovers(stage, s, Some(scroll_key_jump), include_model_picker, k)
+    attach_master_stage_popovers(
+        stage,
+        s,
+        Some(scroll_key_jump),
+        include_model_picker,
+        popover_lane,
+        k,
+    )
 }
 
 /// Pins Master's floating popovers (switch menu, scroll-to-bottom jump, model picker, `@` mention
@@ -1577,10 +1643,23 @@ pub(crate) fn attach_master_stage_popovers(
     // mounts `hub-scroll-newest` inside its own scroll container.
     chat_scroll_key: Option<String>,
     include_model_picker: bool,
+    lane: MasterPopoverLane,
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let by_composer = |inset: f32| col().pin(Some(inset), None, Some(inset), Some(6.0));
+    let by_composer = |align_end: bool, child: El| {
+        let mut inner = col().w_full();
+        if let Some(max_w) = lane.max_w {
+            inner = inner.max_w(max_w);
+        }
+        if align_end {
+            inner = inner.items_end();
+        }
+        col()
+            .pin(Some(lane.inset_x), None, Some(lane.inset_x), Some(6.0))
+            .items_center()
+            .child(inner.child(child))
+    };
     if let Some(switch_menu) = switch_thread_popover(s, k) {
         stage = stage.child(
             col()
@@ -1618,20 +1697,22 @@ pub(crate) fn attach_master_stage_popovers(
 
     let picker_target = s.master_model_picker_key();
     if include_model_picker && s.side_chat_model_picker_thread.as_deref() == Some(picker_target) {
-        stage = stage.child(
-            by_composer(8.0)
-                .items_end()
-                .child(side_chat_model_picker_popover(s, picker_target, k)),
-        );
+        stage = stage.child(by_composer(
+            true,
+            side_chat_model_picker_popover(s, picker_target, k),
+        ));
     }
 
-    if let Some(mentions) = mention_popover(s, k) {
-        stage = stage.child(by_composer(10.0).child(mentions));
+    let compact = lane.composer_w < 460.0;
+    if let Some(mentions) = mention_popover(s, compact, lane.mention_max_h, k) {
+        stage = stage.child(by_composer(false, mentions));
     } else if !s.is_master_model_picker_open()
         && let Some((trigger, items)) = s.master_menu_items()
     {
-        stage = stage
-            .child(by_composer(10.0).child(master_command_menu_popover(s, &trigger, &items, k)));
+        stage = stage.child(by_composer(
+            false,
+            master_command_menu_popover(s, &trigger, &items, k),
+        ));
     }
 
     stage
@@ -1862,7 +1943,20 @@ pub fn mount_master_chatbox(
         .child(minimize_btn);
 
     let feed_w = (width - 28.0).max(200.0).floor();
-    let stage = master_timeline_stage(s, feed_w, MASTER_SCROLL_KEY.to_owned(), false, k);
+    let composer_w = (width - 20.0).max(260.0);
+    let stage = master_timeline_stage(
+        s,
+        feed_w,
+        MASTER_SCROLL_KEY.to_owned(),
+        false,
+        MasterPopoverLane {
+            inset_x: 10.0,
+            max_w: None,
+            composer_w,
+            mention_max_h: (height - 210.0).clamp(110.0, 280.0),
+        },
+        k,
+    );
 
     let composer = col()
         .w_full()
@@ -1870,7 +1964,7 @@ pub fn mount_master_chatbox(
         .pt(6.0)
         .pb(10.0)
         .shrink_by(0.0)
-        .child(master_composer_area(s, MASTER_INPUT_KEY, (width - 20.0).max(260.0), false, k));
+        .child(master_composer_area(s, MASTER_INPUT_KEY, composer_w, false, k));
 
     let border_col = if is_dark(k) {
         c.bg_accent.alpha(0.36)
