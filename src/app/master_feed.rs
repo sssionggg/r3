@@ -308,6 +308,13 @@ pub enum HubFrom {
     Source(String),
 }
 
+/// The Hub item currently targeted by `⇧⌘U` and the Command Palette's Mark unread/read action.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HubUnreadTarget {
+    Thread { env_id: String, thread_id: String },
+    CustomEvent { event_id: String },
+}
+
 /// One stacked Slide-Over Sheet pulled in from the right on top of Master Control Center.
 /// Each thread sheet owns its own direct reply input so replying to a stacked thread never
 /// collides with Master's composer underneath.
@@ -1059,6 +1066,8 @@ pub struct MasterFeedState {
     pub working_popover_open: bool,
     /// Open native snooze preset menu anchored to a Hub row or sheet `(env_id, thread_id)`.
     pub snooze_menu_target: Option<(String, String)>,
+    /// Open native right-click context menu anchored to a Hub feed item `(env_id, item_id)`.
+    pub context_menu_target: Option<(String, String)>,
     /// Open multi-PR picker popover anchored to a clicked multi-PR pill on an HQ row.
     pub pr_picker: Option<HqPrPickerState>,
     /// Expanded unified receipt drawers keyed by stable band ID (`"pre"`, `"tail"`, or turn ID).
@@ -1158,6 +1167,7 @@ impl Default for MasterFeedState {
             new_work: MasterNewWorkPopupState::default(),
             working_popover_open: false,
             snooze_menu_target: None,
+            context_menu_target: None,
             pr_picker: None,
             expanded_receipt_bands: HashSet::new(),
             expanded_turns: HashSet::new(),
@@ -1476,6 +1486,7 @@ impl MasterFeedState {
         self.last_compaction_count = 0;
         self.sheet_stack.clear();
         self.snooze_menu_target = None;
+        self.context_menu_target = None;
         self.sheet_pr_cache.clear();
         self.composer_mode = MasterComposerMode::Master;
         self.new_work = MasterNewWorkPopupState::default();
@@ -1526,6 +1537,13 @@ impl MasterFeedState {
             .is_some_and(|(e, _)| e == &env)
         {
             self.snooze_menu_target = None;
+        }
+        if self
+            .context_menu_target
+            .as_ref()
+            .is_some_and(|(e, _)| e == &env)
+        {
+            self.context_menu_target = None;
         }
         self.sheet_stack.retain(|layer| {
             !matches!(
@@ -4267,7 +4285,15 @@ impl AppState {
             };
             !has_visit
         } else if let Some(other) = self.other_servers.get(&env) {
-            if self.is_unseen_elsewhere(other, thr) {
+            if self.is_unseen_elsewhere(other, thr)
+                || (!thr.is_working_or_waiting()
+                    && !thr.is_archived()
+                    && !other.live.draft_threads.contains(&thr.id)
+                    && super::read_state::result_completed_ms(thr).is_some()
+                    && ((other.tracks_visits() && super::read_state::is_marked_unread(thr))
+                        || (!other.tracks_visits()
+                            && other.live.thread_completed_unseen.contains(&thr.id))))
+            {
                 return true;
             }
             let has_visit = if other.tracks_visits() {
@@ -5671,6 +5697,7 @@ impl AppState {
         self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         self.master_feed.close_pr_picker();
 
         let existing_layers = std::mem::take(&mut self.master_feed.sheet_stack);
@@ -5883,6 +5910,7 @@ impl AppState {
         self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         self.master_feed.close_pr_picker();
 
         if let Some(pos) = self
@@ -6096,7 +6124,7 @@ impl AppState {
     }
 
     /// Whoever opens a thread has seen the news that its row carried.
-    fn mark_folded_hub_events_read(&mut self, env_id: &str, thread_id: &str) {
+    pub(super) fn mark_folded_hub_events_read(&mut self, env_id: &str, thread_id: &str) {
         for id in self.folded_hub_event_ids(env_id, thread_id) {
             self.mark_custom_hub_event_read(&id);
         }
@@ -6388,6 +6416,7 @@ impl AppState {
         self.master_feed.focused_row_key = None;
         self.master_feed.working_popover_open = false;
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         self.master_feed.close_pr_picker();
         self.master.switch_menu_open = false;
         self.master.mention_open = false;
@@ -7518,9 +7547,10 @@ impl AppState {
     }
 
     /// Handles keyboard triage on HQ both when a Slide-Over Sheet is open (`j`/`k`/`[`/`]` step
-    /// sheets, `r` focuses reply, `e` Settle & Next, `Enter` opens full-screen) AND directly on
-    /// the base HQ stream (`j`/`k`/`Down`/`Up` move focus across projected rows, `Enter` peeks,
-    /// `r` replies, `a` asks HQ, `e` settles, `x` hides from HQ, `z` undoes Clear read).
+    /// sheets, `r` focuses reply, `u` toggles unread/read, `e` Settle & Next, `s` Snooze, `Enter`
+    /// opens full-screen) AND directly on the base HQ stream (`j`/`k`/`Down`/`Up` move focus
+    /// across projected rows, `Enter` peeks, `r` replies, `a` asks HQ, `u` toggles unread/read,
+    /// `e` settles, `s` snoozes, `x` hides from HQ, `z` undoes Clear read).
     pub fn handle_master_triage_key(&mut self, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         if !self.is_master_page_active()
             || self.is_any_text_input_focused()
@@ -7530,6 +7560,7 @@ impl AppState {
             || self.master_feed.to_menu_open
             || self.nav_server_menu_open
             || self.master_feed.snooze_menu_target.is_some()
+            || self.master_feed.context_menu_target.is_some()
             || self.master_feed.pr_picker.is_some()
             || self.master.switch_menu_open
             || self.is_master_model_picker_open()
@@ -7566,6 +7597,23 @@ impl AppState {
                                 top.reply_input.focused = true;
                             }
                             tx.focus_when_shown("master-sheet-reply-input", false);
+                        }
+                        return true;
+                    }
+                    false
+                }
+                rune::Key::Text(ref ch) if !ev.mods.shift && ch == "u" => {
+                    if let Some((env, tid)) = top_pair {
+                        if !tx.key_repeat() {
+                            return self.toggle_hub_thread_unread(&env, &tid);
+                        }
+                        return true;
+                    }
+                    if let Some(MasterSheetKind::CustomEvent { event_id }) =
+                        self.master_feed.sheet_stack.last().map(|layer| layer.kind.clone())
+                    {
+                        if !tx.key_repeat() {
+                            return self.toggle_custom_hub_event_unread(&event_id);
                         }
                         return true;
                     }
@@ -7702,6 +7750,19 @@ impl AppState {
                             .unwrap_or_else(|| "Thread".to_owned());
                         self.ask_master_about_thread(&env, &tid, title);
                         self.apply_pending_layout_effects(tx);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "u" => {
+                if let Some((env, tid)) = focused_pair {
+                    if !tx.key_repeat() {
+                        if env == CUSTOM_EVENT_ROW_ENV {
+                            return self.toggle_custom_hub_event_unread(&tid);
+                        }
+                        return self.toggle_hub_thread_unread(&env, &tid);
                     }
                     true
                 } else {
@@ -8547,6 +8608,154 @@ impl AppState {
         {
             ev.read = true;
             self.master_feed.mark_custom_dirty();
+        }
+    }
+
+    pub fn can_toggle_custom_hub_event_unread(&self, ev: &HubCustomEvent) -> bool {
+        ev.is_active() && !ev.is_receipt()
+    }
+
+    pub fn mark_custom_hub_event_unread(&mut self, event_id: &str) -> bool {
+        let Some(ev) = self
+            .master_feed
+            .custom_events
+            .iter_mut()
+            .find(|e| e.id == event_id)
+            .filter(|e| e.is_active() && !e.is_receipt())
+        else {
+            return false;
+        };
+        if !ev.read {
+            return false;
+        }
+        ev.read = false;
+        self.master_feed.mark_custom_dirty();
+        self.sync_dock_badge();
+        self.set_notice_banner("Marked event unread");
+        true
+    }
+
+    pub fn toggle_custom_hub_event_unread(&mut self, event_id: &str) -> bool {
+        let Some(is_read) = self
+            .master_feed
+            .custom_events
+            .iter()
+            .find(|e| e.id == event_id)
+            .filter(|e| e.is_active() && !e.is_receipt())
+            .map(|e| e.read)
+        else {
+            return false;
+        };
+        if is_read {
+            self.mark_custom_hub_event_unread(event_id)
+        } else {
+            self.mark_custom_hub_event_read(event_id);
+            self.sync_dock_badge();
+            self.set_notice_banner("Marked event read");
+            true
+        }
+    }
+
+    /// The Hub feed item or open sheet currently targeted by `⇧⌘U` and Command Palette's
+    /// Mark unread/read command while on Hub.
+    pub fn hub_unread_target(&self) -> Option<HubUnreadTarget> {
+        if !self.is_master_page_active() {
+            return None;
+        }
+        if let Some(top) = self.master_feed.sheet_stack.last() {
+            return match &top.kind {
+                MasterSheetKind::Thread {
+                    env_id, thread_id, ..
+                } => Some(HubUnreadTarget::Thread {
+                    env_id: norm_env_id(env_id),
+                    thread_id: thread_id.clone(),
+                }),
+                MasterSheetKind::CustomEvent { event_id } => Some(HubUnreadTarget::CustomEvent {
+                    event_id: event_id.clone(),
+                }),
+                MasterSheetKind::PullRequest { .. } | MasterSheetKind::Recap => None,
+            };
+        }
+        let target_pair = |env: &str, id: &str| -> Option<HubUnreadTarget> {
+            if env == CUSTOM_EVENT_ROW_ENV {
+                self.custom_hub_event(id)
+                    .filter(|ev| self.can_toggle_custom_hub_event_unread(ev))
+                    .map(|_| HubUnreadTarget::CustomEvent {
+                        event_id: id.to_owned(),
+                    })
+            } else {
+                let norm = norm_env_id(env);
+                self.thread_in_env(&norm, id)
+                    .map(|_| HubUnreadTarget::Thread {
+                        env_id: norm,
+                        thread_id: id.to_owned(),
+                    })
+            }
+        };
+        if let Some((ref env, ref id)) = self.master_feed.focused_row_key
+            && let Some(target) = target_pair(env, id)
+        {
+            return Some(target);
+        }
+        if let Some((ref env, ref id)) = self.master_feed.hovered_row_key
+            && let Some(target) = target_pair(env, id)
+        {
+            return Some(target);
+        }
+        None
+    }
+
+    pub fn is_hub_unread_target_unread(&self, target: &HubUnreadTarget) -> bool {
+        match target {
+            HubUnreadTarget::Thread { env_id, thread_id } => self
+                .thread_in_env(env_id, thread_id)
+                .is_some_and(|t| self.is_hub_thread_unread(env_id, t)),
+            HubUnreadTarget::CustomEvent { event_id } => self
+                .custom_hub_event(event_id)
+                .is_some_and(|ev| ev.is_active() && !ev.is_receipt() && !ev.read),
+        }
+    }
+
+    pub fn can_toggle_hub_unread_target(&self, target: &HubUnreadTarget) -> bool {
+        match target {
+            HubUnreadTarget::Thread { env_id, thread_id } => self
+                .thread_in_env(env_id, thread_id)
+                .is_some_and(|t| self.can_toggle_hub_thread_unread(env_id, t)),
+            HubUnreadTarget::CustomEvent { event_id } => self
+                .custom_hub_event(event_id)
+                .is_some_and(|ev| self.can_toggle_custom_hub_event_unread(ev)),
+        }
+    }
+
+    pub fn hub_unread_shortcut_matches_thread(&self, env_id: &str, thread_id: &str) -> bool {
+        let env = norm_env_id(env_id);
+        matches!(
+            self.hub_unread_target(),
+            Some(HubUnreadTarget::Thread {
+                env_id: ref e,
+                thread_id: ref t,
+            }) if e == &env && t == thread_id
+        )
+    }
+
+    pub fn hub_unread_shortcut_matches_custom_event(&self, event_id: &str) -> bool {
+        matches!(
+            self.hub_unread_target(),
+            Some(HubUnreadTarget::CustomEvent { event_id: ref id }) if id == event_id
+        )
+    }
+
+    pub fn toggle_active_hub_unread(&mut self) -> bool {
+        let Some(target) = self.hub_unread_target() else {
+            return false;
+        };
+        match target {
+            HubUnreadTarget::Thread { env_id, thread_id } => {
+                self.toggle_hub_thread_unread(&env_id, &thread_id)
+            }
+            HubUnreadTarget::CustomEvent { event_id } => {
+                self.toggle_custom_hub_event_unread(&event_id)
+            }
         }
     }
 

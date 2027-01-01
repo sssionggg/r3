@@ -953,6 +953,7 @@ impl AppState {
     ) -> bool {
         let env = norm_env_id(env_id);
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         let was_focused = self
             .master_feed
             .focused_row_key
@@ -1002,6 +1003,7 @@ impl AppState {
     pub fn unsnooze_from_master(&mut self, env_id: &str, thread_id: &str) {
         let env = norm_env_id(env_id);
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         if norm_env_id(&self.environment.environment_id) == env {
             self.unsnooze_thread(thread_id);
         } else {
