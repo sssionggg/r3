@@ -1188,8 +1188,8 @@ fn the_composer_is_below_the_stream_and_says_who_gets_the_message() {
     let y = |rt: &Runtime<AppState>, key: &str| rect_of(rt, key).unwrap_or_else(|| panic!("{key}")).1;
     assert!(y(&rt, "hub-band-anchor") <= y(&rt, "hub-from"));
     assert!(y(&rt, "hub-from") < y(&rt, "hub-scroll"));
-    assert!(y(&rt, "hub-scroll") < y(&rt, "hub-quiet"));
-    assert!(y(&rt, "hub-quiet") < y(&rt, "master-home-composer-wrap"));
+    assert!(y(&rt, "hub-scroll") < y(&rt, "master-home-composer-wrap"));
+    assert!(rect_of(&rt, "master-receipt-toggle/tail").is_some());
 
     let label = |rt: &Runtime<AppState>, words: &str| {
         let [x, y, w, h] = info(rt, "hub-to").rect;

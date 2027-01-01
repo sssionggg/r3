@@ -1063,23 +1063,23 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     let mut rt = sized(state, 1050.0, 860.0);
     assert!(rt.find("master-row-peek/env-home/t-f1").is_some());
     assert!(rt.find("master-row-peek/env-home/t-f2").is_some());
-    assert!(rt.find("hub-quiet-toggle").is_some());
+    assert!(rt.find("master-receipt-toggle/tail").is_some());
     assert!(rt.duplicate_keys().is_empty());
 
     // Clicking the unified receipt pill expands the drawer cleanly (no Undo on merged PRs).
-    rt.click("hub-quiet-toggle");
+    rt.click("master-receipt-toggle/tail");
     settle_frames(&mut rt, 2);
-    assert!(rt.state.master_feed.expanded_receipt_bands.contains("quiet"));
+    assert!(rt.state.master_feed.expanded_receipt_bands.contains("tail"));
     assert!(
-        rt.find("master-receipt-undo/quiet/ev-pr-merged").is_none(),
+        rt.find("master-receipt-undo/tail/ev-pr-merged").is_none(),
         "Merged PR receipts must never show an Undo button even when linked to a settled thread"
     );
     assert!(
-        rt.find("master-receipt-open/quiet/ev-pr-merged").is_some(),
+        rt.find("master-receipt-open/tail/ev-pr-merged").is_some(),
         "Merged PR linked to a real thread should offer Open PR instead of Undo"
     );
     assert!(
-        rt.find("master-receipt-open/quiet/ev-pr-merged-remote-dup").is_none(),
+        rt.find("master-receipt-open/tail/ev-pr-merged-remote-dup").is_none(),
         "Same merged PR across multiple servers must deduplicate into one row"
     );
     assert!(rt.duplicate_keys().is_empty());
@@ -4182,9 +4182,9 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     });
 
     let mut rt = sized(state, 1440.0, 900.0);
-    rt.click("hub-quiet-toggle");
+    rt.click("master-receipt-toggle/tail");
     settle_frames(&mut rt, 2);
-    assert!(rt.state.master_feed.expanded_receipt_bands.contains("quiet"));
+    assert!(rt.state.master_feed.expanded_receipt_bands.contains("tail"));
     assert!(rt.duplicate_keys().is_empty());
 
     let rect_of = |rt: &rune::Runtime<AppState>, key: &str| -> [f32; 4] {
@@ -4198,16 +4198,16 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     // Left hit areas and right action buttons must never overlap (zero click-through collision).
     for (left_key, right_key) in [
         (
-            "master-receipt-peek/quiet/ev-pr-4072",
-            "master-receipt-open/quiet/ev-pr-4072",
+            "master-receipt-peek/tail/ev-pr-4072",
+            "master-receipt-open/tail/ev-pr-4072",
         ),
         (
-            "master-receipt-peek/quiet/ev-pr-4039",
-            "master-receipt-open/quiet/ev-pr-4039",
+            "master-receipt-peek/tail/ev-pr-4039",
+            "master-receipt-open/tail/ev-pr-4039",
         ),
         (
-            "master-receipt-peek/quiet/ev-settled-control",
-            "master-receipt-undo/quiet/ev-settled-control",
+            "master-receipt-peek/tail/ev-settled-control",
+            "master-receipt-undo/tail/ev-settled-control",
         ),
     ] {
         let left = rect_of(&rt, left_key);
@@ -4219,7 +4219,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     }
 
     // 1. Clicking the left side of a settled thread row opens/peeks that thread in a Hub Slide-Over Sheet.
-    rt.click("master-receipt-peek/quiet/ev-settled-control");
+    rt.click("master-receipt-peek/tail/ev-settled-control");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(
@@ -4239,7 +4239,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
     // 2. Clicking the left side of a merged PR row linked to a thread peeks the associated thread.
-    rt.click("master-receipt-peek/quiet/ev-pr-4072");
+    rt.click("master-receipt-peek/tail/ev-pr-4072");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(
@@ -4253,7 +4253,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
     // 3. Clicking `Open PR` on the right still opens the PR Slide-Over Sheet (no click-through).
-    rt.click("master-receipt-open/quiet/ev-pr-4072");
+    rt.click("master-receipt-open/tail/ev-pr-4072");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(
@@ -4267,7 +4267,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
     // 4. Clicking `Undo` on the right unsettles the thread without opening a sheet (no click-through).
-    rt.click("master-receipt-undo/quiet/ev-settled-control");
+    rt.click("master-receipt-undo/tail/ev-settled-control");
     settle_frames(&mut rt, 2);
     assert!(
         rt.state
@@ -7610,13 +7610,13 @@ fn hub_custom_events_from_thread_reply_suppress_thread_row_and_upsert_resolve() 
     assert_eq!(proj2.bands[0].custom_events.len(), 1, "#412 updated in place, #418 resolved");
     assert_eq!(proj2.bands[0].custom_events[0].title, "PR #412: CI failed on lint");
     assert_eq!(proj2.bands[0].receipts.len(), 1, "#418 must appear in band receipts");
-    assert!(rt.find("hub-quiet-toggle").is_some());
+    assert!(rt.find("master-receipt-toggle/tail").is_some());
 
     // Expand receipts and click Undo to reopen #418.
-    rt.click("hub-quiet-toggle");
+    rt.click("master-receipt-toggle/tail");
     settle_frames(&mut rt, 2);
-    assert!(rt.find(&format!("master-receipt-undo/quiet/custom:{ev418_id}")).is_some());
-    rt.click(&format!("master-receipt-undo/quiet/custom:{ev418_id}"));
+    assert!(rt.find(&format!("master-receipt-undo/tail/custom:{ev418_id}")).is_some());
+    rt.click(&format!("master-receipt-undo/tail/custom:{ev418_id}"));
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.project_hq_stream().bands[0].custom_events.len(), 2);
 
@@ -8606,45 +8606,152 @@ fn the_stream_can_show_agents_or_one_source() {
 }
 
 #[test]
-fn what_is_done_is_in_the_quiet_strip_at_the_bottom() {
+fn what_is_done_is_in_the_band_header_receipt_drawer() {
     let (mut state, _sent) = hub_with_a_pr_thread();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    let now_ms = state.adjusted_epoch_ms();
+
+    // Add a second project + read thread so `Feed | By repo`, the receipt toggle, and
+    // `Clear 1 read` sit side-by-side in the band header, plus a settled thread to unsettle.
+    state.projects.push(ProjectShell {
+        id: "proj-ops".to_owned(),
+        title: "ops".to_owned(),
+        workspace_root: "/tmp/ops".to_owned(),
+        ..Default::default()
+    });
+    let mut read_thr = test_thread("t-ops-read", "proj-ops", "Rotate staging keys");
+    read_thr.latest_run_completed_at =
+        Some(crate::protocol::iso8601_utc_from_epoch_ms(now_ms - 5_000).into());
+    read_thr.last_visited_at =
+        Some(crate::protocol::iso8601_utc_from_epoch_ms(now_ms - 1_000).into());
+    state.threads.push(read_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-ops-read".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-ops-read".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-ops-read".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 5_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut settled_thr = test_thread("t-settled-done", "proj-ops", "Migrate alerts table");
+    settled_thr.settled_override = Some("settled".into());
+    settled_thr.settled_at =
+        Some(crate::protocol::iso8601_utc_from_epoch_ms(now_ms - 4_000).into());
+    state.threads.push(settled_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-settled-done".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-settled-done".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-settled-done".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 4_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
     let mut rt = sized(
         {
             state.push_hub_custom_events(
                 vec![
-                    hub_event("q:1", "Nightly backup is done", CustomEventLevel::Receipt),
-                    hub_event("n:1", "Disk is almost full", CustomEventLevel::Decide),
+                    CustomEventInput {
+                        source: Some("backups".to_owned()),
+                        ..hub_event("q:1", "Nightly backup is done", CustomEventLevel::Receipt)
+                    },
+                    CustomEventInput {
+                        source: Some("backups".to_owned()),
+                        ..hub_event("n:1", "Disk is almost full", CustomEventLevel::Decide)
+                    },
                 ],
                 None,
             );
             state
         },
-        1000.0,
+        1080.0,
         900.0,
     );
-    assert!(says(&rt, "1 quiet receipt"));
+    assert!(says(&rt, "1 settled · 1 event"));
     assert!(!shows_text(&rt, "Nightly backup is done"), "only the count until it is asked for");
-    let strip = info(&rt, "hub-quiet").rect;
-    let composer = info(&rt, "master-home-composer-wrap").rect;
+    let repo_btn = info(&rt, "master-band-mode-repo").rect;
+    let toggle = info(&rt, "master-receipt-toggle/tail").rect;
+    let clear = info(&rt, "master-clear-read/tail").rect;
     assert!(
-        strip[1] + strip[3] <= composer[1] + 2.0 && strip[1] > 600.0,
-        "quiet strip sits above the bottom composer: strip={strip:?}, composer={composer:?}"
+        repo_btn[0] + repo_btn[2] <= toggle[0] + 1.0 && toggle[0] + toggle[2] <= clear[0] + 1.0,
+        "receipt toggle sits between Feed | By repo and Clear N read: repo={repo_btn:?}, toggle={toggle:?}, clear={clear:?}"
     );
+
+    // At docked width (`420pt`, `feed_w = 388pt`), the band header truncates the label instead
+    // of pushing Feed | By repo, the receipt toggle, or Clear N read outside the stream bounds.
+    rt.state.sidebar.set_open(false);
+    rt.update(|s, _| s.master_peek_thread("env-home".to_owned(), "t-pr".to_owned()));
+    settle_frames(&mut rt, 15);
+    assert!(shows(&rt, "hub-dock-div"));
+    let band_rect = info(&rt, "master-band/tail").rect;
+    let dock_repo = info(&rt, "master-band-mode-repo").rect;
+    let dock_toggle = info(&rt, "master-receipt-toggle/tail").rect;
+    let dock_clear = info(&rt, "master-clear-read/tail").rect;
+    assert!(
+        dock_repo[0] + dock_repo[2] <= dock_toggle[0] + 1.0
+            && dock_toggle[0] + dock_toggle[2] <= dock_clear[0] + 1.0
+            && dock_clear[0] + dock_clear[2] <= band_rect[0] + band_rect[2] + 0.5,
+        "docked band header controls must fit within band bounds: band={band_rect:?}, repo={dock_repo:?}, toggle={dock_toggle:?}, clear={dock_clear:?}"
+    );
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 10);
 
     let alert = event_id(&rt.state, "n:1");
     rt.update(|s, _| s.resolve_custom_hub_event(&alert));
     settle_frames(&mut rt, 20);
-    assert!(says(&rt, "2 quiet receipts"));
+    assert!(says(&rt, "1 settled · 2 events"));
     assert_eq!(rt.state.hub_needs_count(), 0);
 
-    rt.click("hub-quiet-toggle");
+    // Source filtering scopes the band receipts to matching items.
+    rt.click("hub-from-item/agents");
+    settle_frames(&mut rt, 10);
+    assert!(says(&rt, "1 settled"));
+    assert!(!says(&rt, "1 settled · 2 events"));
+    rt.click("hub-from-item/everything");
+    settle_frames(&mut rt, 10);
+    assert!(says(&rt, "1 settled · 2 events"));
+
+    rt.click("master-receipt-toggle/tail");
     settle_frames(&mut rt, 20);
-    assert!(shows(&rt, "hub-quiet-list"));
-    assert!(says(&rt, "Nightly backup is done") && says(&rt, "Disk is almost full"));
+    assert!(shows(&rt, "master-receipt-drawer/tail"));
+    assert!(
+        says(&rt, "Migrate alerts table settled")
+            && says(&rt, "Nightly backup is done")
+            && says(&rt, "Disk is almost full")
+    );
     assert!(rt.duplicate_keys().is_empty());
-    rt.click("hub-quiet-toggle");
+
+    // Clicking Undo unsettles the thread and brings it back into the feed.
+    rt.click("master-receipt-undo/tail/ev-settled-done");
     settle_frames(&mut rt, 20);
-    assert!(!shows(&rt, "hub-quiet-list"));
+    assert!(
+        rt.state
+            .thread_by_id("t-settled-done")
+            .is_some_and(|t| !t.is_settled())
+    );
+    assert!(shows(&rt, "master-row/env-home/t-settled-done"));
+    assert!(says(&rt, "2 events"));
+
+    rt.click("master-receipt-toggle/tail");
+    settle_frames(&mut rt, 20);
+    assert!(!shows(&rt, "master-receipt-drawer/tail"));
 }
 
 #[test]

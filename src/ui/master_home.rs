@@ -5,7 +5,7 @@
 //! Base canvas, from the top:
 //! - Ambient Live Bar, room for panels (`hub-band-anchor`), whose rows to show (`hub-from`),
 //!   `Needs you` (`hub-needs`, only when something does), the chronological virtualized stream
-//!   (oldest at top, newest at bottom), one quiet strip for what is done (`hub-quiet`), and the
+//!   (oldest at top, newest at bottom) with per-band receipts right in the band header, and the
 //!   composer (`master-home-composer-wrap`) anchored at the bottom.
 //!
 //! Stacked Slide-Over Sheet layer:
@@ -84,8 +84,6 @@ fn is_master_sheet_docked(stage_w: f32, sidebar_open: bool) -> bool {
     };
     stage_w >= threshold
 }
-/// The one drawer for everything that is done, in `expanded_receipt_bands`.
-const QUIET: &str = "quiet";
 /// News about a pull request on the row of its thread.
 const FOLD_LINE_H: f32 = 22.0;
 
@@ -102,10 +100,15 @@ enum MasterVirtualRow {
     BandHeader {
         band_id: String,
         label: &'static str,
+        receipts: Vec<HqReceiptItem>,
         read_entry_ids: Vec<String>,
         read_count: usize,
         show_repo_toggle: bool,
         show_undo_clear: bool,
+    },
+    ReceiptDrawer {
+        band_id: String,
+        receipts: Vec<HqReceiptItem>,
     },
     RepoSubheader {
         band_id: String,
@@ -173,6 +176,7 @@ impl MasterVirtualRow {
             Self::StarterEmpty => "master-starter-empty".to_owned(),
             Self::MasterTurn { span, .. } => format!("master-turn/{}", span.id),
             Self::BandHeader { band_id, .. } => format!("master-band/{band_id}"),
+            Self::ReceiptDrawer { band_id, .. } => format!("master-receipt-drawer/{band_id}"),
             Self::RepoSubheader { band_id, repo, .. } => format!("master-repo/{band_id}/{repo}"),
             Self::BatchGroup { key, .. } => format!("master-batch/{key}"),
             Self::ThreadRow { row, .. } => format!("master-row/{}/{}", row.env_id, row.thread_id),
@@ -923,6 +927,14 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                 HubFrom::Source(source) => ev.source.trim().eq_ignore_ascii_case(source),
             }
     };
+    let shows_receipt = |rcpt: &HqReceiptItem| match &from {
+        HubFrom::Everything => true,
+        HubFrom::Agents => rcpt.custom_event.is_none(),
+        HubFrom::Source(source) => rcpt
+            .custom_event
+            .as_ref()
+            .is_some_and(|ev| ev.source.trim().eq_ignore_ascii_case(source)),
+    };
     let frozen_rank: HashMap<(&str, &str), usize> = if s.master_feed.stream_hover_frozen {
         s.master_feed
             .frozen_row_order
@@ -1048,8 +1060,18 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                 .then_with(|| a.freeze_key().1.cmp(b.freeze_key().1))
         });
 
-        if !items.is_empty() || (band.is_tail && show_undo_clear) {
-            let latest_ms = items.iter().map(BandRowItem::sort_ms).max();
+        let band_receipts: Vec<HqReceiptItem> = band
+            .receipts
+            .iter()
+            .filter(|r| shows_receipt(r))
+            .cloned()
+            .collect();
+        if !items.is_empty() || !band_receipts.is_empty() || (band.is_tail && show_undo_clear) {
+            let latest_ms = items
+                .iter()
+                .map(BandRowItem::sort_ms)
+                .max()
+                .or_else(|| band_receipts.iter().map(|r| r.happened_ms).max());
             let label = if band.after_turn && band.is_tail {
                 "SINCE YOUR LAST MESSAGE"
             } else {
@@ -1058,11 +1080,20 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
             rows.push(MasterVirtualRow::BandHeader {
                 band_id: band.band_id.clone(),
                 label,
+                receipts: band_receipts.clone(),
                 read_entry_ids,
                 read_count,
                 show_repo_toggle: false,
                 show_undo_clear: band.is_tail && show_undo_clear,
             });
+            if !band_receipts.is_empty()
+                && s.master_feed.expanded_receipt_bands.contains(&band.band_id)
+            {
+                rows.push(MasterVirtualRow::ReceiptDrawer {
+                    band_id: band.band_id.clone(),
+                    receipts: band_receipts,
+                });
+            }
         }
 
         let by_repo = group_by_repo && band.distinct_repo_count >= 2;
@@ -1190,22 +1221,6 @@ fn decide_events(proj: &HqProjection) -> Vec<&HqCustomEventRow> {
         .collect();
     events.sort_by(|a, b| a.sort_ms.cmp(&b.sort_ms).then_with(|| a.id.cmp(&b.id)));
     events
-}
-
-/// Everything that is done, the newest first and each thing once.
-fn quiet_receipts(proj: &HqProjection) -> Vec<HqReceiptItem> {
-    let mut all: Vec<HqReceiptItem> =
-        proj.bands.iter().flat_map(|band| band.receipts.iter().cloned()).collect();
-    all.sort_by_key(|item| std::cmp::Reverse(item.happened_ms));
-    let mut seen: HashSet<String> = HashSet::new();
-    all.retain(|item| {
-        seen.insert(match (&item.custom_event, &item.merged_pr) {
-            (Some(ev), _) => format!("custom/{}", ev.id),
-            (None, Some((repo, number))) => format!("pr/{}/{number}", repo.to_ascii_lowercase()),
-            (None, None) => format!("thread/{}/{}", item.env_id, item.thread_id),
-        })
-    });
-    all
 }
 
 /// Returns `(env_id, thread_id, element_key)` in the EXACT top-to-bottom visual order rendered by
@@ -1571,12 +1586,14 @@ fn render_turn_fold_bar(s: &AppState, span: &HqTurnSpan, folded: bool, k: &Kit) 
 }
 
 /// Renders one calm hairline band header (`JUST NOW`, `TODAY`, `EARLIER`, or `SINCE YOUR LAST
-/// MESSAGE`) holding the optional `Feed | By repo` toggle, and scoped `Clear N read` + `Undo`.
+/// MESSAGE`) holding the optional `Feed | By repo` toggle, the single unified receipt summary
+/// drawer toggle (`4 merged · 2 settled ▾`), and scoped `Clear N read` + `Undo`.
 #[allow(clippy::too_many_arguments)]
 fn render_band_header(
     s: &AppState,
     band_id: &str,
     label: &'static str,
+    receipts: &[HqReceiptItem],
     read_entry_ids: &[String],
     read_count: usize,
     show_repo_toggle: bool,
@@ -1584,6 +1601,7 @@ fn render_band_header(
     k: &Kit,
 ) -> El {
     let c = &k.c;
+    let expanded = s.master_feed.expanded_receipt_bands.contains(band_id);
     let by_repo = s.master_feed.group_by_repo;
 
     let mut header = row()
@@ -1595,9 +1613,11 @@ fn render_band_header(
         .clip_x()
         .child(
             text(label)
+                .shrink()
+                .min_w(0.0)
                 .font(k.ty.small_medium)
                 .color(c.text_faint)
-                .nowrap(),
+                .truncate(),
         )
         .child(
             h_hairline(k)
@@ -1641,6 +1661,67 @@ fn render_band_header(
                 .border(1.0, c.border_weak)
                 .child(mode_btn("master-band-mode-feed", "Feed", !by_repo, false))
                 .child(mode_btn("master-band-mode-repo", "By repo", by_repo, true)),
+        );
+    }
+
+    if !receipts.is_empty() {
+        let merged = receipts.iter().filter(|r| r.merged_pr.is_some()).count();
+        let custom = receipts.iter().filter(|r| r.custom_event.is_some()).count();
+        let settled = receipts.len().saturating_sub(merged + custom);
+        let mut parts = Vec::new();
+        if merged > 0 {
+            parts.push(format!("{merged} merged"));
+        }
+        if settled > 0 {
+            parts.push(format!("{settled} settled"));
+        }
+        if custom > 0 {
+            parts.push(format!(
+                "{custom} {}",
+                if custom == 1 { "event" } else { "events" }
+            ));
+        }
+        let summary = parts.join(" · ");
+        let toggle_id = band_id.to_owned();
+        header = header.child(
+            row()
+                .key(format!("master-receipt-toggle/{band_id}"))
+                .role("button")
+                .tab_stop(k)
+                .expanded(expanded)
+                .label(format!("Toggle receipts ({summary})"))
+                .h(20.0)
+                .px(6.0)
+                .gap(4.0)
+                .radius(5.0)
+                .center_y()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(if expanded { c.layer_02 } else { Color::TRANSPARENT })
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    tx.keep_on_screen(format!("master-receipt-toggle/{toggle_id}"));
+                    tx.instant();
+                    s.master_feed.toggle_receipt_band(toggle_id.clone());
+                })
+                .child(icon(&ICON_CHECK, 10.0).color(c.text_faint))
+                .child(
+                    text(summary)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .nowrap(),
+                )
+                .child(
+                    icon(
+                        if expanded {
+                            &ICON_CHEVRON_UP
+                        } else {
+                            &ICON_CHEVRON_DOWN
+                        },
+                        9.5,
+                    )
+                    .color(c.text_faint),
+                ),
         );
     }
 
@@ -1699,7 +1780,7 @@ fn render_band_header(
     header
 }
 
-/// Renders the list behind `hub-quiet` (merged PRs get `Open PR`, never `Undo`;
+/// Renders the expanded per-band receipt drawer (merged PRs get `Open PR`, never `Undo`;
 /// settled threads get `Undo`; clicking the left-hand area peeks the linked thread or falls back
 /// to the PR sheet for standalone `pr:...` entries).
 fn render_receipt_drawer(
@@ -1748,7 +1829,7 @@ fn render_receipt_drawer(
                 .radius(5.0)
                 .center_y()
                 .child(row_glyph(
-                    format!("master-custom-glyph/{}", cev.id),
+                    format!("master-receipt-glyph/{band_id}/{}", item.entry_id),
                     false,
                     true,
                     None,
@@ -3635,6 +3716,7 @@ fn estimate_master_virtual_row_height(row: &MasterVirtualRow) -> f32 {
         MasterVirtualRow::MasterTurn { folded: true, .. } => 36.0,
         MasterVirtualRow::MasterTurn { folded: false, .. } => 160.0,
         MasterVirtualRow::BandHeader { .. } => 34.0,
+        MasterVirtualRow::ReceiptDrawer { receipts, .. } => 18.0 + receipts.len() as f32 * 26.0,
         MasterVirtualRow::RepoSubheader { .. } => 28.0,
         MasterVirtualRow::BatchGroup { member_ids, .. } => {
             88.0 + member_ids.len().min(6) as f32 * 26.0
@@ -3828,6 +3910,7 @@ fn master_virtual_stream(
                     MasterVirtualRow::BandHeader {
                         band_id,
                         label,
+                        receipts,
                         read_entry_ids,
                         read_count,
                         show_repo_toggle,
@@ -3836,12 +3919,16 @@ fn master_virtual_stream(
                         st,
                         band_id,
                         label,
+                        receipts,
                         read_entry_ids,
                         *read_count,
                         *show_repo_toggle,
                         *show_undo_clear,
                         &k_rc,
                     ),
+                    MasterVirtualRow::ReceiptDrawer { band_id, receipts } => {
+                        render_receipt_drawer(st, band_id, receipts, &k_rc)
+                    }
                     MasterVirtualRow::RepoSubheader {
                         band_id,
                         repo,
@@ -6419,85 +6506,6 @@ fn github_setup_banner(s: &AppState, k: &Kit) -> Option<El> {
     })
 }
 
-/// One line at the bottom for everything that is done: how much, when, and the list on demand.
-fn hub_quiet_strip(s: &AppState, receipts: &[HqReceiptItem], stage_w: f32, k: &Kit) -> Option<El> {
-    const HOURS: usize = 12;
-    if receipts.is_empty() {
-        return None;
-    }
-    let c = &k.c;
-    let is_open = s.master_feed.expanded_receipt_bands.contains(QUIET);
-    let now_ms = s.adjusted_epoch_ms();
-    let mut per_hour = [0usize; HOURS];
-    for item in receipts {
-        let hours_ago = (now_ms - item.happened_ms).max(0) / 3_600_000;
-        if let Some(slot) = usize::try_from(hours_ago).ok().filter(|h| *h < HOURS) {
-            per_hour[HOURS - 1 - slot] += 1;
-        }
-    }
-    let ticks = row()
-        .key("hub-quiet-ticks")
-        .h(12.0)
-        .gap(2.0)
-        .items_end()
-        .shrink_by(0.0)
-        .a11y_hidden()
-        .children(per_hour.iter().map(|&n| {
-            let color = if n == 0 { c.border_weak } else { c.text_faint };
-            el().w(2.0).h(3.0 + 3.0 * n.min(3) as f32).radius(1.0).fill(color)
-        }));
-    let count = receipts.len();
-    let words = format!("{count} quiet {}", if count == 1 { "receipt" } else { "receipts" });
-    let bar = row()
-        .key("hub-quiet-toggle")
-        .role("button")
-        .tab_stop(k)
-        .expanded(is_open)
-        .label(format!("{} {words}", if is_open { "Hide" } else { "Show" }))
-        .w_full()
-        .max_w(STREAM_MAX_W)
-        .h(30.0)
-        .px(6.0)
-        .gap(8.0)
-        .radius(k.radius.sm)
-        .center_y()
-        .cursor(Cursor::Pointer)
-        .hover_fill(c.layer_01)
-        .on_press(|s: &mut AppState| s.master_feed.toggle_receipt_band(QUIET.to_owned()))
-        .child(icon(&ICON_CHECK, 11.0).color(c.text_faint))
-        .child(text(words).font(k.ty.small).color(c.text_muted).nowrap())
-        .children((stage_w >= 360.0).then_some(ticks))
-        .child(el().grow(1.0))
-        .child(
-            text(if is_open { "Hide" } else { "Show" })
-                .font(k.ty.small_medium)
-                .color(c.text_muted)
-                .nowrap(),
-        );
-    let list = is_open.then(|| {
-        col()
-            .key("hub-quiet-list")
-            .w_full()
-            .max_w(STREAM_MAX_W)
-            .max_h(240.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .scroll_edge_fade(SCROLL_FADE)
-            .child(render_receipt_drawer(s, QUIET, receipts, k))
-    });
-    Some(
-        col()
-            .key("hub-quiet")
-            .w_full()
-            .px(16.0)
-            .py(4.0)
-            .gap(4.0)
-            .items_center()
-            .shrink_by(0.0)
-            .children(list)
-            .child(bar),
-    )
-}
-
 /// The levels as one line of choices. `None` is no rule: each event says it itself.
 pub(crate) fn hub_route_choice(
     key: &str,
@@ -6953,8 +6961,7 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             content_w,
             HUB_SCROLL_KEY.to_owned(),
             k,
-        ))
-        .children(hub_quiet_strip(s, &quiet_receipts(&proj), hub_w, k));
+        ));
 
     let mut base_col = col()
         .key("master-home-stream-col")
