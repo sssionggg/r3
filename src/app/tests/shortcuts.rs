@@ -178,8 +178,26 @@ fn composer_queue_steer_edit_stash_and_draft_shortcuts_match_electron() {
     command(&mut rt, 'b', false);
     assert_eq!(crate::composer_md::to_markdown(&rt.state.composer), "***symbol***");
 
-    // ⇧⌘N creates a new draft in the current project; ⇧⌘X toggles Local/Worktree; ⇧⌘G opens base branch menu.
+    // ⇧⌘N opens + New work over Chat; ⇧⌘X toggles Local/Worktree; ⇧⌘G opens base branch menu; Esc returns to Chat.
     command(&mut rt, 'n', true);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(!rt.state.is_active_thread_draft_hero());
+    let nw_wt_before = rt.state.master_new_work_uses_worktree();
+    command(&mut rt, 'x', true);
+    assert_eq!(rt.state.master_new_work_uses_worktree(), !nw_wt_before);
+    if !rt.state.master_new_work_uses_worktree() {
+        command(&mut rt, 'x', true);
+    }
+    command(&mut rt, 'g', true);
+    assert!(rt.state.master_feed.new_work.base_menu_open);
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.master_feed.new_work.base_menu_open);
+    press(&mut rt, Key::Escape);
+    assert!(rt.find("master-launch-popup").is_none());
+
+    // Sidebar Compose creates a new draft in the current project; ⇧⌘X toggles Local/Worktree; ⇧⌘G opens base branch menu.
+    rt.click("new-thread-btn");
+    settle(&mut rt);
     assert!(rt.state.is_active_thread_draft_hero());
     let tid = rt.state.selected_thread.clone().unwrap();
     let wt_before = rt.state.draft_thread_uses_worktree(&tid);

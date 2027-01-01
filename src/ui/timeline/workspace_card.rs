@@ -21,8 +21,8 @@ use crate::ui::inspector::BranchPicker;
 use crate::ui::prs_issues_view::eq_folded;
 use crate::ui::theme::{
     FastHasher, ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_CHEVRON_UP, ICON_CODE_EDITOR, ICON_COMPOSE, ICON_DIFF, ICON_FOLDER_GIT, ICON_MONITOR,
-    ICON_PR, CONTROL_H_LG, ICON_PR_MERGED, ICON_WRENCH, SCROLL_FADE, TabStop as _, diff_stat,
+    ICON_CHEVRON_UP, ICON_COMPOSE, ICON_DIFF, ICON_FOLDER_GIT, ICON_MONITOR, ICON_PR,
+    CONTROL_H_LG, ICON_PR_MERGED, ICON_WRENCH, SCROLL_FADE, TabStop as _, diff_stat, editor_icon,
     elevate_floating, group_label, h_hairline, icon_tile, icon_tooltip, is_dark, loading_spinner,
     merged_color, meta_font, meta_medium_font, num, pr_look, pr_state_rank,
 };
@@ -525,7 +525,7 @@ fn build_thread_workspace_card(
                     .center_y()
                     .cursor(Cursor::Pointer)
                     .on_press(|s: &mut AppState| s.open_in_editor(None))
-                    .child(icon(&ICON_CODE_EDITOR, 14.5).color(c.text_base))
+                    .child(icon(editor_icon(&primary_editor), 14.5).color(c.text_base))
                     .child(
                         text(format!("Open in {editor_label}"))
                             .font(k.ty.ui)

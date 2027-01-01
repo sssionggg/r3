@@ -192,7 +192,8 @@ fn project_picker_keeps_the_selection_visible_and_filters_by_path() {
 #[test]
 fn draft_picker_fits_a_small_window_and_returns_keyboard_input_to_the_draft() {
     let mut rt = runtime(AppState::new_with_fixtures());
-    command(&mut rt, 'n', false);
+    rt.click("new-thread-btn");
+    settle(&mut rt);
     let tid = rt.state.selected_thread.clone().unwrap();
     assert!(rt.state.is_active_thread_draft_hero());
     rt.click("draft-hero-worktree-toggle");
@@ -271,7 +272,8 @@ fn side_chat_shortcuts_change_only_the_focused_conversation() {
 #[test]
 fn slash_navigation_wraps_and_reveals_the_selection_in_a_centered_draft() {
     let mut rt = runtime(AppState::new_with_fixtures());
-    command(&mut rt, 'n', false);
+    rt.click("new-thread-btn");
+    settle(&mut rt);
     press(&mut rt, Key::Text("/".into()));
     let (_, items) = rt.state.composer_menu_items().unwrap();
     assert!(items.len() > 5);
@@ -357,7 +359,9 @@ fn read_only_sessions_explain_unavailable_actions_and_block_draft_shortcuts() {
     command(&mut rt, 'n', false);
     assert_eq!(rt.state.selected_thread, active);
     assert!(rt.state.draft_threads.is_empty());
+    assert!(rt.find("master-launch-popup").is_none());
     command(&mut rt, 'k', false);
+    assert!(rt.find("cmd-new-work").is_none());
     assert!(rt.find("cmd-new-thread").is_none());
     assert!(rt.find("cmd-add-project").is_none());
 }
@@ -371,7 +375,8 @@ fn scratch_uses_the_server_folder_and_waits_for_both_the_reply_and_project() {
         state.projects[0].workspace_root = "/repo/scratch".into();
         state.new_thread_worktree = true;
         let mut rt = runtime(state);
-        command(&mut rt, 'n', false);
+        rt.click("new-thread-btn");
+        settle(&mut rt);
         let tid = rt.state.selected_thread.clone().unwrap();
         assert!(rt.state.draft_thread_uses_worktree(&tid));
         press(&mut rt, Key::Text("Keep this prompt".into()));

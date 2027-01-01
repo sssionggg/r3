@@ -63,6 +63,7 @@ impl<'a> PaletteCmdBuilder<'a> {
         use PaletteAction::*;
         match action {
             OpenModal(ActiveModal::Recap(_)) => self.app.can("orchestration:read"),
+            OpenNewWork => self.app.can_open_master_new_work(),
             OpenModal(ActiveModal::NewThread) => self.writable && self.app.has_active_project(),
             NewThreadNoProject => self.writable && self.app.scratch_workspace_root.is_some(),
             OpenModal(ActiveModal::AddProject) => self.writable,
@@ -178,7 +179,7 @@ impl AppState {
     /// Intercepts sidebar toggle (`⌘B` when no composer text is selected) and thread-reorder keys
     /// (`⌥⌘↑`/`⌥⌘↓`) before focused editors handle them.
     pub fn handle_thread_list_key(&mut self, ev: &KeyEvent) -> bool {
-        if self.has_blocking_modal() {
+        if self.has_blocking_modal() || self.is_master_new_work_popup_visible() {
             return false;
         }
         if is_move_thread_shortcut(ev) {
@@ -557,6 +558,11 @@ impl AppState {
             return;
         }
         self.resume_workspace_focus();
+        if self.is_master_new_work_popup_visible() {
+            self.master_feed.new_work.input.focused = true;
+            tx.focus_when_shown(super::MASTER_NEW_WORK_INPUT_KEY, false);
+            return;
+        }
         if tx.focused().is_some() || self.pending_focus_key.is_some() {
             return;
         }
@@ -577,6 +583,8 @@ impl AppState {
         b.push_group("Actions", &[
             cmd("cmd-new-thread", "New thread in…",
                 "Pick a project and launch a new agent thread", Some("⇧⌘O"), OpenModal(ActiveModal::NewThread)),
+            cmd("cmd-new-work", "New work",
+                "Start a thread in the background or open it, over any tab", Some("⌘N"), OpenNewWork),
             cmd("cmd-new-thread-no-project", "New thread without a project",
                 "Start a scratch thread immediately", Some("⌥⌘N"), NewThreadNoProject),
             cmd("cmd-add-project", "Add project…",
@@ -1347,6 +1355,7 @@ impl AppState {
                     self.new_thread_from_palette = true;
                 }
             }
+            PaletteAction::OpenNewWork => self.enter_master_new_work_mode(),
             PaletteAction::NewThreadNoProject => {
                 self.start_new_draft_thread_for_project(None, true)
             }
@@ -1851,6 +1860,80 @@ fn active_find_surface(s: &AppState, tx: &Tx) -> FindSurface {
     }
 }
 
+fn handle_master_new_work_popup_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape {
+        if s.is_master_new_work_model_picker_open() {
+            s.close_model_picker(tx);
+            return true;
+        }
+        if s.master_feed.new_work.has_open_submenu() {
+            s.master_feed.new_work.close_submenus();
+            s.request_focus_master_new_work_input();
+            s.apply_pending_layout_effects(tx);
+            s.master_feed.bump();
+            return true;
+        }
+        if s.speech_listening && s.dictating_master_new_work() {
+            s.stop_dictation();
+            return true;
+        }
+        s.reset_master_composer_mode();
+        s.restore_focus_after_master_new_work(tx);
+        return true;
+    }
+    if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
+        if !tx.key_repeat() {
+            s.submit_master_new_work_popup(true, tx);
+        }
+        return true;
+    }
+    if ev.is_command('n') && !ev.mods.alt {
+        if !tx.key_repeat() {
+            s.request_focus_master_new_work_input();
+            s.apply_pending_layout_effects(tx);
+        }
+        return true;
+    }
+    if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
+        if !tx.key_repeat() {
+            s.toggle_master_new_work_model_picker();
+            s.apply_pending_layout_effects(tx);
+        }
+        return true;
+    }
+    if ev.mods.shift && !ev.mods.alt && ev.is_command('a') {
+        if !tx.key_repeat() {
+            s.toggle_master_new_work_interaction_mode();
+        }
+        return true;
+    }
+    if ev.mods.shift && !ev.mods.alt && ev.is_command('g') {
+        if !tx.key_repeat() && s.master_new_work_uses_worktree() {
+            s.toggle_master_new_work_base_menu(tx);
+        }
+        return true;
+    }
+    if ev.mods.shift && !ev.mods.alt && ev.is_command('x') {
+        if !tx.key_repeat() {
+            s.toggle_master_new_work_worktree();
+            s.apply_pending_layout_effects(tx);
+        }
+        return true;
+    }
+    if ev.mods.shift && !ev.mods.alt && ev.is_command('d') {
+        if cfg!(target_os = "macos") && !tx.key_repeat() {
+            let env = s.master_new_work_env_id();
+            if s.can_operate_in_env(&env) {
+                s.toggle_master_new_work_speech_dictation();
+            }
+        }
+        return true;
+    }
+    // Claim `⌘W` so it never closes the window or panel behind the popup; let other keys
+    // (such as `Tab` focus traversal) fall through to Rune without firing workspace shortcuts.
+    ev.is_command('w')
+}
+
 pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.note_user_activity();
     // A dismissal consumes the key and cancels any earlier confirmation.
@@ -1878,27 +1961,13 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    if s.is_master_new_work_popup_visible()
+        && !(ev.is_command('q') && !ev.mods.shift && !ev.mods.alt)
+    {
+        return handle_master_new_work_popup_key(s, ev, tx);
+    }
+
     if ev.key == Key::Escape {
-        if s.is_master_new_work_popup_visible() {
-            if s.is_master_new_work_model_picker_open() {
-                s.close_model_picker(tx);
-                return true;
-            }
-            if s.master_feed.new_work.has_open_submenu() {
-                s.master_feed.new_work.close_submenus();
-                s.request_focus_master_new_work_input();
-                s.apply_pending_layout_effects(tx);
-                s.master_feed.bump();
-                return true;
-            }
-            if s.speech_listening && s.dictating_master_new_work() {
-                s.stop_dictation();
-                return true;
-            }
-            s.reset_master_composer_mode();
-            s.focus_active_master_composer_in_window(tx);
-            return true;
-        }
         if s.draft_hero_env_menu_open {
             s.draft_hero_env_menu_open = false;
             return true;
@@ -2122,17 +2191,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('d') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if cfg!(target_os = "macos") && !tx.key_repeat() {
-            if s.is_master_new_work_popup_visible() {
-                let env = s.master_new_work_env_id();
-                if s.can_operate_in_env(&env) {
-                    s.toggle_master_new_work_speech_dictation();
-                }
-            } else if (s.is_chat_composer_on_screen() || s.is_master_surface_visible())
-                && s.can("orchestration:operate")
-            {
-                s.toggle_speech_dictation();
-            }
+        if cfg!(target_os = "macos")
+            && !tx.key_repeat()
+            && (s.is_chat_composer_on_screen() || s.is_master_surface_visible())
+            && s.can("orchestration:operate")
+        {
+            s.toggle_speech_dictation();
         }
         return true;
     }
@@ -2262,11 +2326,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if ev.is_command('n')
-        && !ev.mods.alt
-        && s.is_master_page_active()
-        && !s.is_terminal_focused()
-    {
+    if ev.is_command('n') && !ev.mods.alt && !s.is_terminal_focused() {
         if !tx.key_repeat() {
             s.enter_master_new_work_mode();
             s.apply_pending_layout_effects(tx);
@@ -2386,12 +2446,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if ev.mods.shift && !tx.key_repeat() {
-            if s.is_master_new_work_popup_visible() {
-                if s.master_new_work_uses_worktree() {
-                    s.toggle_master_new_work_base_menu(tx);
-                    return true;
-                }
-            } else if s.is_active_thread_draft_hero() {
+            if s.is_active_thread_draft_hero() {
                 if s.active_thread()
                     .is_some_and(|t| s.draft_thread_uses_worktree(&t.id))
                 {
@@ -2408,21 +2463,13 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if ev.is_command('m') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_master_new_work_popup_visible() {
-            if !tx.key_repeat() {
-                s.toggle_master_new_work_model_picker();
-                s.apply_pending_layout_effects(tx);
-            }
-        } else if s.is_chat_composer_on_screen() {
+        if s.is_chat_composer_on_screen() {
             s.toggle_model_picker();
         }
         return true;
     }
     if ev.is_command('e') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_master_new_work_popup_visible() && !tx.key_repeat() {
-            s.toggle_master_new_work_model_picker();
-            s.apply_pending_layout_effects(tx);
-        } else if s.is_chat_composer_on_screen() && !tx.key_repeat() {
+        if s.is_chat_composer_on_screen() && !tx.key_repeat() {
             s.toggle_model_picker();
         }
         return true;
@@ -2434,10 +2481,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('x') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_master_new_work_popup_visible() && !tx.key_repeat() {
-            s.toggle_master_new_work_worktree();
-            s.apply_pending_layout_effects(tx);
-        } else if s.is_active_thread_draft_hero() && !tx.key_repeat() {
+        if s.is_active_thread_draft_hero() && !tx.key_repeat() {
             s.toggle_draft_thread_worktree();
             s.apply_pending_layout_effects(tx);
         }
@@ -2450,11 +2494,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('a') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_master_new_work_popup_visible() {
-            if !tx.key_repeat() {
-                s.toggle_master_new_work_interaction_mode();
-            }
-        } else if s.is_chat_composer_on_screen() {
+        if s.is_chat_composer_on_screen() {
             s.toggle_interaction_mode();
         }
         return true;
@@ -2579,11 +2619,6 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('n') && ev.mods.alt && !ev.mods.shift && !s.is_terminal_focused() {
         s.start_new_draft_thread_for_project(None, true);
-        s.apply_pending_layout_effects(tx);
-        return true;
-    }
-    if ev.is_command('n') && !ev.mods.alt && !s.is_terminal_focused() {
-        s.start_new_draft_thread();
         s.apply_pending_layout_effects(tx);
         return true;
     }

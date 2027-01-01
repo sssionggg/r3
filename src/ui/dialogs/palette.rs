@@ -22,7 +22,7 @@ fn command_icon(action: &PaletteAction) -> &'static Icon {
         OpenModal(ActiveModal::Connect) | Disconnect | ListServer { .. } => &ICON_SERVER,
         OpenModal(ActiveModal::Settings) => &ICON_GEAR,
         OpenModal(ActiveModal::ApprovalsInbox) => &ICON_INBOX,
-        NewThreadNoProject => &ICON_PLUS,
+        OpenNewWork | NewThreadNoProject => &ICON_PLUS,
         ToggleModelPicker => &ICON_CPU,
         TogglePlanMode => &ICON_LIST_TODO,
         ToggleSettleThread => &ICON_CHECK_CIRCLE,

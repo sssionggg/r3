@@ -1657,6 +1657,7 @@ pub enum PaletteAction {
     ToggleRightPanelMaximized,
     ToggleThreadWorkspaceCard,
     OpenModal(ActiveModal),
+    OpenNewWork,
     NewThreadNoProject,
     ToggleModelPicker,
     TogglePlanMode,

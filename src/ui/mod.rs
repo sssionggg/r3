@@ -1333,6 +1333,7 @@ pub(crate) fn mount_floating_toasts(
             _ => None,
         });
     let use_bottom_right = s.has_blocking_modal()
+        || s.is_master_new_work_popup_visible()
         || s.active_tab != WorkspaceTab::Chat
         || (s.is_right_panel_open() && below_panel_top.is_none());
     let pr_bar = s.active_pr_view.is_some()

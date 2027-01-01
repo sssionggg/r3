@@ -1800,6 +1800,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
     let composer_active_on_screen = s.is_chat_composer_on_screen()
         || (in_hub_sheet
             && s.active_modal == crate::app::ActiveModal::None
+            && !s.is_master_new_work_popup_visible()
             && s.renaming_thread.is_none());
     let has_keyboard = s.composer.focused
         && composer_active_on_screen

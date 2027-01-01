@@ -259,7 +259,9 @@ impl AppState {
     /// Whether the chat composer can take the keyboard and what is pasted, which it can't behind a
     /// dialog.
     pub fn is_chat_composer_on_screen(&self) -> bool {
-        self.active_modal == ActiveModal::None && self.is_chat_composer_mounted()
+        self.active_modal == ActiveModal::None
+            && !self.is_master_new_work_popup_visible()
+            && self.is_chat_composer_mounted()
     }
 
     pub fn request_focus_composer(&mut self) {
@@ -5963,38 +5965,90 @@ impl AppState {
     }
 
     /// Whether a local-checkout branch PR (`vcs.status.pr`) already belongs to another thread in
-    /// the same project (mirroring Electron's `useBranchPullRequestLinkedElsewhere`), so a fresh
-    /// unlinked local thread on the project's root checkout doesn't hijack another thread's PR.
-    fn is_branch_pr_linked_elsewhere(&self, thr: &ThreadShell, pr_number: u64) -> bool {
+    /// the same project (mirroring Electron's `useBranchPullRequestLinkedElsewhere`), so a local
+    /// thread sharing the project's root checkout doesn't hijack another thread's PR.
+    fn is_branch_pr_linked_elsewhere(
+        &self,
+        thr: &ThreadShell,
+        pr_repo: &str,
+        pr_number: u64,
+    ) -> bool {
         if thr.worktree_path.as_deref().is_some_and(|w| !w.trim().is_empty()) {
             return false;
         }
-        if !thr.active_pull_requests().is_empty() {
+        let repo_number_matches = |repo: &str, number: u64| {
+            number == pr_number
+                && (repo.is_empty() || pr_repo.is_empty() || repo.eq_ignore_ascii_case(pr_repo))
+        };
+        if thr
+            .active_pull_requests()
+            .iter()
+            .any(|p| repo_number_matches(&p.repository, p.number))
+        {
             return false;
         }
         self.threads.iter().any(|other| {
             other.id != thr.id
                 && !other.is_archived()
                 && other.project_id == thr.project_id
-                && other
-                    .active_pull_requests()
-                    .iter()
-                    .any(|p| p.number == pr_number)
+                && if !other.pull_requests.is_empty() {
+                    other.pull_requests.iter().any(|l| {
+                        l.source != "stack"
+                            && l.source != "stack-dismissed"
+                            && repo_number_matches(&l.repository, l.number)
+                    })
+                } else {
+                    other
+                        .linked_pull_request
+                        .as_ref()
+                        .is_some_and(|l| repo_number_matches(&l.repository, l.number))
+                }
         })
     }
 
     /// The pull request open for the checked-out branch, as the PR views take it.
     pub fn vcs_pull_request(&self) -> Option<crate::protocol::ResolvedThreadPr> {
         let pr = self.vcs_status.as_ref()?.pr.as_ref().filter(|pr| pr.number > 0)?;
-        if let Some(thr) = self.active_thread()
-            && self.is_branch_pr_linked_elsewhere(thr, pr.number)
-        {
+        if !pr.state.is_empty() && !pr.state.eq_ignore_ascii_case("open") {
             return None;
         }
-        Some(crate::protocol::ResolvedThreadPr {
-            project_id: self.active_thread().map(|t| t.project_id.clone()).unwrap_or_default(),
+        let repo = extract_github_repo_from_url(&pr.url).unwrap_or_default();
+        let active_thread = self.active_thread();
+        if let Some(thr) = active_thread {
+            let repo_number_matches = |other_repo: &str, other_number: u64| {
+                other_number == pr.number
+                    && (other_repo.is_empty()
+                        || repo.is_empty()
+                        || other_repo.eq_ignore_ascii_case(&repo))
+            };
+            if thr
+                .pull_requests
+                .iter()
+                .any(|l| l.source == "stack-dismissed" && repo_number_matches(&l.repository, l.number))
+            {
+                return None;
+            }
+            let is_local_checkout = thr
+                .worktree_path
+                .as_deref()
+                .is_none_or(|w| w.trim().is_empty());
+            let active_links = thr.active_pull_requests();
+            if is_local_checkout
+                && !active_links.is_empty()
+                && !active_links
+                    .iter()
+                    .any(|p| repo_number_matches(&p.repository, p.number))
+            {
+                return None;
+            }
+            if self.is_branch_pr_linked_elsewhere(thr, &repo, pr.number) {
+                return None;
+            }
+        }
+        let resolved = crate::protocol::ResolvedThreadPr {
+            project_id: active_thread.map(|t| t.project_id.clone()).unwrap_or_default(),
             host: None,
-            repository: extract_github_repo_from_url(&pr.url).unwrap_or_default(),
+            repository: repo,
             number: pr.number,
             url: pr.url.clone(),
             state: (!pr.state.is_empty()).then(|| pr.state.clone()),
@@ -6008,7 +6062,14 @@ impl AppState {
             rebase_required: None,
             additions: None,
             deletions: None,
-        })
+        };
+        let live = self.resolved_live_thread_pr(active_thread, &resolved);
+        if live.state.as_deref().is_some_and(|st| {
+            st.eq_ignore_ascii_case("merged") || st.eq_ignore_ascii_case("closed")
+        }) {
+            return None;
+        }
+        Some(live)
     }
 
     /// Mirrors Electron's `resolveChangesTotals` (`GitActionsControl.logic.ts`):

@@ -4283,8 +4283,8 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
 }
 
 #[test]
-fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
-    use super::harness::command;
+fn cmd_n_opens_new_work_over_any_tab_and_preserves_hub_sheets() {
+    use super::harness::{command, key_ev};
     use rune::{Key, KeyEvent, Mods};
 
     let (mut state, _rx) = live();
@@ -4392,8 +4392,9 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
     assert!(rt.state.master_feed.focused_row_key.is_none());
 
     // 3. While a focused-server thread Slide-Over Sheet (and transient popover) is open and its
-    //    native thread composer is focused, Cmd+N dismisses the sheet & popover, stays on Hub,
-    //    opens the New Work popup, and focuses its input.
+    //    native thread composer is focused, Cmd+N keeps the sheet open underneath, dismisses the
+    //    transient popover, opens the New Work popup on top, and focuses its input. Esc closes the
+    //    popup and returns cleanly to the open sheet.
     rt.state.master_feed.new_work.input = crate::composer_md::new_edit("");
     rt.state.reset_master_composer_mode();
     rt.state.master_peek_thread("env-home".to_owned(), "t-hub-2".to_owned());
@@ -4404,7 +4405,11 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
     command(&mut rt, 'n', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.state.draft_threads.is_empty());
-    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert_eq!(
+        rt.state.master_feed.sheet_stack.len(),
+        1,
+        "opening + New work must keep Hub Slide-Over Sheets open underneath"
+    );
     assert!(!rt.state.master_feed.working_popover_open);
     assert!(!rt.state.composer.focused);
     assert!(matches!(
@@ -4416,28 +4421,197 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
     rt.key(KeyEvent::from(Key::Text("x".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.master_feed.new_work.input.text, "x");
+    assert!(rt.state.composer.text.is_empty());
     assert!(rt.duplicate_keys().is_empty());
 
-    // 4. Outside Hub (WorkspaceTab::Chat, even with the companion floating Hub chatbox focused),
-    //    Cmd+N keeps opening a regular new draft thread as before.
-    rt.state.master_feed.new_work.input = crate::composer_md::new_edit("");
-    rt.state.reset_master_composer_mode();
+    // Esc closes + New work, preserves the open Slide-Over Sheet, and restores focus to its composer.
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.find("master-launch-popup").is_none());
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(
+        rt.state.composer.focused,
+        "closing + New work over a Hub thread sheet must restore focus to the sheet composer"
+    );
+
+    // Submitting in background over a Hub Slide-Over Sheet also keeps the sheet open and focused.
+    command(&mut rt, 'n', false);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    rt.state.master_feed.new_work.input = crate::composer_md::new_edit("Check background job");
+    rt.state.master_feed.new_work.input.focused = true;
+    settle_frames(&mut rt, 1);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.find("master-launch-popup").is_none());
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(rt.state.composer.focused);
+
+    // 4. Outside Hub (Threads/Chat, Pull Requests, Automations, Usage — with or without the
+    //    floating Hub chatbox open), Cmd+N / Shift+Cmd+N opens + New work directly over the active
+    //    tab without leaving it or clobbering any draft, blocks background shortcuts, and restores
+    //    the tab/composer cleanly on Esc or background submit.
+    rt.state.close_all_master_sheets();
+    rt.state.select_thread("t-hub-1".to_owned());
     rt.state.switch_tab(WorkspaceTab::Chat);
-    rt.state.open_master_chatbox();
+    rt.state.composer = crate::composer_md::new_edit("in-progress chat draft");
     settle_frames(&mut rt, 3);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-hub-1"));
+    command(&mut rt, 'n', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-hub-1"));
+    assert!(rt.state.draft_threads.is_empty());
+    assert_eq!(rt.state.composer.text, "in-progress chat draft");
+    assert!(!rt.state.composer.focused);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.state.master_feed.new_work.input.focused);
+
+    // Background tab-switch shortcuts (e.g. Cmd+2, Cmd+0) must not fire behind the popup.
+    command(&mut rt, '2', false);
+    command(&mut rt, '0', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.find("master-launch-popup").is_some());
+
+    // Typing lands in the popup input, and background submit keeps the user on Chat/t-hub-1.
+    rt.key(KeyEvent::from(Key::Text("bg task".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.new_work.input.text, "bg task");
+    assert_eq!(rt.state.composer.text, "in-progress chat draft");
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-hub-1"));
+    assert!(rt.find("master-launch-popup").is_none());
+    assert_eq!(rt.state.composer.text, "in-progress chat draft");
+    assert!(rt.state.composer.focused);
+
+    // Floating Hub chatbox on Chat: Cmd+N opens + New work over Chat, Esc returns to chatbox.
+    rt.state.open_master_chatbox();
+    settle_frames(&mut rt, 3);
     assert!(rt.state.is_master_chatbox_visible());
     rt.click(MASTER_INPUT_KEY);
     settle_frames(&mut rt, 2);
     assert!(rt.state.master.input.focused);
     command(&mut rt, 'n', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
-    assert!(rt.state.is_active_thread_draft_hero());
-    assert!(!rt.state.draft_threads.is_empty());
-    assert!(matches!(
-        rt.state.master_feed.composer_mode,
-        MasterComposerMode::Master
-    ));
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.state.master_feed.new_work.input.focused);
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.find("master-launch-popup").is_none());
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.master.input.focused);
+    rt.state.close_master_chatbox();
+    settle_frames(&mut rt, 2);
+
+    // Pull Requests, Automations, and Usage tabs: Cmd+N opens + New work over each tab and Esc
+    // keeps the user on that exact tab; Command Palette ("New work") also opens it over any tab.
+    for tab in [
+        WorkspaceTab::PullRequests,
+        WorkspaceTab::Automations,
+        WorkspaceTab::Usage,
+    ] {
+        rt.state.switch_tab(tab);
+        settle_frames(&mut rt, 2);
+        command(&mut rt, 'n', false);
+        assert_eq!(rt.state.active_tab, tab);
+        assert!(rt.find("master-launch-popup").is_some());
+        assert!(rt.state.master_feed.new_work.input.focused);
+        assert!(rt.duplicate_keys().is_empty());
+        rt.key(KeyEvent::from(Key::Escape));
+        settle_frames(&mut rt, 2);
+        assert_eq!(rt.state.active_tab, tab);
+        assert!(rt.find("master-launch-popup").is_none());
+    }
+
+    // Command Palette "New work" opens the popup over Usage without leaving Usage.
+    rt.state.switch_tab(WorkspaceTab::Usage);
+    settle_frames(&mut rt, 2);
+    command(&mut rt, 'k', false);
+    assert_eq!(rt.state.active_modal, ActiveModal::CommandPalette);
+    assert!(rt.find("cmd-new-work").is_some());
+    rt.click("cmd-new-work");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.state.master_feed.new_work.input.focused);
+    // Cmd+Enter ("Start & open") from Usage launches and switches to Chat.
+    rt.state.master_feed.new_work.input = crate::composer_md::new_edit("Inspect usage spike");
+    rt.state.master_feed.new_work.input.focused = true;
+    settle_frames(&mut rt, 1);
+    rt.key(key_ev(Key::Enter, true, false, false));
+    settle_frames(&mut rt, 3);
+    assert!(rt.find("master-launch-popup").is_none());
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+}
+
+#[test]
+fn new_work_over_non_hub_tab_defaults_to_focused_environment_and_restores_focus_after_add_project() {
+    use super::harness::command;
+    use rune::{Key, KeyEvent};
+
+    let (mut state, _rx_focused) = live();
+    state.environment.environment_id = "env-remote".to_owned();
+    state.environment.label = "Linux Box".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.projects = crate::tracked::TrackedVec::from(vec![ProjectShell {
+        id: "proj-rem".to_owned(),
+        title: "remote-api".to_owned(),
+        workspace_root: "/srv/remote-api".to_owned(),
+        ..ProjectShell::default()
+    }]);
+
+    let (home_bridge, _rx_home) = crate::client::ServerBridge::recording();
+    let mut home = OtherServer::new("env-home".to_owned(), "Mac Studio".to_owned());
+    home.reach = Reach::Live;
+    home.bridge = Some(home_bridge);
+    home.projects = vec![ProjectShell {
+        id: "proj-home".to_owned(),
+        title: "home-app".to_owned(),
+        workspace_root: "/work/home-app".to_owned(),
+        ..ProjectShell::default()
+    }];
+    state.other_servers.list_mut().push(home);
+
+    // On a non-Hub tab (Pull Requests), Cmd+N defaults to the focused environment (`env-remote`).
+    state.switch_tab(WorkspaceTab::PullRequests);
+    let mut rt = mount_sized(state, 1280.0, 820.0);
+    rt.on_key = Some(crate::app::handle_key);
+    command(&mut rt, 'n', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert_eq!(rt.state.master_new_work_env_id(), "env-remote");
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-rem".to_owned())
+    );
+
+    // Opening AddProject from + New work and cancelling it with Esc keeps + New work open & focused.
+    rt.update(|s, _| s.open_add_project_modal(Some(crate::app::MASTER_NEW_WORK_MODEL_TARGET.to_owned())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_modal, ActiveModal::AddProject);
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.state.master_feed.new_work.input.focused);
+
+    // Esc closes + New work; switching to Hub and pressing Cmd+N defaults to Home Hub (`env-home`).
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-popup").is_none());
+    rt.state.switch_tab(WorkspaceTab::Master);
+    settle_frames(&mut rt, 2);
+    command(&mut rt, 'n', false);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert_eq!(rt.state.master_new_work_env_id(), "env-home");
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-home".to_owned())
+    );
 }
 
 #[test]

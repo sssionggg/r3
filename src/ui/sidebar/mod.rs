@@ -586,7 +586,7 @@ pub(super) fn build_lab_sidebar(
                 .radius(k.radius.sm),
             "new-thread-btn",
             "Create new thread",
-            Some("⌘N"),
+            None,
             Placement::Bottom,
         ));
     }
@@ -1734,7 +1734,6 @@ pub(super) fn build_boring_sidebar(s: &AppState, k: &Kit) -> El {
         quick_actions = quick_actions.child(
             SidebarRow::new("New thread")
                 .icon(&ICON_PLUS)
-                .detail("⌘N")
                 .height(30.0)
                 .on_select(|s: &mut AppState, tx: &mut Tx| {
                     s.start_new_draft_thread();
