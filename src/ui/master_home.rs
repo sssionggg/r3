@@ -654,7 +654,9 @@ fn master_header_bar(
         .child(spark)
         .children(home_env_pill);
 
-    // Ambient Working pill (toggles live working threads popover)
+    // Ambient Working pill (toggles live working threads popover; briefly pulses when a
+    // background-launch toast fades out to hand off visually).
+    let working_pulsing = s.is_working_pill_pulsing();
     let working_pill = row()
         .key("master-ambient-working")
         .role("button")
@@ -669,16 +671,25 @@ fn master_header_bar(
         .cursor(Cursor::Pointer)
         .fill(if s.master_feed.working_popover_open {
             c.layer_03
+        } else if working_pulsing {
+            c.bg_accent.alpha(0.22)
         } else {
             c.layer_02
         })
-        .border(1.0, c.border_weak)
+        .border(
+            1.0,
+            if working_pulsing {
+                c.info.fg.alpha(0.55)
+            } else {
+                c.border_weak
+            },
+        )
         .hover_fill(c.layer_03)
         .on_press(|s: &mut AppState| {
             s.master_feed.working_popover_open = !s.master_feed.working_popover_open;
             s.master_feed.bump();
         })
-        .child(status_dot(if working_count > 0 {
+        .child(status_dot(if working_count > 0 || working_pulsing {
             c.text_accent
         } else {
             c.text_faint
@@ -686,7 +697,11 @@ fn master_header_bar(
         .child(
             text(format!("{working_count} working"))
                 .font(k.ty.small_medium)
-                .color(c.text_base)
+                .color(if working_pulsing {
+                    c.text_strong
+                } else {
+                    c.text_base
+                })
                 .nowrap(),
         )
         .child(
@@ -7465,6 +7480,7 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         .fill(c.bg_base)
         .child(
             col()
+                .key("master-home-composer-col")
                 .w_full()
                 .max_w(STREAM_MAX_W)
                 .gap(6.0)
@@ -7517,6 +7533,7 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             content_w,
             k,
         ))
+        .child(el().key("hub-toast-anchor").w_full().h(0.0).a11y_hidden())
         .child(master_virtual_stream(
             s,
             stream_rows,

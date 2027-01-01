@@ -694,12 +694,24 @@ impl AppState {
         } else {
             self.scroll_to_newest_in_hub(tx);
             let env_label = self.env_label_for(&target_env);
-            let msg = if is_batch {
-                format!("Started parallel batch on {env_label}")
+            let (title, raw) = if is_batch {
+                (
+                    "Started parallel batch".to_owned(),
+                    format!("Started parallel batch on {env_label}"),
+                )
             } else {
-                format!("Started “{title_seed}” in background · {env_label}")
+                (
+                    format!("Started “{title_seed}”"),
+                    format!("Started “{title_seed}” in background · {env_label}"),
+                )
             };
-            self.set_notice_banner(msg);
+            self.set_background_launch_toast(
+                title,
+                Some(&env_label),
+                target_env,
+                first_id,
+                raw,
+            );
         }
         true
     }
