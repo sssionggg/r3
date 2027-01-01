@@ -2514,12 +2514,13 @@ fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
     assert_eq!(proj.bands[0].rows[2].thread_id, "t-swap");
     assert_eq!(proj.bands[0].rows[2].level, HqRowLevel::Unread);
 
-    // On Hub, running threads render in the pinned Active Agents live ticker rather than duplicating
-    // ribbon chips, while `t-ch` (PR changes requested) promotes into the pinned Needs decision box.
-    assert!(rt.find("hub-live-ticker").is_some());
-    assert!(rt.find("master-live-chip/env-home/t-live").is_none());
+    assert!(rt.find("master-live-chip/env-home/t-live").is_some());
     assert!(rt.find("master-row/env-home/t-live").is_some());
-    assert!(rt.find("master-row/env-home/t-swap").is_some());
+    let y_swap_while_running = rt.find("master-row/env-home/t-swap").expect("t-swap row").1;
+    let live_title_x_running = rt
+        .find("master-row-title/env-home/t-live")
+        .expect("t-live title while running")
+        .0;
     assert!(rt.find("master-row-pr/env-home/t-ch/263").is_some());
     assert!(rt.find("master-row-pr-ready/env-home/t-ch").is_some());
     assert!(rt.find("master-row-cta/env-home/t-ch").is_some());
@@ -2529,17 +2530,30 @@ fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
         "No Clear read button while 0 rows are read"
     );
 
-    // When `t-live` finishes running, it leaves the Active Agents ticker and enters the chronological
-    // feed cleanly with zero duplicate keys.
+    // When `t-live` finishes running, its header live chip disappears while the feed stays at the
+    // EXACT same vertical Y coordinate and `t-live`'s title stays at the EXACT same X coordinate
+    // (fixed leading indicator gutter -> zero horizontal shift!).
     rt.state
         .thread_by_id_mut("t-live")
         .expect("t-live")
         .status = "ready".to_owned();
     rt.state.master_feed.bump();
-    settle_frames(&mut rt, 24);
-    assert!(rt.find("hub-live-ticker").is_none());
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-live-chip/env-home/t-live").is_none());
     assert!(rt.find("master-row/env-home/t-live").is_some());
+    let live_title_x_idle = rt
+        .find("master-row-title/env-home/t-live")
+        .expect("t-live title when idle")
+        .0;
+    assert!(
+        (live_title_x_running - live_title_x_idle).abs() < 0.5,
+        "Loading spinner must not push title right (running_x={live_title_x_running}, idle_x={live_title_x_idle})"
+    );
     let y_swap_after_finish = rt.find("master-row/env-home/t-swap").expect("t-swap row").1;
+    assert!(
+        (y_swap_while_running - y_swap_after_finish).abs() < 0.5,
+        "Starting/stopping a running thread must not shift feed rows (before={y_swap_while_running}, after={y_swap_after_finish})"
+    );
 
     // Late-arriving prefetched takeaway text on `t-live` must NOT resize the row or shift `t-swap` below it,
     // and hovering `t-swap` must reveal the inline action dock with ZERO title geometry shift.
@@ -2577,6 +2591,7 @@ fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
     // Toggle `By repo` mode on the sticky Hub toolbar and confirm repo subheaders render cleanly.
     rt.click("master-band-mode-repo");
     settle_frames(&mut rt, 2);
+    assert!(rt.find("master-repo/tail/billing-api").is_some());
     assert!(rt.find("master-repo/tail/router-api").is_some());
     assert!(rt.duplicate_keys().is_empty());
     rt.click("master-band-mode-feed");
@@ -7014,13 +7029,14 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     let mut rt = sized(state, 1440.0, 900.0);
     assert!(rt.duplicate_keys().is_empty());
     assert!(
-        rt.find("master-row-l2/env-home/t-decide").is_some(),
-        "Decide row must render a second preview subline"
+        rt.find("master-row-l2/env-home/t-decide").is_some()
+            && rt.find("master-row-l2/env-home/t-read").is_some(),
+        "both Decide and Running rows must render a unified second preview subline"
     );
     assert!(
         rt.find("master-row-takeaway/env-home/t-decide").is_some()
             && rt.find("master-row-takeaway/env-home/t-read").is_some(),
-        "Decide row and active running row should both display live preview/takeaway text"
+        "both Decide and Running rows should display their Line 2 preview subline"
     );
 
     let rect_of = |rt: &Runtime<AppState>, key: &str| -> [f32; 4] {
@@ -7031,17 +7047,12 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             .rect
     };
 
-    // At rest, Decide row is 56px two-line with Line 2 below Line 1, while pure running `t-read`
-    // renders in the compact 28px 1-line Active Agents strip.
+    // At rest, Decide and Running rows have identical two-line height and Line 2 sits below Line 1.
     let decide_rest_hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
     let read_rest_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
     assert!(
-        (decide_rest_hit[3] - 56.0).abs() < 0.5,
-        "Decide ({decide_rest_hit:?}) row must stay 56px two-line height"
-    );
-    assert!(
-        (read_rest_hit[3] - 28.0).abs() < 0.5,
-        "Running live-ticker row ({read_rest_hit:?}) must stay compact 28px height"
+        (decide_rest_hit[3] - read_rest_hit[3]).abs() < 0.5 && (decide_rest_hit[3] - 56.0).abs() < 0.5,
+        "Decide ({decide_rest_hit:?}) and Running ({read_rest_hit:?}) rows must have identical 56px height"
     );
     let rest_l1 = rect_of(&rt, "master-row-l1/env-home/t-decide");
     let rest_l2 = rect_of(&rt, "master-row-l2/env-home/t-decide");
@@ -7141,35 +7152,35 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
         settle_frames(&mut rt, 30);
     }
 
-    // Also verify the compact 1-line Active Agents running row is clickable end-to-end across its
-    // left edge, title, live step text, and right elapsed timer without dead gaps.
+    // Also verify a unified 2-line Read + Running row is clickable across its top/bottom padding,
+    // left edge, Running badge, Line 2 preview subline, and age text on the right.
     let read_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
-    let read_title = rect_of(&rt, "master-row-title/env-home/t-read");
-    let read_step = rect_of(&rt, "master-row-takeaway/env-home/t-read");
+    let read_meta = rect_of(&rt, "master-row-meta/env-home/t-read");
+    let read_l2 = rect_of(&rt, "master-row-l2/env-home/t-read");
     for (label, x, y) in [
-        ("live row top padding", read_hit[0] + 40.0, read_hit[1] + 1.5),
+        ("2-line read top padding", read_hit[0] + 40.0, read_hit[1] + 1.5),
         (
-            "live row bottom padding",
+            "2-line read bottom padding",
             read_hit[0] + 40.0,
             read_hit[1] + read_hit[3] - 1.5,
         ),
         (
-            "live row left edge",
+            "2-line read left edge",
             read_hit[0] + 1.5,
             read_hit[1] + read_hit[3] * 0.5,
         ),
         (
-            "live row title",
-            read_title[0] + read_title[2] * 0.5,
-            read_title[1] + read_title[3] * 0.5,
+            "2-line read Running pill / metadata",
+            read_meta[0] + 12.0,
+            read_meta[1] + read_meta[3] * 0.5,
         ),
         (
-            "live row step preview",
-            read_step[0] + 40.0,
-            read_step[1] + read_step[3] * 0.5,
+            "2-line read Line 2 preview subline",
+            read_l2[0] + 80.0,
+            read_l2[1] + read_l2[3] * 0.5,
         ),
         (
-            "live row elapsed / right edge",
+            "2-line read age / right padding",
             read_hit[0] + read_hit[2] - 3.0,
             read_hit[1] + read_hit[3] * 0.5,
         ),
@@ -9734,10 +9745,11 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
     );
 
     let mut rt = sized(state, 1440.0, 900.0);
-    // Default Option B view: 1-line compact read rows (32px), 1-line Active Agents running row
-    // (`t-read-run`, 28px), and full 2-line (56px) Unread & Decide rows.
+    // Default view: 1-line compact read rows (32px) for plain read rows, and full 2-line (56px)
+    // Decide, Unread, and Running rows right in the chronological stream.
     assert!(rt.find("master-row-l2/env-home/t-decide").is_some());
     assert!(rt.find("master-row-l2/env-home/t-unread").is_some());
+    assert!(rt.find("master-row-l2/env-home/t-read-run").is_some());
     assert!(rt.find(&format!("master-custom-l2/{ev_unread_id}")).is_some());
     assert!(
         rt.find("master-row-l2/env-home/t-read-idle").is_none()
@@ -9751,12 +9763,14 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
     );
     assert!(
         rt.find("master-row-takeaway/env-home/t-read-run").is_some()
-            && shows_text(&rt, "Working…"),
-        "running thread renders in the compact Active Agents ticker with its live step"
+            && shows_text(&rt, "Working…")
+            && (info(&rt, "master-row-hit/env-home/t-read-run").rect[3] - 56.0).abs() < 0.5,
+        "running thread renders as a 56px two-line row in the chronological feed with its live step"
     );
 
     // Toggle `1-line read` OFF: plain read rows expand back to unified 56px two-line rows with
-    // aligned 22x22 glyphs, 6px dot gutters, and preview sublines across Unread, Read, and Custom rows.
+    // aligned 22x22 glyphs, 6px dot gutters, and preview sublines across Decide, Unread, Running,
+    // Read, and Custom rows.
     rt.click("hub-read-compact");
     settle_frames(&mut rt, 24);
     assert!(rt.find("master-row-l2/env-home/t-read-idle").is_some());
@@ -9767,48 +9781,46 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
     ));
     assert!(shows_text(&rt, "Webhook connected to Hub."));
 
-    // Uniform 22x22 glyphs, 6px dot gutters, 56px two-line row heights, and aligned preview
-    // sublines across all stream rows (Unread, Read, Custom Unread, Custom Read).
     let glyph_keys = [
+        "master-row-glyph/env-home/t-decide".to_owned(),
         "master-row-glyph/env-home/t-unread".to_owned(),
+        "master-row-glyph/env-home/t-read-run".to_owned(),
         "master-row-glyph/env-home/t-read-idle".to_owned(),
         format!("master-custom-glyph/{ev_unread_id}"),
         format!("master-custom-glyph/{ev_read_id}"),
     ];
     let dot_keys = [
+        "master-row-dot/env-home/t-decide".to_owned(),
         "master-row-dot/env-home/t-unread".to_owned(),
+        "master-row-dot/env-home/t-read-run".to_owned(),
         "master-row-dot/env-home/t-read-idle".to_owned(),
         format!("master-custom-dot/{ev_unread_id}"),
         format!("master-custom-dot/{ev_read_id}"),
     ];
     let hit_keys = [
+        "master-row-hit/env-home/t-decide".to_owned(),
         "master-row-hit/env-home/t-unread".to_owned(),
+        "master-row-hit/env-home/t-read-run".to_owned(),
         "master-row-hit/env-home/t-read-idle".to_owned(),
         format!("master-custom-hit/{ev_unread_id}"),
         format!("master-custom-hit/{ev_read_id}"),
     ];
     let title_keys = [
+        "master-row-title/env-home/t-decide".to_owned(),
         "master-row-title/env-home/t-unread".to_owned(),
+        "master-row-title/env-home/t-read-run".to_owned(),
         "master-row-title/env-home/t-read-idle".to_owned(),
         format!("master-custom-title/{ev_unread_id}"),
         format!("master-custom-title/{ev_read_id}"),
     ];
     let takeaway_keys = [
+        "master-row-takeaway/env-home/t-decide".to_owned(),
         "master-row-takeaway/env-home/t-unread".to_owned(),
+        "master-row-takeaway/env-home/t-read-run".to_owned(),
         "master-row-takeaway/env-home/t-read-idle".to_owned(),
         format!("master-custom-takeaway/{ev_unread_id}"),
         format!("master-custom-takeaway/{ev_read_id}"),
     ];
-
-    // Promoted Decide row in the pinned deck also uses the exact 22x22 glyph and 56px height.
-    let decide_glyph = info(&rt, "master-row-glyph/env-home/t-decide").rect;
-    let decide_hit = info(&rt, "master-row-hit/env-home/t-decide").rect;
-    assert!(
-        (decide_glyph[2] - 22.0).abs() < 0.1
-            && (decide_glyph[3] - 22.0).abs() < 0.1
-            && (decide_hit[3] - 56.0).abs() < 0.5,
-        "promoted Decide row must keep 22x22 glyph and 56px height: glyph={decide_glyph:?} hit={decide_hit:?}"
-    );
 
     let first_glyph = info(&rt, &glyph_keys[0]).rect;
     let first_dot = info(&rt, &dot_keys[0]).rect;
@@ -9861,7 +9873,7 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
     // row height, and the Y position of the row below it.
     let unread_hit_before = info(&rt, "master-row-hit/env-home/t-unread").rect;
     let unread_title_before = info(&rt, "master-row-title/env-home/t-unread").rect;
-    let below_y_before = info(&rt, &format!("master-custom-hit/{ev_unread_id}")).rect[1];
+    let below_y_before = info(&rt, "master-row-hit/env-home/t-read-run").rect[1];
     rt.click("master-row-peek/env-home/t-unread");
     settle_frames(&mut rt, 2);
     rt.click("master-sheet-close");
@@ -9869,7 +9881,7 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
 
     let unread_hit_after = info(&rt, "master-row-hit/env-home/t-unread").rect;
     let unread_title_after = info(&rt, "master-row-title/env-home/t-unread").rect;
-    let below_y_after = info(&rt, &format!("master-custom-hit/{ev_unread_id}")).rect[1];
+    let below_y_after = info(&rt, "master-row-hit/env-home/t-read-run").rect[1];
     assert!(
         rt.find("master-row-takeaway/env-home/t-unread").is_some()
             && shows_text(
@@ -10232,9 +10244,9 @@ fn hub_new_work_surfaces_immediately_at_top_even_when_stream_hovered_filtered_or
     settle_frames(&mut rt, 4);
     let targets = rt.state.master_triage_targets();
     assert_eq!(
-        targets.first().map(|(_, t, _)| t.as_str()),
+        targets.last().map(|(_, t, _)| t.as_str()),
         Some("t-ext-live"),
-        "newly arrived running work must surface immediately in the pinned Active Agents deck even while stream is hovered; got {targets:?}"
+        "newly arrived running work must appear immediately at the bottom even while stream is hovered; got {targets:?}"
     );
     let pos_old00 = targets
         .iter()
@@ -10307,9 +10319,15 @@ fn hub_new_work_surfaces_immediately_at_top_even_when_stream_hovered_filtered_or
     );
     let after_targets = rt.state.master_triage_targets();
     assert_eq!(
-        after_targets.first().map(|(_, t, _)| t.as_str()),
+        after_targets.last().map(|(_, t, _)| t.as_str()),
         Some(launched_tid.as_str()),
-        "newly launched running work must sort first in the pinned Active Agents deck; got {after_targets:?}"
+        "newly launched work must sort at the bottom after recent server-clock rows; got {after_targets:?}"
+    );
+    assert!(
+        rt.scroll_offset_f64(HUB_SCROLL_KEY).map_or(0.0, |(_, y)| y) > 100.0
+            && !rt.state.master.away_from_newest,
+        "background launch from Hub must scroll hub-scroll back to the newest row at the bottom, got {:?}",
+        rt.scroll_offset_f64(HUB_SCROLL_KEY)
     );
     assert!(
         rt.find(&format!("master-row/env-home/{launched_tid}")).is_some(),
@@ -10376,13 +10394,13 @@ fn hub_pooled_server_new_work_preserves_running_status_across_pre_turn_idle_upda
     }
     assert!(!launched_tid.is_empty());
 
-    // Immediately visible at top of Hub in the pinned Active Agents deck (beating `r-existing`
-    // despite +60s remote clock offset).
+    // Immediately visible at the bottom of the Hub stream (beating `r-existing` despite +60s remote
+    // clock offset).
     let targets = rt.state.master_triage_targets();
     assert_eq!(
-        targets.first().map(|(e, t, _)| (e.as_str(), t.as_str())),
+        targets.last().map(|(e, t, _)| (e.as_str(), t.as_str())),
         Some(("env-remote", launched_tid.as_str())),
-        "remote background launch must surface immediately in the pinned Active Agents deck; got {targets:?}"
+        "remote background launch must surface immediately at the bottom of the Hub stream; got {targets:?}"
     );
 
     // 1. Intermediate `idle` ThreadUpdated while `launchThread` is still in flight (worktree setup)
@@ -13491,7 +13509,7 @@ fn hub_option_b_hybrid_deck_sticky_toolbar_compact_read_and_live_steps() {
         ..Default::default()
     });
 
-    // 1. Conflicting PR blocker (unread Decide -> promoted to `hub-pinned-decides`).
+    // 1. Conflicting PR blocker (stays inline in the chronological feed).
     let mut t_conflict = test_thread("t-conflict", "proj-core", "Parser fallback mismatch");
     t_conflict.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 120_000).into());
     t_conflict.pull_requests.push(ThreadPullRequestLink {
@@ -13512,7 +13530,7 @@ fn hub_option_b_hybrid_deck_sticky_toolbar_compact_read_and_live_steps() {
         ..Default::default()
     });
 
-    // 2. Merge-ready PR thread (already read -> promoted to compact 1-line `hub-pinned-ready` with Merge CTA).
+    // 2. Merge-ready PR thread (stays inline in the chronological feed).
     let mut t_ready = test_thread("t-ready", "proj-core", "PR 3928 benchmark pass");
     t_ready.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 600_000).into());
     t_ready.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 300_000).into());
@@ -13535,11 +13553,11 @@ fn hub_option_b_hybrid_deck_sticky_toolbar_compact_read_and_live_steps() {
         ..Default::default()
     });
 
-    // 3. Running thread with a real live command step (replaces dead "Working…" in `hub-live-ticker`).
+    // 3. Running thread with a real live command step (streams inline in the chronological feed).
     let mut t_live = test_thread("t-live", "proj-r3", "Tagging controls not working");
     t_live.status = "running".to_owned();
     t_live.active_run_id = Some("run-live".into());
-    t_live.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 180_000).into());
+    t_live.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 60_000).into());
     state.timelines.insert(
         "t-live".to_owned(),
         vec![
@@ -13548,7 +13566,7 @@ fn hub_option_b_hybrid_deck_sticky_toolbar_compact_read_and_live_steps() {
                 message_id: "u-live".to_owned(),
                 text: "Fix tag popover focus".to_owned(),
                 attachments: Vec::new(),
-                timestamp: iso8601_utc_from_epoch_ms(now_ms - 180_000),
+                timestamp: iso8601_utc_from_epoch_ms(now_ms - 60_000),
                 automation: None,
             },
             TimelineItem::CommandExecution(Box::new(CommandExecutionItem {
@@ -13638,54 +13656,68 @@ fn hub_option_b_hybrid_deck_sticky_toolbar_compact_read_and_live_steps() {
     let mut rt = sized(state, 1440.0, 900.0);
     assert!(rt.duplicate_keys().is_empty());
 
-    // Honest ribbon shows real decision & ready counts instead of contradictory "All clear".
-    assert!(says(&rt, "1 needs decision"));
-    assert!(says(&rt, "1 ready to merge"));
-    assert!(!says(&rt, "All clear"));
-    assert!(shows(&rt, "master-ambient-ready"));
+    // Without live runtime asks or custom Decide events, the top ribbon stays `All clear` and no
+    // pinned Needs-you / Ready / Active box pulls threads out of the chronological feed.
+    assert!(says(&rt, "All clear"));
+    assert!(!shows(&rt, "master-needs-you-section"));
+    assert!(!shows(&rt, "master-ambient-ready"));
+    assert!(shows(&rt, "master-live-chip/env-home/t-live"));
 
-    // Pinned Action Deck contains Decide card, 1-line Ready strip with Merge CTA, and Live Ticker
-    // displaying the real running command step instead of "Working…".
-    assert!(shows(&rt, "hub-pinned-decides"));
-    assert!(shows(&rt, "hub-pinned-ready"));
-    assert!(shows(&rt, "master-row-merge/env-home/t-ready"));
-    assert!(shows(&rt, "hub-live-ticker"));
-    assert!(shows_text(&rt, "Running cargo test popovers"));
-
-    // Clicking Merge #3928 opens the PR slide-over sheet cleanly.
-    rt.click("master-row-merge/env-home/t-ready");
-    settle_frames(&mut rt, 3);
-    assert_eq!(
-        rt.state.master_top_sheet_pr(),
-        Some(("env-home", "acme/core-engine#3928"))
-    );
-    rt.state.close_all_master_sheets();
-    settle_frames(&mut rt, 30);
-
-    // Clicking `hub-live-ticker-toggle` folds the active list down to a 1-line ticker bar.
-    rt.click("hub-live-ticker-toggle");
-    settle_frames(&mut rt, 2);
-    assert!(!shows(&rt, "master-row/env-home/t-live"));
-    rt.click("hub-live-ticker-toggle");
-    settle_frames(&mut rt, 2);
+    // Conflicting PR, ready PR, and running task all stay inline in chronological order
+    // (`t-read` oldest -> `t-ready` -> `t-conflict` -> `t-live` newest at the bottom).
+    assert!(shows(&rt, "master-row/env-home/t-conflict"));
+    assert!(shows(&rt, "master-row/env-home/t-ready"));
     assert!(shows(&rt, "master-row/env-home/t-live"));
+    assert!((info(&rt, "master-row-hit/env-home/t-live").rect[3] - 56.0).abs() < 0.5);
+    assert!(shows_text(&rt, "Running cargo test popovers"));
+    let targets = rt.state.master_triage_targets();
+    let order: Vec<&str> = targets.iter().map(|(_, t, _)| t.as_str()).collect();
+    assert_eq!(order, vec!["t-read", "t-ready", "t-conflict", "t-live"]);
 
-    // Clicking `hub-pinned-fold` folds the non-blocking pinned cards cleanly and ribbon restores it.
-    rt.click("hub-pinned-fold");
+    // Streaming assistant prose updates the running feed row live in place.
+    rt.update(|s, _| {
+        s.timelines
+            .get_mut("t-live")
+            .unwrap()
+            .push(TimelineItem::AssistantMessage {
+                id: "a-live-stream".to_owned(),
+                message_id: "a-live-stream".to_owned(),
+                text: "Found focus trap in New Work tag menu; patching now.".to_owned(),
+                streaming: true,
+                timestamp: "streaming".to_owned(),
+                meta: None,
+            });
+    });
     settle_frames(&mut rt, 2);
-    assert!(!shows(&rt, "hub-pinned-decides") && !shows(&rt, "hub-pinned-ready"));
-    rt.click("master-ambient-ready");
+    assert!(shows_text(
+        &rt,
+        "Found focus trap in New Work tag menu; patching now."
+    ));
+
+    // Once that reply finishes and a subsequent turn starts externally, a completed prior-turn
+    // command must NOT resurface ahead of the completed message.
+    rt.update(|s, _| {
+        if let Some(TimelineItem::AssistantMessage { streaming, .. }) =
+            s.timelines.get_mut("t-live").unwrap().last_mut()
+        {
+            *streaming = false;
+        }
+    });
     settle_frames(&mut rt, 2);
-    assert!(shows(&rt, "hub-pinned-decides") && shows(&rt, "hub-pinned-ready"));
+    assert!(
+        !shows_text(&rt, "Running cargo test popovers"),
+        "completed assistant message must stop running-step scan from leaking older commands"
+    );
 
     // Plain read row starts compact (32px), hides without dismissing via `hub-read-hide` (showing
-    // `master-hidden-read-notice`), and expands to 56px when `hub-read-compact` is toggled off.
+    // `master-hidden-read-notice` only when no other rows exist, or hiding cleanly alongside active
+    // rows), and expands to 56px when `hub-read-compact` is toggled off.
     assert!((info(&rt, "master-row-hit/env-home/t-read").rect[3] - 32.0).abs() < 0.5);
     rt.click("hub-read-hide");
     settle_frames(&mut rt, 2);
     assert!(!shows(&rt, "master-row/env-home/t-read"));
-    assert!(shows(&rt, "master-hidden-read-notice"));
-    rt.click("hub-hidden-read-show");
+    assert!(shows(&rt, "master-row/env-home/t-live"));
+    rt.click("hub-read-hide");
     settle_frames(&mut rt, 2);
     assert!(shows(&rt, "master-row/env-home/t-read"));
 

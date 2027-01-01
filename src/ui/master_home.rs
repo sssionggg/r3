@@ -26,8 +26,8 @@ use rune_kit::{ButtonVariant, ControlSize, Kit, Placement, Popover, TextArea};
 use crate::app::{
     AppState, AttentionItem, AttentionKind, CUSTOM_EVENT_ROW_ENV, HqCustomEventRow,
     HqDecideReason, HqLiveItem, HqPrFact, HqPrPickerState, HqPrState, HqProjection, HqReceiptItem,
-    HqRowLevel, HqThreadRow, HqTurnSpan, HUB_SCROLL_KEY, HubFrom, HubRibbonSummary,
-    MASTER_INPUT_KEY, MasterComposerMode, MasterSheetKind, MasterSheetLayer, NeedsYouSlot,
+    HqRowLevel, HqThreadRow, HqTurnSpan, HUB_SCROLL_KEY, HubFrom, MASTER_INPUT_KEY,
+    MasterComposerMode, MasterSheetKind, MasterSheetLayer, NeedsYouSlot,
     master_feed::{
         clean_preview_excerpt, extract_assistant_takeaway_from_items,
         extract_plan_takeaway_from_items, extract_running_step_from_items, norm_env_id,
@@ -48,7 +48,7 @@ use crate::ui::master_thread::{
 use crate::ui::theme::{
     Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_ALERT, ICON_CHECK, ICON_CHECK_CIRCLE,
     ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_MAIL,
-    ICON_MAIL_OPEN, ICON_PR, ICON_SHIELD, ICON_SPARK, ICON_STOP, SCROLL_FADE, TabStop as _,
+    ICON_MAIL_OPEN, ICON_PR, ICON_SHIELD, ICON_SPARK, SCROLL_FADE, TabStop as _,
     centered_status, elevate_overlay, h_hairline, icon_tile, icon_tooltip, is_dark,
     loading_spinner, pressable, provider_badge_mark, scroll_pane, selection_fill, small_button,
     status_dot, v_hairline,
@@ -205,46 +205,41 @@ fn time_section_label(happened_ms: i64, now_sec: i64) -> &'static str {
     }
 }
 
-/// Extracts a concise live activity description for a currently running thread (preferring
-/// current-turn tool calls, commands, file edits, streaming prose, or background task status over
-/// the generic `"Working…"` fallback).
-fn hq_running_step(s: &AppState, env_id: &str, thread_id: &str, thr: Option<&ThreadShell>) -> String {
-    let slice = s.timeline_slice_in_env(env_id, thread_id);
-    if let Some(step) = extract_running_step_from_items(slice) {
-        return step;
-    }
+/// Extracts a concise live activity description for a currently running thread (background task
+/// description, running subagent count, or latest user prompt).
+fn hq_running_fallback_step(
+    slice: &[TimelineItem],
+    slice_stale: bool,
+    thr: Option<&ThreadShell>,
+    include_prompt_fallback: bool,
+) -> Option<String> {
     if let Some(desc) = thr
         .into_iter()
         .flat_map(|t| t.pending_background_tasks.iter())
         .filter_map(|task| task.description.as_deref())
-        .map(|d| clean_preview_excerpt(d, 120))
+        .map(|d| clean_preview_excerpt(d, 140))
         .find(|d| !d.is_empty())
     {
-        return desc;
+        return Some(desc);
     }
     if let Some(n) = thr.and_then(|t| t.running_subagent_count).filter(|&n| n > 0) {
-        return if n == 1 {
+        return Some(if n == 1 {
             "Running 1 subagent…".to_owned()
         } else {
             format!("Running {n} subagents…")
-        };
+        });
     }
-    for item in slice.iter().rev() {
-        if let TimelineItem::UserMessage { text: body, .. } = item {
-            let ex = clean_preview_excerpt(&plain_user_message_text(body), 120);
-            if !ex.is_empty() {
-                return ex;
+    if include_prompt_fallback && !slice_stale {
+        for item in slice.iter().rev() {
+            if let TimelineItem::UserMessage { text: body, .. } = item {
+                let ex = clean_preview_excerpt(&plain_user_message_text(body), 140);
+                if !ex.is_empty() {
+                    return Some(ex);
+                }
             }
         }
     }
-    if let Some(ex) = thr
-        .and_then(|t| t.latest_visible_message.as_deref())
-        .map(|m| clean_preview_excerpt(&m.text, 120))
-        .filter(|p| !p.is_empty())
-    {
-        return ex;
-    }
-    "Working…".to_owned()
+    None
 }
 
 /// Extracts a clean single-line takeaway for a consolidated `HqThreadRow`.
@@ -265,8 +260,23 @@ fn hq_row_takeaway(s: &AppState, row: &HqThreadRow, thr: Option<&ThreadShell>) -
     let cached = s.master_feed.cached_takeaway(&row.env_id, &row.thread_id);
     let cached_is_fresh = cached.is_some_and(|c| cur_stamp.as_deref() == Some(c.stamp.as_str()));
 
-    if row.is_running && !slice_stale && let Some(step) = extract_running_step_from_items(slice) {
-        return step;
+    if row.is_running {
+        if !slice_stale && let Some(step) = extract_running_step_from_items(slice) {
+            return step;
+        }
+        if row.decide_reason.is_none() {
+            if let Some(step) = hq_running_fallback_step(slice, slice_stale, thr, false) {
+                return step;
+            }
+            if !slice_stale
+                && let Some(TimelineItem::UserMessage { text: body, .. }) = slice.last()
+            {
+                let ex = clean_preview_excerpt(&plain_user_message_text(body), 140);
+                if !ex.is_empty() {
+                    return ex;
+                }
+            }
+        }
     }
 
     if row.decide_reason == Some(HqDecideReason::PlanReady) {
@@ -326,7 +336,10 @@ fn hq_row_takeaway(s: &AppState, row: &HqThreadRow, thr: Option<&ThreadShell>) -
         };
     }
     if row.is_running {
-        return hq_running_step(s, &row.env_id, &row.thread_id, thr);
+        if let Some(step) = hq_running_fallback_step(slice, slice_stale, thr, true) {
+            return step;
+        }
+        return "Working…".to_owned();
     }
     String::new()
 }
@@ -514,11 +527,9 @@ pub const MASTER_RIBBON_TOTAL_H: f32 = MASTER_HEADER_H + 1.0;
 
 /// Full-width top Hub status ribbon shared across Hub Feed and open Threads in the main window.
 pub fn workspace_status_ribbon(s: &AppState, ribbon_w: f32, k: &Kit) -> El {
-    let proj = s.project_hq_stream();
-    let summary = s.hub_ribbon_summary(&proj);
-    // On Hub, the inline pinned Live Ticker shows every running agent; reserve ribbon chips for
-    // open Thread views where the Hub deck isn't on screen.
-    let show_live_chips = ribbon_w >= 960.0 && !s.is_master_page_active();
+    let needs_count = s.hub_needs_count();
+    let live = s.master_live_items();
+    let show_live_chips = ribbon_w >= 960.0;
     col()
         .key("hub-status-ribbon")
         .motion(Spring::NONE)
@@ -527,20 +538,20 @@ pub fn workspace_status_ribbon(s: &AppState, ribbon_w: f32, k: &Kit) -> El {
         .child(master_header_bar(
             s,
             show_live_chips,
-            summary,
-            &proj.live,
+            needs_count,
+            &live,
             k,
         ))
         .child(h_hairline(k).key("master-home-header-div"))
 }
 
 /// Top Ambient Live Bar shared by the consolidated Hub shell (`WorkspaceTab::Master` + Threads).
-/// Always fixed at `h(MASTER_HEADER_H)` so running threads starting or finishing never shift the
-/// scroll viewport below.
+/// Always fixed at `h(MASTER_HEADER_H)` — including live working chips — so running threads
+/// starting or finishing never shift the scroll viewport below.
 fn master_header_bar(
     s: &AppState,
     show_live_chips: bool,
-    summary: HubRibbonSummary,
+    needs_count: usize,
     live: &[HqLiveItem],
     k: &Kit,
 ) -> El {
@@ -692,25 +703,8 @@ fn master_header_bar(
             .color(c.text_faint),
         );
 
-    // Honest Ambient Needs Decision pill: reflects runtime asks, custom Decide events, AND unread
-    // thread blockers (PR conflicts/CI failures/changes, failed runs, actionable plans). Never
-    // claims "All clear" while decisions or merge-ready PRs are waiting.
-    let decision_count = summary.decision_count;
-    let ready_count = summary.ready_count;
-    let decision_fg = if summary.decision_has_danger {
-        c.danger.fg
-    } else {
-        c.warning.fg
-    };
-    let needs_label = if decision_count == 1 {
-        "1 needs decision".to_owned()
-    } else if decision_count > 1 {
-        format!("{decision_count} need decision")
-    } else if ready_count > 0 {
-        "No blockers".to_owned()
-    } else {
-        "All clear".to_owned()
-    };
+    // Ambient Needs You pill (status indicator when clear; closes open sheets to reveal inline
+    // Needs You cards when attention items are waiting).
     let mut needs_pill = row()
         .key("master-ambient-needs")
         .h(24.0)
@@ -719,42 +713,45 @@ fn master_header_bar(
         .radius(12.0)
         .center_y()
         .shrink_by(0.0)
-        .fill(if decision_count > 0 {
-            decision_fg.alpha(0.14)
+        .fill(if needs_count > 0 {
+            c.warning.fg.alpha(0.14)
         } else {
             c.layer_02
         })
         .border(
             1.0,
-            if decision_count > 0 {
-                decision_fg.alpha(0.35)
+            if needs_count > 0 {
+                c.warning.fg.alpha(0.35)
             } else {
                 c.border_weak
             },
         )
-        .child(status_dot(if decision_count > 0 {
-            decision_fg
+        .child(status_dot(if needs_count > 0 {
+            c.warning.fg
         } else {
             c.success.fg
         }))
         .child(
-            text(needs_label.clone())
-                .font(k.ty.small_medium)
-                .color(if decision_count > 0 {
-                    decision_fg
-                } else {
-                    c.text_muted
-                })
-                .nowrap(),
+            text(if needs_count == 0 {
+                "All clear".to_owned()
+            } else {
+                format!("{needs_count} need you")
+            })
+            .font(k.ty.small_medium)
+            .color(if needs_count > 0 {
+                c.warning.fg
+            } else {
+                c.text_muted
+            })
+            .nowrap(),
         );
-    if decision_count > 0 {
+    if needs_count > 0 {
         needs_pill = needs_pill
             .role("button")
             .tab_stop(k)
-            .label(needs_label)
+            .label(format!("{needs_count} need you"))
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut AppState, tx: &mut Tx| {
-                s.master_feed.expand_pinned_deck();
                 s.close_all_master_sheets();
                 if !s.is_master_page_active() {
                     s.open_master_home(tx);
@@ -763,41 +760,6 @@ fn master_header_bar(
                 }
             });
     }
-
-    let ready_pill = (ready_count > 0).then(|| {
-        let lbl = format!("{ready_count} ready to merge");
-        row()
-            .key("master-ambient-ready")
-            .role("button")
-            .tab_stop(k)
-            .label(lbl.clone())
-            .h(24.0)
-            .px(8.0)
-            .gap(5.0)
-            .radius(12.0)
-            .center_y()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .fill(c.success.fg.alpha(0.13))
-            .border(1.0, c.success.fg.alpha(0.30))
-            .hover_fill(c.success.fg.alpha(0.22))
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                s.master_feed.expand_pinned_deck();
-                s.close_all_master_sheets();
-                if !s.is_master_page_active() {
-                    s.open_master_home(tx);
-                } else {
-                    s.focus_active_master_composer_in_window(tx);
-                }
-            })
-            .child(status_dot(c.success.fg))
-            .child(
-                text(lbl)
-                    .font(k.ty.small_medium)
-                    .color(c.success.fg)
-                    .nowrap(),
-            )
-    });
 
     let new_work_btn = icon_tooltip(
         small_button("", "+ New work", ButtonVariant::Outline)
@@ -822,8 +784,6 @@ fn master_header_bar(
         .shrink_by(0.0)
         .fill(c.bg_deep)
         .child(title)
-        .child(needs_pill)
-        .children(ready_pill)
         .child(working_pill);
 
     let focused_env = norm_env_id(&s.environment.environment_id);
@@ -917,7 +877,7 @@ fn master_header_bar(
         }
     }
 
-    bar.child(el().grow(1.0)).child(new_work_btn)
+    bar.child(needs_pill).child(el().grow(1.0)).child(new_work_btn)
 }
 
 /// Live Working threads popover rendered below the Ambient Working pill.
@@ -1071,37 +1031,6 @@ pub fn mount_working_popover(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// Converts the unified `HqProjection` into virtualized hairline rows for `master_virtual_stream`.
-/// Items promoted into the pinned Action Deck above the chronological Hub stream.
-/// Every promoted thread is excluded from the lower stream so each thread still has strictly one
-/// canonical row.
-struct HubPinnedDeck<'a> {
-    /// Custom `Decide` events (oldest first, independent of source filter).
-    events: Vec<&'a HqCustomEventRow>,
-    /// Unread thread blockers (`HqRowLevel::Decide`, newest first).
-    decides: Vec<&'a HqThreadRow>,
-    /// Merge-ready threads not already in `decides` (`has_ready_pr()`, newest first).
-    ready: Vec<&'a HqThreadRow>,
-    /// Pure running threads not already in `decides` or `ready` (`is_running`, newest first).
-    pure_running: Vec<&'a HqThreadRow>,
-    /// Total running thread count across matching rows (including running threads in `decides`/`ready`).
-    total_running: usize,
-    /// Normalized `(env_id, thread_id)` keys promoted into this deck (excluded from lower stream).
-    promoted_threads: HashSet<(String, String)>,
-}
-
-impl HubPinnedDeck<'_> {
-    fn is_empty(&self) -> bool {
-        self.events.is_empty()
-            && self.decides.is_empty()
-            && self.ready.is_empty()
-            && self.total_running == 0
-    }
-
-    fn has_action_cards(&self) -> bool {
-        !self.events.is_empty() || !self.decides.is_empty() || !self.ready.is_empty()
-    }
-}
-
 fn is_clearable_read_thread(row: &HqThreadRow) -> bool {
     row.level == HqRowLevel::Read
         && row.decide_reason.is_none()
@@ -1145,98 +1074,15 @@ fn shows_event_for(from: &HubFrom, ev: &HqCustomEventRow) -> bool {
         }
 }
 
-fn collect_pinned_deck<'a>(
-    s: &AppState,
-    proj: &'a HqProjection,
-    slots: &[NeedsYouSlot],
-) -> HubPinnedDeck<'a> {
-    let from = s.hub_from();
-    let focused = norm_env_id(&s.environment.environment_id);
-    // Threads already represented as live cards in `NeedsYouSlot` (approvals, questions, secrets,
-    // Failed, PlanReady) must not render a duplicate row inside `hub-pinned-decides`.
-    let slot_threads: HashSet<(String, String)> = slots
-        .iter()
-        .filter_map(|slot| match slot {
-            NeedsYouSlot::Live(item) if item.kind != AttentionKind::Workflow => Some((
-                norm_env_id(item.resolved_env_id(&focused)),
-                item.thread_id.clone(),
-            )),
-            _ => None,
-        })
-        .collect();
-    let events = decide_events(proj);
-    let mut decides: Vec<&'a HqThreadRow> = Vec::new();
-    let mut ready: Vec<&'a HqThreadRow> = Vec::new();
-    let mut pure_running: Vec<&'a HqThreadRow> = Vec::new();
-    let mut total_running = 0usize;
-    let mut promoted_threads: HashSet<(String, String)> = HashSet::new();
-
-    for band in &proj.bands {
-        for row in &band.rows {
-            if !shows_thread_for(&from, row) || is_multi_member_batch(s, row) {
-                continue;
-            }
-            if row.is_running {
-                total_running += 1;
-            }
-            let key = (norm_env_id(&row.env_id), row.thread_id.clone());
-            if row.level == HqRowLevel::Decide && !slot_threads.contains(&key) {
-                if promoted_threads.insert(key) {
-                    decides.push(row);
-                }
-            } else if row.has_ready_pr()
-                && row.decide_reason.is_none()
-                && !slot_threads.contains(&key)
-            {
-                if promoted_threads.insert(key) {
-                    ready.push(row);
-                }
-            } else if row.is_running
-                && row.level != HqRowLevel::Decide
-                && !slot_threads.contains(&key)
-                && promoted_threads.insert(key)
-            {
-                pure_running.push(row);
-            }
-        }
-    }
-
-    let newest_first = |a: &&HqThreadRow, b: &&HqThreadRow| {
-        b.sort_ms
-            .cmp(&a.sort_ms)
-            .then_with(|| a.thread_id.cmp(&b.thread_id))
-    };
-    decides.sort_by(newest_first);
-    ready.sort_by(newest_first);
-    pure_running.sort_by(newest_first);
-
-    HubPinnedDeck {
-        events,
-        decides,
-        ready,
-        pure_running,
-        total_running,
-        promoted_threads,
-    }
-}
-
 /// Counts clearable plain read rows across all visible Hub bands and collects their entry IDs for
 /// the sticky Hub toolbar's `Clear N read` and `Hide read` controls.
-fn collect_clearable_read(
-    s: &AppState,
-    proj: &HqProjection,
-    deck: &HubPinnedDeck<'_>,
-) -> (usize, Vec<String>) {
+fn collect_clearable_read(s: &AppState, proj: &HqProjection) -> (usize, Vec<String>) {
     let from = s.hub_from();
     let mut count = 0usize;
     let mut entry_ids: Vec<String> = Vec::new();
     for band in &proj.bands {
         for row in &band.rows {
             if !shows_thread_for(&from, row) || is_multi_member_batch(s, row) {
-                continue;
-            }
-            let key = (norm_env_id(&row.env_id), row.thread_id.clone());
-            if deck.promoted_threads.contains(&key) {
                 continue;
             }
             if is_clearable_read_thread(row) {
@@ -1257,12 +1103,7 @@ fn collect_clearable_read(
     (count, entry_ids)
 }
 
-fn build_master_virtual_rows_from(
-    s: &AppState,
-    proj: &HqProjection,
-    deck: &HubPinnedDeck<'_>,
-    has_slots: bool,
-) -> Vec<MasterVirtualRow> {
+fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<MasterVirtualRow> {
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
     let mut rows = Vec::new();
 
@@ -1388,12 +1229,6 @@ fn build_master_virtual_rows_from(
                     }
                     continue;
                 }
-            }
-            if deck
-                .promoted_threads
-                .contains(&(norm_env_id(&row.env_id), row.thread_id.clone()))
-            {
-                continue;
             }
             if hide_read && is_clearable_read_thread(row) {
                 hidden_read_count += 1;
@@ -1566,7 +1401,7 @@ fn build_master_virtual_rows_from(
             rows.push(MasterVirtualRow::HiddenReadNotice {
                 count: hidden_read_count,
             });
-        } else if !has_slots && deck.is_empty() {
+        } else {
             rows.push(MasterVirtualRow::StarterEmpty);
         }
     }
@@ -1586,57 +1421,20 @@ fn decide_events(proj: &HqProjection) -> Vec<&HqCustomEventRow> {
 }
 
 /// Returns `(env_id, thread_id, element_key)` in the EXACT top-to-bottom visual order rendered by
-/// the pinned Action Deck + `master_virtual_stream`, so `j` / `k` keyboard triage walks visible
-/// rows deterministically.
+/// `master_virtual_stream`, so `j` / `k` keyboard triage walks rows deterministically.
 pub(crate) fn visible_master_triage_targets(s: &AppState) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let proj = s.project_hq_stream();
-    let slots = s.master_needs_you_slots();
-    let has_slots = !slots.is_empty();
-    let deck = collect_pinned_deck(s, &proj, &slots);
-    let deck_open = !s.master_feed.pinned_deck_collapsed || has_slots;
-
-    if deck_open {
-        for ev in &deck.events {
-            if seen.insert((CUSTOM_EVENT_ROW_ENV.to_owned(), ev.id.clone())) {
-                out.push((
-                    CUSTOM_EVENT_ROW_ENV.to_owned(),
-                    ev.id.clone(),
-                    format!("master-custom-row/{}", ev.id),
-                ));
-            }
-        }
-        for row in deck.decides.iter().chain(deck.ready.iter()) {
-            if s.thread_in_env(&row.env_id, &row.thread_id).is_none() {
-                continue;
-            }
-            let env = norm_env_id(&row.env_id);
-            if seen.insert((env.clone(), row.thread_id.clone())) {
-                out.push((
-                    env.clone(),
-                    row.thread_id.clone(),
-                    format!("master-row/{env}/{}", row.thread_id),
-                ));
-            }
-        }
+    for ev in decide_events(&proj) {
+        seen.insert((CUSTOM_EVENT_ROW_ENV.to_owned(), ev.id.clone()));
+        out.push((
+            CUSTOM_EVENT_ROW_ENV.to_owned(),
+            ev.id.clone(),
+            format!("master-custom-row/{}", ev.id),
+        ));
     }
-    if s.master_feed.live_ticker_expanded {
-        for row in &deck.pure_running {
-            if s.thread_in_env(&row.env_id, &row.thread_id).is_none() {
-                continue;
-            }
-            let env = norm_env_id(&row.env_id);
-            if seen.insert((env.clone(), row.thread_id.clone())) {
-                out.push((
-                    env.clone(),
-                    row.thread_id.clone(),
-                    format!("master-row/{env}/{}", row.thread_id),
-                ));
-            }
-        }
-    }
-    for row in build_master_virtual_rows_from(s, &proj, &deck, has_slots) {
+    for row in build_master_virtual_rows_from(s, &proj) {
         match row {
             MasterVirtualRow::ThreadRow { row, .. } => {
                 if s.thread_in_env(&row.env_id, &row.thread_id).is_none() {
@@ -2684,7 +2482,6 @@ fn render_thread_row(
     hide_repo: bool,
     is_last_in_group: bool,
     compact: bool,
-    accent_stripe: Option<Color>,
     feed_w: f32,
     k: &Kit,
 ) -> El {
@@ -3271,8 +3068,8 @@ fn render_thread_row(
         .pr(8.0)
         .py(5.0)
         .gap(if compact { 0.0 } else { 2.0 })
-        .radius(if accent_stripe.is_some() { 0.0 } else { k.radius.sm })
-        .clip_rounded(if accent_stripe.is_some() { 0.0 } else { k.radius.sm })
+        .radius(k.radius.sm)
+        .clip_rounded(k.radius.sm)
         .cursor(Cursor::Pointer)
         .fill(row_fill)
         .hover_fill(if peeked {
@@ -3312,19 +3109,9 @@ fn render_thread_row(
         .children(line2)
         .children(folds);
 
-    let body = if let Some(stripe_col) = accent_stripe {
-        row()
-            .w_full()
-            .items_stretch()
-            .child(el().w(3.0).shrink_by(0.0).fill(stripe_col))
-            .child(inner.grow(1.0).min_w(0.0))
-    } else {
-        inner
-    };
-
     col()
         .w_full()
-        .child(body)
+        .child(inner)
         .children((!is_last_in_group).then(|| {
             h_hairline(k).key(format!("master-row-div/{env_id}/{thread_id}"))
         }))
@@ -4455,7 +4242,6 @@ fn master_virtual_stream(
                         *hide_repo,
                         *is_last_in_group,
                         *compact,
-                        None,
                         feed_w,
                         &k_rc,
                     ),
@@ -5316,741 +5102,53 @@ fn render_needs_you_card(
     card
 }
 
-/// Ultra-compact 1-line green row inside the pinned Action Deck's Ready to Merge strip.
-fn render_ready_strip_row(
-    s: &AppState,
-    row_data: &HqThreadRow,
-    is_last: bool,
-    feed_w: f32,
-    k: &Kit,
-) -> El {
-    let c = &k.c;
-    let narrow = feed_w < ROW_NARROW_W;
-    let very_narrow = feed_w < ROW_VERY_NARROW_W;
-    let env_id = &row_data.env_id;
-    let thread_id = &row_data.thread_id;
-    let thr = s.thread_in_env(env_id, thread_id);
-    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
-    let is_read = row_data.level == HqRowLevel::Read;
-    let peeked = is_peeked_thread_row(s, row_data);
-    let hovered = s
-        .master_feed
-        .hovered_row_key
-        .as_ref()
-        .is_some_and(|(he, ht)| he == env_id && ht == thread_id);
-    let focused = s
-        .master_feed
-        .focused_row_key
-        .as_ref()
-        .is_some_and(|(fe, ft)| fe == env_id && ft == thread_id);
-    let context_open = s
-        .master_feed
-        .context_menu_target
-        .as_ref()
-        .is_some_and(|(ce, ct)| ce == env_id && ct == thread_id);
-
-    let title = thr
-        .map(|t| single_line_title(&t.title))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "Thread".to_owned());
-    let repo = (!narrow)
-        .then(|| {
-            thr.map(|t| s.project_title_in_env(env_id, &t.project_id))
-                .filter(|p| !p.is_empty())
-        })
-        .flatten();
-    let dot_color = (!is_read).then_some(c.text_accent);
-    let lead_glyph = row_glyph(
-        format!("master-row-glyph/{env_id}/{thread_id}"),
-        true,
-        false,
-        Some(c.success.fg),
-        icon(&ICON_CHECK_CIRCLE, 12.0).color(c.success.fg),
-        k,
-    );
-
-    let ready_prs: Vec<HqPrFact> = row_data
-        .prs
-        .iter()
-        .filter(|p| p.state == HqPrState::ReadyToMerge)
-        .cloned()
-        .collect();
-    let pr_pills = render_row_pr_facts(row_data, &title, narrow, k);
-
-    let running_chip = row_data.is_running.then(|| {
-        let elapsed = if very_narrow {
-            "Running".to_owned()
-        } else {
-            thr.and_then(ThreadShell::working_started_secs)
-                .map(|start| {
-                    let secs = (now_sec - start).max(0);
-                    if secs < 60 {
-                        "Running".to_owned()
-                    } else if secs < 3600 {
-                        format!("Running · {}m", secs / 60)
-                    } else {
-                        format!("Running · {}h", secs / 3600)
-                    }
-                })
-                .unwrap_or_else(|| "Running".to_owned())
-        };
-        chip_pill(elapsed, c.text_accent, c.bg_accent.alpha(0.14), k)
-    });
-
-    let merge_cta = ready_prs.first().map(|first| {
-        let multi = ready_prs.len() >= 2;
-        let lbl = if very_narrow {
-            "Merge".to_owned()
-        } else if multi {
-            "Merge PRs".to_owned()
-        } else {
-            format!("Merge #{}", first.number)
-        };
-        let btn_key = format!("master-row-merge/{env_id}/{thread_id}");
-        let o_env = env_id.clone();
-        let o_tid = thread_id.clone();
-        let o_repo = first.repository.clone();
-        let o_num = first.number;
-        let picker_anchor = btn_key.clone();
-        let picker_title = title.clone();
-        let picker_prs = ready_prs.clone();
-        row()
-            .key(btn_key)
-            .role("button")
-            .tab_stop(k)
-            .label(if multi {
-                format!("Review and merge {} ready pull requests", ready_prs.len())
-            } else {
-                format!("Review and merge PR #{}", first.number)
-            })
-            .h(20.0)
-            .px(7.0)
-            .radius(4.5)
-            .center()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .fill(c.success.fg.alpha(0.16))
-            .border(1.0, c.success.fg.alpha(0.35))
-            .hover_fill(c.success.fg.alpha(0.26))
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                if multi {
-                    s.master_feed.toggle_pr_picker(HqPrPickerState {
-                        anchor_key: picker_anchor.clone(),
-                        env_id: o_env.clone(),
-                        thread_id: o_tid.clone(),
-                        title: picker_title.clone(),
-                        prs: picker_prs.clone(),
-                    });
-                } else {
-                    s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
-                }
-            })
-            .child(
-                text(lbl)
-                    .font(k.ty.small_medium)
-                    .color(c.success.fg)
-                    .nowrap(),
-            )
-    });
-
-    let settle_quick = ((hovered || focused) && !narrow).then(|| {
-        let s_env = env_id.clone();
-        let s_tid = thread_id.clone();
-        row()
-            .key(format!("master-row-settle/{env_id}/{thread_id}"))
-            .role("button")
-            .tab_stop(k)
-            .label(format!("Settle {title}"))
-            .size(20.0, 20.0)
-            .radius(4.5)
-            .center()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .hover_fill(c.layer_03)
-            .on_press(move |s: &mut AppState| s.settle_with_folded_events(&s_env, &s_tid))
-            .child(icon(&ICON_CHECK, 10.5).color(c.text_muted))
-    });
-
-    let mut meta = row()
-        .key(format!("master-row-meta/{env_id}/{thread_id}"))
-        .h(22.0)
-        .gap(6.0)
-        .center_y()
-        .shrink_by(0.0);
-    if let Some(repo_name) = repo {
-        meta = meta.child(
-            text(repo_name)
-                .max_w(120.0)
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .truncate(),
-        );
-    }
-    if let Some(rc) = running_chip {
-        meta = meta.child(rc);
-    }
-    if !very_narrow {
-        for pill in pr_pills {
-            meta = meta.child(pill);
-        }
-    }
-    meta = meta.children(settle_quick).children(merge_cta);
-
-    let row_fill = if peeked {
-        selection_fill(k)
-    } else if focused || context_open {
-        c.layer_02
-    } else if hovered {
-        c.success.fg.alpha(0.08)
-    } else {
-        Color::TRANSPARENT
-    };
-    let p_env = env_id.clone();
-    let p_tid = thread_id.clone();
-    let h_env = env_id.clone();
-    let h_tid = thread_id.clone();
-    let ctx_env = env_id.clone();
-    let ctx_tid = thread_id.clone();
-    let ctx_entries = row_data.entry_ids.clone();
-
-    let inner = row()
-        .key(format!("master-row-hit/{env_id}/{thread_id}"))
-        .role("button")
-        .a11y_selected(peeked)
-        .label(format!("Peek {title}"))
-        .w_full()
-        .h(34.0)
-        .pl(6.0)
-        .pr(8.0)
-        .gap(8.0)
-        .center_y()
-        .clip_x()
-        .cursor(Cursor::Pointer)
-        .fill(row_fill)
-        .hover_fill(if peeked {
-            selection_fill(k)
-        } else {
-            c.success.fg.alpha(0.09)
-        })
-        .on_hover_change(move |s: &mut AppState, over, _| {
-            if over {
-                s.set_master_hovered_row(Some((h_env.clone(), h_tid.clone())));
-            } else if s
-                .master_feed
-                .hovered_row_key
-                .as_ref()
-                .is_some_and(|(ce, ct)| ce == &h_env && ct == &h_tid)
-            {
-                s.set_master_hovered_row(None);
-            }
-        })
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            s.master_peek_thread(p_env.clone(), p_tid.clone());
-            s.focus_active_master_composer_in_window(tx);
-        })
-        .on_secondary_press(move |s: &mut AppState, p, tx| {
-            crate::ui::native_menus::open_master_thread_context_menu(
-                s,
-                ctx_env.clone(),
-                ctx_tid.clone(),
-                ctx_entries.clone(),
-                p,
-                tx,
-            );
-        })
-        .child(
-            row()
-                .key(format!("master-row-peek/{env_id}/{thread_id}"))
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .h(22.0)
-                .gap(ROW_LEAD_GAP)
-                .center_y()
-                .clip_x()
-                .child(row_unread_dot(
-                    format!("master-row-dot/{env_id}/{thread_id}"),
-                    dot_color,
-                ))
-                .child(lead_glyph)
-                .child(
-                    text(title)
-                        .key(format!("master-row-title/{env_id}/{thread_id}"))
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.ui_medium)
-                        .color(c.text_strong)
-                        .truncate(),
-                )
-                .child(el().grow(1.0)),
-        )
-        .child(meta);
-
-    col()
-        .w_full()
-        .child(inner)
-        .children((!is_last).then(|| {
-            h_hairline(k).key(format!("master-row-div/{env_id}/{thread_id}"))
-        }))
-}
-
-fn format_running_elapsed(thr: Option<&ThreadShell>, now_sec: i64) -> String {
-    thr.and_then(ThreadShell::working_started_secs)
-        .map(|start| {
-            let secs = (now_sec - start).max(0);
-            if secs < 60 {
-                "<1m".to_owned()
-            } else if secs < 3600 {
-                format!("{}m", secs / 60)
-            } else {
-                format!("{}h", secs / 3600)
-            }
-        })
-        .unwrap_or_else(|| "live".to_owned())
-}
-
-/// One live step row inside the expanded Active Agents ticker.
-fn render_live_ticker_row(
-    s: &AppState,
-    row_data: &HqThreadRow,
-    is_last: bool,
-    feed_w: f32,
-    k: &Kit,
-) -> El {
-    let c = &k.c;
-    let narrow = feed_w < ROW_NARROW_W;
-    let env_id = &row_data.env_id;
-    let thread_id = &row_data.thread_id;
-    let thr = s.thread_in_env(env_id, thread_id);
-    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
-    let elapsed = format_running_elapsed(thr, now_sec);
-    let peeked = is_peeked_thread_row(s, row_data);
-    let hovered = s
-        .master_feed
-        .hovered_row_key
-        .as_ref()
-        .is_some_and(|(he, ht)| he == env_id && ht == thread_id);
-    let focused = s
-        .master_feed
-        .focused_row_key
-        .as_ref()
-        .is_some_and(|(fe, ft)| fe == env_id && ft == thread_id);
-
-    let title = thr
-        .map(|t| single_line_title(&t.title))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "Thread".to_owned());
-    let step = hq_running_step(s, env_id, thread_id, thr);
-    let repo = (!narrow)
-        .then(|| {
-            thr.map(|t| s.project_title_in_env(env_id, &t.project_id))
-                .filter(|p| !p.is_empty())
-        })
-        .flatten();
-    let pr_pills = render_row_pr_facts(row_data, &title, true, k);
-
-    let settle_btn = (hovered || focused).then(|| {
-        let s_env = env_id.clone();
-        let s_tid = thread_id.clone();
-        row()
-            .key(format!("master-row-settle/{env_id}/{thread_id}"))
-            .role("button")
-            .tab_stop(k)
-            .label(format!("Settle {title}"))
-            .size(18.0, 18.0)
-            .radius(4.0)
-            .center()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .hover_fill(c.layer_03)
-            .on_press(move |s: &mut AppState| s.settle_with_folded_events(&s_env, &s_tid))
-            .child(icon(&ICON_CHECK, 9.5).color(c.text_muted))
-    });
-    let stop_btn = (hovered || focused).then(|| {
-        let stop_env = env_id.clone();
-        let stop_tid = thread_id.clone();
-        row()
-            .key(format!("hub-live-stop/{env_id}/{thread_id}"))
-            .role("button")
-            .tab_stop(k)
-            .label(format!("Stop {title}"))
-            .size(18.0, 18.0)
-            .radius(4.0)
-            .center()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .hover_fill(c.danger.fg.alpha(0.18))
-            .on_press(move |s: &mut AppState| s.stop_thread_from_master(&stop_env, &stop_tid))
-            .child(icon(&ICON_STOP, 9.0).color(c.text_muted))
-    });
-    let hide_btn = (hovered || focused).then(|| {
-        let h_ids = row_data.entry_ids.clone();
-        row()
-            .key(format!("master-row-hide/{env_id}/{thread_id}"))
-            .role("button")
-            .tab_stop(k)
-            .label(format!("Hide {title} from Hub"))
-            .size(18.0, 18.0)
-            .radius(4.0)
-            .center()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .hover_fill(c.layer_03)
-            .on_press(move |s: &mut AppState| s.dismiss_master_entries(&h_ids))
-            .child(icon(&ICON_CLOSE, 9.0).color(c.text_faint))
-    });
-
-    let p_env = env_id.clone();
-    let p_tid = thread_id.clone();
-    let h_env = env_id.clone();
-    let h_tid = thread_id.clone();
-    let ctx_env = env_id.clone();
-    let ctx_tid = thread_id.clone();
-    let ctx_entries = row_data.entry_ids.clone();
-
-    let row_fill = if peeked {
-        selection_fill(k)
-    } else if focused {
-        c.layer_02
-    } else if hovered {
-        c.layer_01
-    } else {
-        Color::TRANSPARENT
-    };
-
-    let mut right = row()
-        .h(20.0)
-        .gap(6.0)
-        .center_y()
-        .shrink_by(0.0);
-    if !hovered && !focused {
-        if let Some(repo_name) = repo {
-            right = right.child(
-                text(repo_name)
-                    .max_w(110.0)
-                    .font(k.ty.small)
-                    .color(c.text_faint)
-                    .truncate(),
-            );
-        }
-        for pill in pr_pills.into_iter().take(1) {
-            right = right.child(pill);
-        }
-    }
-    right = right
-        .children(stop_btn)
-        .children(settle_btn)
-        .children(hide_btn)
-        .child(
-            text(elapsed)
-                .font(k.ty.small.mono())
-                .color(c.text_accent)
-                .nowrap(),
-        );
-
-    let inner = row()
-        .key(format!("master-row-hit/{env_id}/{thread_id}"))
-        .role("button")
-        .a11y_selected(peeked)
-        .label(format!("Peek running thread {title}"))
-        .w_full()
-        .h(28.0)
-        .px(10.0)
-        .gap(7.0)
-        .center_y()
-        .clip_x()
-        .cursor(Cursor::Pointer)
-        .fill(row_fill)
-        .hover_fill(if peeked { selection_fill(k) } else { c.layer_01 })
-        .on_hover_change(move |s: &mut AppState, over, _| {
-            if over {
-                s.set_master_hovered_row(Some((h_env.clone(), h_tid.clone())));
-            } else if s
-                .master_feed
-                .hovered_row_key
-                .as_ref()
-                .is_some_and(|(ce, ct)| ce == &h_env && ct == &h_tid)
-            {
-                s.set_master_hovered_row(None);
-            }
-        })
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            s.master_peek_thread(p_env.clone(), p_tid.clone());
-            s.focus_active_master_composer_in_window(tx);
-        })
-        .on_secondary_press(move |s: &mut AppState, p, tx| {
-            crate::ui::native_menus::open_master_thread_context_menu(
-                s,
-                ctx_env.clone(),
-                ctx_tid.clone(),
-                ctx_entries.clone(),
-                p,
-                tx,
-            );
-        })
-        .child(
-            row()
-                .key(format!("master-row-peek/{env_id}/{thread_id}"))
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .h(22.0)
-                .gap(7.0)
-                .center_y()
-                .clip_x()
-                .child(status_dot(c.text_accent))
-                .child(
-                    text(title)
-                        .key(format!("master-row-title/{env_id}/{thread_id}"))
-                        .max_w(if narrow { 140.0 } else { 220.0 })
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small_medium)
-                        .color(c.text_strong)
-                        .truncate(),
-                )
-                .child(text("·").font(k.ty.small).color(c.text_faint).nowrap())
-                .child(
-                    text(step)
-                        .key(format!("master-row-takeaway/{env_id}/{thread_id}"))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .truncate(),
-                ),
-        )
-        .child(right);
-
-    col()
-        .w_full()
-        .shrink_by(0.0)
-        .child(inner)
-        .children((!is_last).then(|| {
-            h_hairline(k).key(format!("master-row-div/{env_id}/{thread_id}"))
-        }))
-}
-
-/// Compact 1-line expandable Active Agents ticker embedded at the bottom of the pinned deck.
-fn render_live_ticker(s: &AppState, deck: &HubPinnedDeck<'_>, inner_w: f32, k: &Kit) -> Option<El> {
-    if deck.total_running == 0 {
-        return None;
-    }
-    let c = &k.c;
-    let expanded = s.master_feed.live_ticker_expanded;
-    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
-    let summary_items: Vec<String> = deck
-        .pure_running
-        .iter()
-        .chain(deck.decides.iter().filter(|r| r.is_running))
-        .chain(deck.ready.iter().filter(|r| r.is_running))
-        .take(5)
-        .map(|row_data| {
-            let thr = s.thread_in_env(&row_data.env_id, &row_data.thread_id);
-            let t = thr
-                .map(|t| single_line_title(&t.title))
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| "Thread".to_owned());
-            let elapsed = format_running_elapsed(thr, now_sec);
-            format!("{t} ({elapsed})")
-        })
-        .collect();
-    let summary_text = summary_items.join(" · ");
-
-    let mut ticker = col()
-        .key("hub-live-ticker")
-        .w_full()
-        .shrink_by(0.0)
-        .radius(k.radius.md)
-        .clip_rounded(k.radius.md)
-        .fill(c.bg_accent.alpha(0.06))
-        .border(1.0, c.text_accent.alpha(0.24))
-        .child(
-            row()
-                .key("hub-live-ticker-toggle")
-                .role("button")
-                .tab_stop(k)
-                .expanded(expanded)
-                .label(format!("{} active agents", deck.total_running))
-                .w_full()
-                .h(28.0)
-                .shrink_by(0.0)
-                .px(10.0)
-                .gap(7.0)
-                .center_y()
-                .clip_x()
-                .cursor(Cursor::Pointer)
-                .hover_fill(c.bg_accent.alpha(0.11))
-                .on_press(|s: &mut AppState| s.master_feed.toggle_live_ticker())
-                .child(loading_spinner(11.0, c.text_accent))
-                .child(
-                    text(format!("{} active", deck.total_running))
-                        .font(k.ty.small_medium)
-                        .color(c.text_accent)
-                        .nowrap(),
-                )
-                .child(
-                    text(summary_text)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .truncate(),
-                )
-                .child(
-                    row()
-                        .gap(4.0)
-                        .center_y()
-                        .shrink_by(0.0)
-                        .child(
-                            text(if expanded { "Hide steps" } else { "Live steps" })
-                                .font(k.ty.small_medium)
-                                .color(c.text_muted)
-                                .nowrap(),
-                        )
-                        .child(
-                            icon(
-                                if expanded {
-                                    &ICON_CHEVRON_UP
-                                } else {
-                                    &ICON_CHEVRON_DOWN
-                                },
-                                9.5,
-                            )
-                            .color(c.text_faint),
-                        ),
-                ),
-        );
-
-    if expanded {
-        ticker = ticker.child(h_hairline(k).key("hub-live-ticker-div"));
-        if deck.pure_running.is_empty() {
-            ticker = ticker.child(
-                row()
-                    .w_full()
-                    .h(26.0)
-                    .px(10.0)
-                    .center_y()
-                    .child(
-                        text("Active agents are shown in Needs you / Ready above.")
-                            .font(k.ty.small)
-                            .color(c.text_faint)
-                            .truncate(),
-                    ),
-            );
-        } else {
-            let last = deck.pure_running.len() - 1;
-            let mut list = col().w_full().children(deck.pure_running.iter().enumerate().map(
-                |(i, row_data)| {
-                    let row_key = format!("master-row/{}/{}", row_data.env_id, row_data.thread_id);
-                    custom::list_row(
-                        "hub-needs/",
-                        &row_key,
-                        render_live_ticker_row(s, row_data, i == last, inner_w, k),
-                    )
-                    .key(row_key)
-                },
-            ));
-            if deck.pure_running.len() > 3 {
-                list = list.max_h(88.0).scroll(ScrollSpec::default());
-            }
-            ticker = ticker.child(list);
-        }
-    }
-
-    Some(ticker)
-}
-
-/// Pinned hybrid Action Deck rendered above the chronological Hub stream ONLY when at least one
-/// approval/question, custom Decide event, unread thread blocker, merge-ready PR, or running agent
-/// is active. Completely absent when quiet so zero canvas space is wasted.
+/// Inline Needs You section rendered directly inside Master ONLY when at least one approval,
+/// question, failure, plan, or Decide-level custom event is active. Completely absent when
+/// `All clear` so zero canvas space is wasted.
 fn master_inline_needs_you_section(
     s: &AppState,
     slots: &[NeedsYouSlot],
-    deck: &HubPinnedDeck<'_>,
+    events: &[&HqCustomEventRow],
+    live_count: usize,
     content_w: f32,
     k: &Kit,
 ) -> Option<El> {
-    if slots.is_empty() && deck.is_empty() {
+    if slots.is_empty() && events.is_empty() {
         return None;
     }
     let solid = crate::ui::custom::kit::solid(k);
     let k = &solid;
     let c = &k.c;
 
-    let live_slots_count = slots
-        .iter()
-        .filter(|sl| matches!(sl, NeedsYouSlot::Live(_)))
-        .count();
-    let needs_action_count = live_slots_count + deck.events.len() + deck.decides.len();
-    let ready_count = deck.ready.len();
-    let has_action_cards = !slots.is_empty() || deck.has_action_cards();
-    let has_danger = deck.decides.iter().any(|r| {
-        matches!(
-            r.decide_reason,
-            Some(
-                HqDecideReason::Failed | HqDecideReason::ChecksFailed | HqDecideReason::Conflicting
-            )
-        )
-    });
-    let inner_w = (content_w - 24.0).max(200.0);
-
     let mut inner = col()
         .key("master-needs-you-section")
-        .motion(Spring::NONE)
         .w_full()
         .min_w(0.0)
         .max_w(STREAM_MAX_W)
         .px(12.0)
-        .py(9.0)
+        .py(10.0)
         .gap(8.0)
         .radius(k.radius.lg)
         .fill(c.layer_01)
         .border(1.0, c.border_weak)
-        .on_hover_change(|s: &mut AppState, over, _| s.set_master_needs_you_hovered(over));
-
-    if has_action_cards {
-        let header_color = if has_danger {
-            c.danger.fg
-        } else if needs_action_count > 0 {
-            c.warning.fg
-        } else {
-            c.success.fg
-        };
-        let header_title = match (needs_action_count, ready_count) {
-            (n, r) if n > 0 && r > 0 => format!("Needs you & Ready ({})", n + r),
-            (n, 0) if n > 0 => format!("Needs you ({n})"),
-            (0, r) => format!("Ready to merge ({r})"),
-            _ => "Needs you".to_owned(),
-        };
-        let can_fold = slots.is_empty();
-        let is_folded = can_fold && s.master_feed.pinned_deck_collapsed;
-
-        inner = inner.child(
+        .on_hover_change(|s: &mut AppState, over, _| s.set_master_needs_you_hovered(over))
+        .child(
             row()
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(status_dot(header_color))
+                .child(status_dot(c.warning.fg))
                 .child(
-                    text(header_title)
+                    text(format!("Needs you ({live_count})"))
                         .font(k.ty.small_medium)
-                        .color(header_color)
+                        .color(c.warning.fg)
                         .nowrap(),
                 )
-                .child(
-                    h_hairline(k)
-                        .key("hub-needs-header-div")
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
+                .child(el().grow(1.0))
                 .children(s.master_feed.needs_you_hover_frozen.then(|| {
                     row()
                         .gap(4.0)
                         .center_y()
-                        .shrink_by(0.0)
                         .child(icon(&ICON_SHIELD, 10.5).color(c.warning.fg))
                         .child(
                             text("Locked")
@@ -6058,179 +5156,75 @@ fn master_inline_needs_you_section(
                                 .color(c.text_faint)
                                 .nowrap(),
                         )
-                }))
-                .children(can_fold.then(|| {
-                    small_button(
-                        "hub-pinned-fold",
-                        if is_folded { "Show" } else { "Fold" },
-                        ButtonVariant::Ghost,
-                    )
-                    .on_press(|s: &mut AppState| s.master_feed.toggle_pinned_deck_collapsed())
-                    .build(k)
                 })),
         );
 
-        if !is_folded {
-            let mut cards_col = col().motion(Spring::NONE).w_full().min_w(0.0).gap(7.0);
-            let mut seen_first_approval = false;
-
-            // Keep compact rows (custom Decide events, promoted PR blockers, 1-line Ready strips)
-            // above tall runtime approval/question cards so none of them sit below a scroll fold.
-            if !deck.events.is_empty() {
-                let last = deck.events.len() - 1;
-                cards_col = cards_col.child(col().w_full().shrink_by(0.0).children(
-                    deck.events.iter().enumerate().map(|(i, ev)| {
-                        custom::list_row(
-                            "hub-needs/",
-                            &format!("master-custom-row/{}", ev.id),
-                            render_custom_event_row(s, ev, false, i == last, false, inner_w, k),
-                        )
-                        .key(format!("master-custom-row/{}", ev.id))
-                        .shrink_by(0.0)
-                    }),
+    let mut cards_col = col().w_full().min_w(0.0).gap(8.0);
+    let mut seen_first_approval = false;
+    // One line each, so that none of them is below a card that has to be scrolled.
+    if !events.is_empty() {
+        let last = events.len() - 1;
+        let row_w = (content_w - 24.0).max(200.0);
+        cards_col = cards_col.child(col().w_full().children(events.iter().enumerate().map(
+            |(i, ev)| {
+                custom::list_row(
+                    "hub-needs/",
+                    &format!("master-custom-row/{}", ev.id),
+                    render_custom_event_row(s, ev, false, i == last, false, row_w, k),
+                )
+                .key(format!("master-custom-row/{}", ev.id))
+            },
+        )));
+    }
+    for slot in slots {
+        match slot {
+            NeedsYouSlot::Live(item) => {
+                let is_first_approval =
+                    if item.kind == AttentionKind::Approval && !seen_first_approval {
+                        seen_first_approval = true;
+                        true
+                    } else {
+                        false
+                    };
+                cards_col = cards_col.child(render_needs_you_card(
+                    s,
+                    item,
+                    is_first_approval,
+                    false,
+                    k,
                 ));
             }
-
-            if !deck.decides.is_empty() {
-                let last = deck.decides.len() - 1;
-                let border_col = if has_danger {
-                    c.danger.fg.alpha(0.28)
-                } else {
-                    c.warning.fg.alpha(0.28)
-                };
+            NeedsYouSlot::ResolvedPlaceholder { stable_key } => {
                 cards_col = cards_col.child(
-                    col()
-                        .key("hub-pinned-decides")
-                        .motion(Spring::NONE)
+                    row()
+                        .key(format!("master-ask-resolved/{stable_key}"))
                         .w_full()
-                        .shrink_by(0.0)
+                        .h(44.0)
+                        .px(10.0)
+                        .gap(6.0)
                         .radius(k.radius.md)
-                        .clip_rounded(k.radius.md)
-                        .fill(c.bg_base)
-                        .border(1.0, border_col)
-                        .children(deck.decides.iter().enumerate().map(|(i, row_data)| {
-                            let stripe = match row_data.decide_reason {
-                                Some(
-                                    HqDecideReason::Failed
-                                    | HqDecideReason::ChecksFailed
-                                    | HqDecideReason::Conflicting,
-                                ) => c.danger.fg,
-                                Some(HqDecideReason::PlanReady) => c.text_accent,
-                                _ => c.warning.fg,
-                            };
-                            let row_key =
-                                format!("master-row/{}/{}", row_data.env_id, row_data.thread_id);
-                            custom::list_row(
-                                "hub-needs/",
-                                &row_key,
-                                render_thread_row(
-                                    s,
-                                    row_data,
-                                    false,
-                                    i == last,
-                                    false,
-                                    Some(stripe),
-                                    (inner_w - 5.0).max(195.0),
-                                    k,
-                                ),
-                            )
-                            .key(row_key)
-                            .shrink_by(0.0)
-                        })),
+                        .center_y()
+                        .fill(c.layer_01.alpha(0.5))
+                        .border(1.0, c.border_weak)
+                        .child(icon(&ICON_CHECK, 12.0).color(c.success.fg))
+                        .child(
+                            text("Handled")
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .nowrap(),
+                        ),
                 );
             }
-
-            if !deck.ready.is_empty() {
-                let last = deck.ready.len() - 1;
-                cards_col = cards_col.child(
-                    col()
-                        .key("hub-pinned-ready")
-                        .motion(Spring::NONE)
-                        .w_full()
-                        .shrink_by(0.0)
-                        .radius(k.radius.md)
-                        .clip_rounded(k.radius.md)
-                        .fill(c.success.fg.alpha(0.04))
-                        .border(1.0, c.success.fg.alpha(0.26))
-                        .children(deck.ready.iter().enumerate().map(|(i, row_data)| {
-                            let row_key =
-                                format!("master-row/{}/{}", row_data.env_id, row_data.thread_id);
-                            custom::list_row(
-                                "hub-needs/",
-                                &row_key,
-                                render_ready_strip_row(
-                                    s,
-                                    row_data,
-                                    i == last,
-                                    (inner_w - 2.0).max(198.0),
-                                    k,
-                                ),
-                            )
-                            .key(row_key)
-                            .shrink_by(0.0)
-                        })),
-                );
-            }
-
-            for slot in slots {
-                match slot {
-                    NeedsYouSlot::Live(item) => {
-                        let is_first_approval =
-                            if item.kind == AttentionKind::Approval && !seen_first_approval {
-                                seen_first_approval = true;
-                                true
-                            } else {
-                                false
-                            };
-                        cards_col = cards_col.child(
-                            render_needs_you_card(s, item, is_first_approval, false, k)
-                                .shrink_by(0.0),
-                        );
-                    }
-                    NeedsYouSlot::ResolvedPlaceholder { stable_key } => {
-                        cards_col = cards_col.child(
-                            row()
-                                .key(format!("master-ask-resolved/{stable_key}"))
-                                .w_full()
-                                .h(44.0)
-                                .shrink_by(0.0)
-                                .px(10.0)
-                                .gap(6.0)
-                                .radius(k.radius.md)
-                                .center_y()
-                                .fill(c.layer_01.alpha(0.5))
-                                .border(1.0, c.border_weak)
-                                .child(icon(&ICON_CHECK, 12.0).color(c.success.fg))
-                                .child(
-                                    text("Handled")
-                                        .font(k.ty.small)
-                                        .color(c.text_faint)
-                                        .nowrap(),
-                                ),
-                        );
-                    }
-                }
-            }
-
-            let weight = slots.len() * 2
-                + deck.events.len()
-                + deck.decides.len()
-                + deck.ready.len().div_ceil(2);
-            if slots.len() > 2 || weight > 5 {
-                cards_col = cards_col.max_h(260.0).scroll(ScrollSpec::default());
-            }
-            inner = inner.child(cards_col);
         }
     }
-
-    if let Some(ticker) = render_live_ticker(s, deck, inner_w, k) {
-        inner = inner.child(ticker);
+    if slots.len() > 2 || slots.len() * 2 + events.len() > 5 {
+        cards_col = cards_col.max_h(260.0).scroll(ScrollSpec::default());
     }
+    inner = inner.child(cards_col);
 
     Some(
         col()
             .key("hub-needs")
-            .motion(Spring::NONE)
             .w_full()
             .px(16.0)
             .pt(8.0)
@@ -8441,10 +7435,15 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
 
     let slots = s.master_needs_you_slots();
     let proj = s.project_hq_stream();
-    let deck = collect_pinned_deck(s, &proj, &slots);
-    let (clearable_read_count, clearable_read_ids) = collect_clearable_read(s, &proj, &deck);
+    let events = decide_events(&proj);
+    let needs_count = slots
+        .iter()
+        .filter(|sl| matches!(sl, NeedsYouSlot::Live(_)))
+        .count()
+        + events.len();
+    let (clearable_read_count, clearable_read_ids) = collect_clearable_read(s, &proj);
     let has_any_repo_choice = proj.bands.iter().any(|b| b.distinct_repo_count >= 2);
-    let stream_rows = build_master_virtual_rows_from(s, &proj, &deck, !slots.is_empty());
+    let stream_rows = build_master_virtual_rows_from(s, &proj);
 
     let composer_block = col()
         .key("master-home-composer-wrap")
@@ -8504,7 +7503,8 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         .children(master_inline_needs_you_section(
             s,
             &slots,
-            &deck,
+            &events,
+            needs_count,
             content_w,
             k,
         ))
