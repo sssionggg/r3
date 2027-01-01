@@ -20,7 +20,7 @@ fn is_stopped_or_cancelled(thread: &ThreadShell) -> bool {
 /// When the thread last produced a result of its own that can be read or marked unread.
 /// For a quiet scheduled check with no reply, falls back to `last_result_at` so an earlier
 /// unread report isn't hidden.
-fn result_completed_ms(thread: &ThreadShell) -> Option<i64> {
+pub(super) fn result_completed_ms(thread: &ThreadShell) -> Option<i64> {
     if is_stopped_or_cancelled(thread) {
         return None;
     }
@@ -30,7 +30,7 @@ fn result_completed_ms(thread: &ThreadShell) -> Option<i64> {
 }
 
 /// Whether the latest run ended without a result of its own to mark unread from menus.
-fn has_nothing_to_show(thread: &ThreadShell) -> bool {
+pub(super) fn has_nothing_to_show(thread: &ThreadShell) -> bool {
     thread.latest_run_quiet == Some(true) || is_stopped_or_cancelled(thread)
 }
 
@@ -261,6 +261,7 @@ impl AppState {
         let env_id = self.environment.environment_id.clone();
         let min_seen_ms = self.latest_hub_decide_event_ms(&env_id, thread_id);
         self.mark_thread_visited_through(thread_id, min_seen_ms);
+        self.master_feed.bump();
         self.sync_dock_badge();
         self.set_notice_banner(if is_side_chat {
             "Marked side chat read"
@@ -293,6 +294,148 @@ impl AppState {
         } else {
             "Marked thread unread"
         });
+    }
+
+    /// Whether a thread on `env_id` (focused or pooled) can be marked unread right now.
+    pub fn can_mark_unread_in_env(&self, env_id: &str, thread: &ThreadShell) -> bool {
+        let env = super::master_feed::norm_env_id(env_id);
+        if super::master_feed::norm_env_id(&self.environment.environment_id) == env {
+            return self.can_mark_unread(thread);
+        }
+        let Some(other) = self.other_servers.get(&env) else {
+            return false;
+        };
+        if thread.is_working_or_waiting()
+            || thread.is_archived()
+            || other.live.draft_threads.contains(&thread.id)
+            || has_nothing_to_show(thread)
+        {
+            return false;
+        }
+        if other.tracks_visits() {
+            other.can_organize() && thread.latest_run_completed_at.is_some()
+        } else {
+            true
+        }
+    }
+
+    /// Whether a thread counts as unread in the Hub feed (including never-visited threads,
+    /// unseen snooze wakes, and unseen Hub Decide alerts) on either the focused server or a
+    /// pooled remote server.
+    pub fn is_hub_thread_unread(&self, env_id: &str, thread: &ThreadShell) -> bool {
+        self.is_thread_unread_in_env(env_id, thread)
+            || self.unseen_snooze_wake_ms_in_env(env_id, thread).is_some()
+            || self
+                .latest_hub_decide_event_ms(env_id, &thread.id)
+                .is_some_and(|ms| {
+                    self.thread_seen_until_ms_in_env(env_id, thread)
+                        .is_none_or(|seen| ms > seen)
+                })
+    }
+
+    /// Whether the user can toggle unread/read for a Hub thread on `env_id`.
+    pub fn can_toggle_hub_thread_unread(&self, env_id: &str, thread: &ThreadShell) -> bool {
+        if self.is_hub_thread_unread(env_id, thread) {
+            let env = super::master_feed::norm_env_id(env_id);
+            if super::master_feed::norm_env_id(&self.environment.environment_id) == env {
+                !self.draft_threads.contains(&thread.id)
+                    && (!self.server_tracks_visits() || self.can_organize_threads())
+            } else {
+                self.other_servers.get(&env).is_some_and(|other| {
+                    !other.live.draft_threads.contains(&thread.id)
+                        && (!other.tracks_visits() || other.can_organize())
+                })
+            }
+        } else {
+            self.can_mark_unread_in_env(env_id, thread)
+        }
+    }
+
+    /// Marks a Hub thread read on either the focused server or a pooled remote server.
+    pub fn mark_thread_read_in_env(&mut self, env_id: &str, thread_id: &str) -> bool {
+        self.close_thread_context_menu();
+        let env = super::master_feed::norm_env_id(env_id);
+        if super::master_feed::norm_env_id(&self.environment.environment_id) == env {
+            let Some(is_side_chat) = self
+                .thread_by_id(thread_id)
+                .filter(|t| {
+                    self.is_hub_thread_unread(&env, t)
+                        && !self.draft_threads.contains(&t.id)
+                        && (!self.server_tracks_visits() || self.can_organize_threads())
+                })
+                .map(ThreadShell::is_side_chat)
+            else {
+                return false;
+            };
+            self.mark_folded_hub_events_read(&env, thread_id);
+            let min_seen_ms = self.latest_hub_decide_event_ms(&env, thread_id);
+            self.mark_thread_visited_through(thread_id, min_seen_ms);
+            self.master_feed.bump();
+            self.sync_dock_badge();
+            self.set_notice_banner(if is_side_chat {
+                "Marked side chat read"
+            } else {
+                "Marked thread read"
+            });
+            return true;
+        }
+        let Some(is_side_chat) = self
+            .other_servers
+            .get(&env)
+            .filter(|other| !other.tracks_visits() || other.can_organize())
+            .and_then(|other| {
+                other
+                    .thread(thread_id)
+                    .filter(|t| {
+                        !other.live.draft_threads.contains(&t.id)
+                            && self.is_hub_thread_unread(&env, t)
+                    })
+                    .map(ThreadShell::is_side_chat)
+            })
+        else {
+            return false;
+        };
+        self.mark_folded_hub_events_read(&env, thread_id);
+        self.mark_thread_visited_elsewhere(&env, thread_id);
+        self.set_notice_banner(if is_side_chat {
+            "Marked side chat read"
+        } else {
+            "Marked thread read"
+        });
+        true
+    }
+
+    /// Marks a Hub thread unread on either the focused server or a pooled remote server.
+    pub fn mark_thread_unread_in_env(&mut self, env_id: &str, thread_id: &str) -> bool {
+        let env = super::master_feed::norm_env_id(env_id);
+        if super::master_feed::norm_env_id(&self.environment.environment_id) == env {
+            let can = self
+                .thread_by_id(thread_id)
+                .is_some_and(|t| self.can_mark_unread(t));
+            if !can {
+                return false;
+            }
+            self.mark_thread_unread(thread_id);
+            true
+        } else {
+            self.mark_thread_unread_elsewhere(&env, thread_id)
+        }
+    }
+
+    /// Toggles unread/read on a Hub thread across both the focused server and pooled servers.
+    pub fn toggle_hub_thread_unread(&mut self, env_id: &str, thread_id: &str) -> bool {
+        let env = super::master_feed::norm_env_id(env_id);
+        let Some(is_unread) = self
+            .thread_in_env(&env, thread_id)
+            .map(|t| self.is_hub_thread_unread(&env, t))
+        else {
+            return false;
+        };
+        if is_unread {
+            self.mark_thread_read_in_env(&env, thread_id)
+        } else {
+            self.mark_thread_unread_in_env(&env, thread_id)
+        }
     }
 
     pub fn toggle_thread_unread(&mut self, thread_id: &str) {

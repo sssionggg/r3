@@ -43,11 +43,11 @@ use crate::ui::composer::flush_textarea_kit;
 use crate::ui::custom;
 use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_area};
 use crate::ui::theme::{
-    Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_ALERT, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_PR, ICON_SHIELD, ICON_SPARK,
-    SCROLL_FADE, TabStop as _, centered_status, elevate_overlay, h_hairline, icon_tooltip, icon_tile, is_dark,
-    loading_spinner, pressable, provider_badge_mark, scroll_pane, selection_fill, small_button,
-    status_dot, v_hairline,
+    Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN,
+    ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_MAIL, ICON_MAIL_OPEN,
+    ICON_PR, ICON_SHIELD, ICON_SPARK, SCROLL_FADE, TabStop as _, centered_status, elevate_overlay,
+    h_hairline, icon_tile, icon_tooltip, is_dark, loading_spinner, pressable, provider_badge_mark,
+    scroll_pane, selection_fill, small_button, status_dot, v_hairline,
 };
 use crate::ui::timeline;
 
@@ -1330,6 +1330,8 @@ fn render_batch_card(
         let peeked = is_peeked_thread(s, env_id, tid);
         let p_env = env_id.to_owned();
         let p_tid = tid.clone();
+        let ctx_env = env_id.to_owned();
+        let ctx_tid = tid.clone();
         member_rows = member_rows.child(
             row()
                 .key(format!("master-batch-member/{band_id}/{env_id}/{tid}"))
@@ -1351,6 +1353,16 @@ fn render_batch_card(
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.master_peek_thread(p_env.clone(), p_tid.clone());
                     s.focus_active_master_composer_in_window(tx);
+                })
+                .on_secondary_press(move |s: &mut AppState, p, tx| {
+                    crate::ui::native_menus::open_master_thread_context_menu(
+                        s,
+                        ctx_env.clone(),
+                        ctx_tid.clone(),
+                        Vec::new(),
+                        p,
+                        tx,
+                    );
                 })
                 .child(status_dot(dot_col))
                 .child(
@@ -2281,6 +2293,11 @@ fn render_thread_row(
         .snooze_menu_target
         .as_ref()
         .is_some_and(|(se, st)| se == env_id && st == thread_id);
+    let context_open = s
+        .master_feed
+        .context_menu_target
+        .as_ref()
+        .is_some_and(|(ce, ct)| ce == env_id && ct == thread_id);
     let show_actions = hovered || focused || snooze_open;
     let replace_cta_on_hover = show_actions && narrow;
     let is_read = row_data.level == HqRowLevel::Read;
@@ -2343,7 +2360,7 @@ fn render_thread_row(
 
     let row_fill = if peeked {
         selection_fill(k)
-    } else if focused || snooze_open {
+    } else if focused || snooze_open || context_open {
         c.layer_02
     } else if hovered {
         c.layer_01
@@ -2780,6 +2797,9 @@ fn render_thread_row(
     let p_tid_row = thread_id.clone();
     let h_env = env_id.clone();
     let h_tid = thread_id.clone();
+    let ctx_env = env_id.clone();
+    let ctx_tid = thread_id.clone();
+    let ctx_entries = row_data.entry_ids.clone();
     let inner = col()
         .key(format!("master-row-hit/{env_id}/{thread_id}"))
         .role("button")
@@ -2795,7 +2815,7 @@ fn render_thread_row(
         .fill(row_fill)
         .hover_fill(if peeked {
             selection_fill(k)
-        } else if focused || snooze_open {
+        } else if focused || snooze_open || context_open {
             c.layer_02
         } else {
             c.layer_01
@@ -2815,6 +2835,16 @@ fn render_thread_row(
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.master_peek_thread(p_env_row.clone(), p_tid_row.clone());
             s.focus_active_master_composer_in_window(tx);
+        })
+        .on_secondary_press(move |s: &mut AppState, p, tx| {
+            crate::ui::native_menus::open_master_thread_context_menu(
+                s,
+                ctx_env.clone(),
+                ctx_tid.clone(),
+                ctx_entries.clone(),
+                p,
+                tx,
+            );
         })
         .child(line1)
         .child(line2)
@@ -2849,6 +2879,7 @@ fn render_folded_events(s: &AppState, row_data: &HqThreadRow, k: &Kit) -> Option
         .contains(&(row_data.env_id.clone(), row_data.thread_id.clone()));
     let line = |ev: &HqCustomEventRow| {
         let id = ev.id.clone();
+        let ctx_id = ev.id.clone();
         let is_new = ev.level == HqRowLevel::Unread;
         let color = if is_new { c.text_base } else { c.text_faint };
         let mut words = ev.title.clone();
@@ -2871,6 +2902,14 @@ fn render_folded_events(s: &AppState, row_data: &HqThreadRow, k: &Kit) -> Option
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.master_peek_custom_event(&id);
                 s.focus_active_master_composer_in_window(tx);
+            })
+            .on_secondary_press(move |s: &mut AppState, p, tx| {
+                crate::ui::native_menus::open_master_custom_event_context_menu(
+                    s,
+                    ctx_id.clone(),
+                    p,
+                    tx,
+                );
             })
             .child(row_glyph(
                 format!("hub-folded-glyph/{}", ev.id),
@@ -2975,6 +3014,11 @@ fn render_custom_event_row(
         .sheet_stack
         .last()
         .is_some_and(|layer| layer.matches_custom_event(ev_id));
+    let context_open = s
+        .master_feed
+        .context_menu_target
+        .as_ref()
+        .is_some_and(|(ce, ct)| ce == CUSTOM_EVENT_ROW_ENV && ct == ev_id);
     let show_actions = hovered || focused;
     let replace_cta_on_hover = show_actions && narrow;
     let is_read = row_data.level == HqRowLevel::Read || row_data.read;
@@ -3017,7 +3061,7 @@ fn render_custom_event_row(
 
     let row_fill = if peeked {
         selection_fill(k)
-    } else if focused {
+    } else if focused || context_open {
         c.layer_02
     } else if hovered {
         c.layer_01
@@ -3444,6 +3488,7 @@ fn render_custom_event_row(
 
     let act_row = ev_id.clone();
     let h_id = ev_id.clone();
+    let ctx_id = ev_id.clone();
     let inner = col()
         .key(format!("master-custom-hit/{ev_id}"))
         .role("button")
@@ -3459,7 +3504,7 @@ fn render_custom_event_row(
         .fill(row_fill)
         .hover_fill(if peeked {
             selection_fill(k)
-        } else if focused {
+        } else if focused || context_open {
             c.layer_02
         } else {
             c.layer_01
@@ -3478,6 +3523,14 @@ fn render_custom_event_row(
         })
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.activate_custom_hub_event(&act_row, tx);
+        })
+        .on_secondary_press(move |s: &mut AppState, p, tx| {
+            crate::ui::native_menus::open_master_custom_event_context_menu(
+                s,
+                ctx_id.clone(),
+                p,
+                tx,
+            );
         })
         .child(line1)
         .child(line2);
@@ -5685,6 +5738,90 @@ fn render_top_sheet_contents(
             let is_settled = thr.is_some_and(ThreadShell::is_settled);
             let is_snoozed = thr.is_some_and(ThreadShell::is_snoozed);
             let can_snooze = thr.is_some_and(|t| s.can_snooze_thread_in_env(env_id, t));
+            let is_unread = thr.is_some_and(|t| s.is_hub_thread_unread(env_id, t));
+            let can_toggle_unread = thr.is_some_and(|t| s.can_toggle_hub_thread_unread(env_id, t));
+            if can_toggle_unread {
+                let u_env = env_id.clone();
+                let u_tid = thread_id.clone();
+                let compact_unread = sheet_w < 680.0;
+                let unread_tip = if is_unread {
+                    "Mark thread read"
+                } else {
+                    "Mark thread unread"
+                };
+                let unread_icon = if is_unread {
+                    &ICON_MAIL_OPEN
+                } else {
+                    &ICON_MAIL
+                };
+                let mut unread_btn = row()
+                    .role("button")
+                    .tab_stop(k)
+                    .label(unread_tip)
+                    .h(24.0)
+                    .radius(6.0)
+                    .shrink_by(0.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(if is_unread {
+                        c.bg_accent.alpha(0.16)
+                    } else {
+                        c.layer_02
+                    })
+                    .border(
+                        1.0,
+                        if is_unread {
+                            c.bg_accent.alpha(0.45)
+                        } else {
+                            c.border_weak
+                        },
+                    )
+                    .hover_fill(if is_unread {
+                        c.bg_accent.alpha(0.22)
+                    } else {
+                        c.layer_03
+                    })
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        let _ = s.toggle_hub_thread_unread(&u_env, &u_tid);
+                        s.focus_active_master_composer_in_window(tx);
+                    });
+                if compact_unread {
+                    unread_btn = unread_btn
+                        .w(26.0)
+                        .center()
+                        .child(icon(unread_icon, 12.5).color(if is_unread {
+                            c.text_accent
+                        } else {
+                            c.text_muted
+                        }));
+                } else {
+                    unread_btn = unread_btn
+                        .px(8.0)
+                        .gap(5.0)
+                        .center_y()
+                        .child(icon(unread_icon, 11.5).color(if is_unread {
+                            c.text_accent
+                        } else {
+                            c.text_muted
+                        }))
+                        .child(
+                            text(if is_unread { "Mark read" } else { "Mark unread" })
+                                .font(k.ty.small_medium)
+                                .color(if is_unread {
+                                    c.text_accent
+                                } else {
+                                    c.text_base
+                                })
+                                .nowrap(),
+                        );
+                }
+                header = header.child(icon_tooltip(
+                    unread_btn,
+                    "master-sheet-unread",
+                    unread_tip,
+                    Some("⇧⌘U"),
+                    Placement::Bottom,
+                ));
+            }
             let sheet_snooze_open = s
                 .master_feed
                 .snooze_menu_target
@@ -6526,6 +6663,18 @@ fn custom_event_sheet(
                 .build(k),
         );
     } else if !ev.is_receipt() {
+        let unread_id = ev.id.clone();
+        actions = actions.child(
+            action(
+                "hub-event-unread",
+                if ev.read { "Mark unread" } else { "Mark read" },
+                ButtonVariant::Outline,
+            )
+            .on_press(move |s: &mut AppState| {
+                let _ = s.toggle_custom_hub_event_unread(&unread_id);
+            })
+            .build(k),
+        );
         let id = ev.id.clone();
         actions = actions.child(
             action("hub-event-resolve", "✓ Resolve", ButtonVariant::Outline)

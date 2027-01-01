@@ -85,12 +85,18 @@ impl<'a> PaletteCmdBuilder<'a> {
                         .is_some_and(|t| self.app.can_regenerate_thread_title(t))
             }
             ToggleUnreadThread => {
-                self.app.on_threads_page()
-                    && self
-                        .app
-                        .unread_target_thread_id()
-                        .and_then(|id| self.app.thread_by_id(id))
-                        .is_some_and(|t| self.app.can_toggle_thread_unread(t))
+                if self.app.is_master_page_active() {
+                    self.app
+                        .hub_unread_target()
+                        .is_some_and(|target| self.app.can_toggle_hub_unread_target(&target))
+                } else {
+                    self.app.on_threads_page()
+                        && self
+                            .app
+                            .unread_target_thread_id()
+                            .and_then(|id| self.app.thread_by_id(id))
+                            .is_some_and(|t| self.app.can_toggle_thread_unread(t))
+                }
             }
             ShareGuestLink => self.app.can_share_guest_link() && self.in_chat && !self.draft,
             ToggleModelPicker | TogglePlanMode => self.writable && self.in_chat && self.has_active,
@@ -522,6 +528,7 @@ impl AppState {
         self.sidebar_thread_menu = None;
         self.sidebar_snooze_menu_thread = None;
         self.master_feed.snooze_menu_target = None;
+        self.master_feed.context_menu_target = None;
         self.custom_snooze = None;
         self.new_group_dialog = None;
         self.draft_hero_project_menu_open = false;
@@ -585,6 +592,29 @@ impl AppState {
             cmd("cmd-github-hub", "Set up GitHub → Hub",
                 "Choose which GitHub events reach Hub, and where they land", None, OpenModal(ActiveModal::GitHubOnboarding)),
         ]);
+        if self.is_master_page_active()
+            && let Some(target) = self.hub_unread_target()
+        {
+            let is_unread = self.is_hub_unread_target_unread(&target);
+            let (title, subtitle) = match target {
+                super::HubUnreadTarget::Thread { .. } => (
+                    if is_unread { "Mark thread read" } else { "Mark thread unread" },
+                    "Mark this thread as unread or read",
+                ),
+                super::HubUnreadTarget::CustomEvent { .. } => (
+                    if is_unread { "Mark event read" } else { "Mark event unread" },
+                    "Mark this Hub event as unread or read",
+                ),
+            };
+            b.push_cmd(
+                "cmd-mark-unread",
+                "Hub",
+                title,
+                subtitle,
+                Some("⇧⌘U"),
+                ToggleUnreadThread,
+            );
+        }
 
         // Active thread actions (Electron CommandPalette parity)
         if let Some(thr) = active {
@@ -625,7 +655,18 @@ impl AppState {
             b.push_group("Current thread", &[
                 cmd("cmd-plan-mode", plan_title, "Toggle between building and planning", Some("⇧⌘A"), TogglePlanMode),
                 cmd("cmd-settle", settle_title, "Move active thread to or from the Settled shelf", Some("⇧⌘S"), ToggleSettleThread),
-                cmd("cmd-mark-unread", unread_title, unread_subtitle, Some("⇧⌘U"), ToggleUnreadThread),
+            ]);
+            if !self.is_master_page_active() {
+                b.push_cmd(
+                    "cmd-mark-unread",
+                    "Current thread",
+                    unread_title,
+                    unread_subtitle,
+                    Some("⇧⌘U"),
+                    ToggleUnreadThread,
+                );
+            }
+            b.push_group("Current thread", &[
                 cmd("cmd-snooze-1h", "Snooze thread for 1 hour", "Hide until later in the Snoozed shelf", None, SnoozeThreadPreset("1h")),
                 cmd("cmd-snooze-tomorrow", "Snooze thread until tomorrow", "Wake tomorrow at 9:00 AM", None, SnoozeThreadPreset("tomorrow")),
                 cmd("cmd-snooze-custom", "Snooze thread until…", "Type a time, such as 1h30m, 14:30 or tomorrow 09:00", None, SnoozeThreadCustom),
@@ -1312,7 +1353,13 @@ impl AppState {
             PaletteAction::ToggleModelPicker => self.toggle_model_picker(),
             PaletteAction::TogglePlanMode => self.toggle_interaction_mode(),
             PaletteAction::ToggleSettleThread => self.toggle_settle_active_thread(),
-            PaletteAction::ToggleUnreadThread => self.toggle_active_thread_unread(),
+            PaletteAction::ToggleUnreadThread => {
+                if self.is_master_page_active() {
+                    let _ = self.toggle_active_hub_unread();
+                } else {
+                    self.toggle_active_thread_unread();
+                }
+            }
             PaletteAction::SnoozeThreadPreset(preset) => {
                 if let Some(tid) = self.selected_thread.clone() {
                     self.snooze_thread_preset(&tid, preset);
@@ -1925,6 +1972,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.sidebar_thread_menu.is_some()
             || s.sidebar_snooze_menu_thread.is_some()
             || s.master_feed.snooze_menu_target.is_some()
+            || s.master_feed.context_menu_target.is_some()
             || s.draft_hero_project_menu_open
             || s.draft_hero_base_menu_open
             || s.new_task.menu_open()
@@ -2237,8 +2285,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('u') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.on_threads_page() && !tx.key_repeat() {
-            s.toggle_active_thread_unread_with_focus(tx.focus_within("right-panel-root"));
+        if !tx.key_repeat() {
+            if s.is_master_page_active() {
+                let _ = s.toggle_active_hub_unread();
+            } else if s.on_threads_page() {
+                s.toggle_active_thread_unread_with_focus(tx.focus_within("right-panel-root"));
+            }
         }
         return true;
     }

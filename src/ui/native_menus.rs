@@ -181,7 +181,11 @@ pub fn open_thread_context_menu(
     menu = menu.item(settle_item);
 
     if can_toggle_unread {
-        let is_unread_shortcut_target = s.unread_target_thread_id() == Some(thread.id.as_str());
+        let is_unread_shortcut_target = if s.is_master_page_active() {
+            s.hub_unread_shortcut_matches_thread(&s.environment.environment_id, &thread.id)
+        } else {
+            s.unread_target_thread_id() == Some(thread.id.as_str())
+        };
         menu = menu.item(with_hint(
             PopupItem::new("mark-unread", if is_unread { "Mark read" } else { "Mark unread" })
                 .symbol(if is_unread { "envelope.open" } else { "envelope.badge" }),
@@ -676,6 +680,7 @@ pub fn open_master_snooze_menu(
     s.close_group_menu();
     s.sidebar_thread_menu = None;
     s.sidebar_snooze_menu_thread = None;
+    s.master_feed.context_menu_target = None;
     s.master_feed.snooze_menu_target = Some((env.clone(), thread_id.clone()));
     s.master_feed.bump();
 
@@ -709,6 +714,307 @@ pub fn open_master_snooze_menu(
     });
 }
 
+/// Opens a native right-click context menu for a Hub feed thread row across either the focused
+/// server or a pooled remote server.
+pub fn open_master_thread_context_menu(
+    s: &mut AppState,
+    env_id: String,
+    thread_id: String,
+    entry_ids: Vec<String>,
+    anchor: impl Into<PopupAnchor>,
+    tx: &mut Tx,
+) {
+    let env = crate::app::master_feed::norm_env_id(&env_id);
+    let Some(thread) = s.thread_in_env(&env, &thread_id).cloned() else {
+        return;
+    };
+    let focused_env = crate::app::master_feed::norm_env_id(&s.environment.environment_id);
+    let is_remote = focused_env != env;
+    let is_draft = if is_remote {
+        s.other_servers
+            .get(&env)
+            .is_some_and(|o| o.live.draft_threads.contains(&thread.id))
+    } else {
+        s.draft_threads.contains(&thread.id)
+    };
+    let is_archived = thread.is_archived();
+    let is_settled = thread.is_settled();
+    let is_snoozed = thread.is_snoozed();
+    let is_pinned = thread.is_pinned();
+    let can_operate = s.can_operate_in_env(&env);
+    let can_organize = if is_remote {
+        s.other_servers.get(&env).is_some_and(|o| o.can_organize())
+    } else {
+        s.can_organize_threads()
+    };
+    let can_settle = can_organize && !is_archived;
+    let can_snooze = s.can_snooze_thread_in_env(&env, &thread);
+    let is_unread = s.is_hub_thread_unread(&env, &thread);
+    let can_toggle_unread = s.can_toggle_hub_thread_unread(&env, &thread);
+    let is_unread_shortcut_target = s.hub_unread_shortcut_matches_thread(&env, &thread.id);
+    let remote_live = !is_remote
+        || s.other_servers
+            .get(&env)
+            .is_some_and(|o| o.reach == Reach::Live);
+    let title = {
+        let t = crate::protocol::single_line_title(&thread.title);
+        if t.is_empty() { "Thread".to_owned() } else { t }
+    };
+    let open_label = if is_remote {
+        format!("Open on {}", s.env_label_for(&env))
+    } else {
+        "Open full thread".to_owned()
+    };
+
+    s.clear_active_tooltip();
+    s.close_group_menu();
+    s.sidebar_thread_menu = None;
+    s.sidebar_snooze_menu_thread = None;
+    s.master_feed.snooze_menu_target = None;
+    s.master_feed.context_menu_target = Some((env.clone(), thread.id.clone()));
+    s.master_feed.bump();
+
+    let mut menu = PopupMenu::new();
+    let mut has_status_section = false;
+    if can_toggle_unread {
+        menu = menu.item(with_hint(
+            PopupItem::new("mark-unread", if is_unread { "Mark read" } else { "Mark unread" })
+                .symbol(if is_unread { "envelope.open" } else { "envelope.badge" }),
+            is_unread_shortcut_target.then_some("mod+shift+u"),
+        ));
+        has_status_section = true;
+    }
+    if is_snoozed {
+        menu = menu.item(
+            PopupItem::new("wake", "Wake")
+                .symbol("bell")
+                .enabled(can_organize),
+        );
+        has_status_section = true;
+    } else if !is_settled {
+        menu = menu.submenu_enabled(
+            "Snooze",
+            snooze_submenu(None, true, s.last_custom_snooze.as_deref()),
+            can_snooze,
+        );
+        has_status_section = true;
+    }
+    if !is_archived {
+        menu = menu.item(
+            PopupItem::new("settle", if is_settled { "Reopen" } else { "Settle" })
+                .symbol(if is_settled {
+                    "arrow.uturn.backward"
+                } else {
+                    "checkmark.circle"
+                })
+                .enabled(can_settle),
+        );
+        has_status_section = true;
+    }
+    if !entry_ids.is_empty() {
+        menu = menu.item(PopupItem::new("hide", "Hide from Hub").symbol("eye.slash"));
+        has_status_section = true;
+    }
+    if has_status_section {
+        menu = menu.separator();
+    }
+
+    menu = menu
+        .item(
+            PopupItem::new("reply", "Reply")
+                .symbol("arrowshape.turn.up.left")
+                .enabled(can_operate),
+        )
+        .item(PopupItem::new("ask-hub", "Ask Hub").symbol("sparkles"))
+        .item(
+            PopupItem::new("open", open_label)
+                .symbol("arrow.up.right.square")
+                .enabled(remote_live),
+        )
+        .separator();
+
+    if !is_remote {
+        menu = menu.item(
+            PopupItem::new("pin", if is_pinned { "Unpin" } else { "Pin" })
+                .symbol(if is_pinned { "pin.slash" } else { "pin" })
+                .enabled(can_operate),
+        );
+        if !is_draft && !is_archived {
+            menu = menu.item(
+                PopupItem::new("popout", "Pop out window").symbol("macwindow.badge.plus"),
+            );
+        }
+    }
+    menu = menu.item(PopupItem::new("copy-id", "Copy thread ID").symbol("doc.on.doc"));
+
+    let tid = thread.id;
+    tx.popup_menu(menu, anchor, move |s: &mut AppState, picked, tx: &mut Tx| {
+        s.master_feed.context_menu_target = None;
+        s.master_feed.bump();
+        let Some(id) = picked else {
+            return;
+        };
+        match id {
+            "mark-unread" => {
+                if is_unread {
+                    let _ = s.mark_thread_read_in_env(&env, &tid);
+                } else {
+                    let _ = s.mark_thread_unread_in_env(&env, &tid);
+                }
+            }
+            "wake" => s.unsnooze_from_master(&env, &tid),
+            "snooze:again" => {
+                if let Some(spec) = s.last_custom_snooze.clone() {
+                    s.snooze_for(
+                        &SnoozeTarget::EnvThread {
+                            env_id: env.clone(),
+                            thread_id: tid.clone(),
+                            advance_sheet: false,
+                        },
+                        &spec,
+                    );
+                }
+            }
+            "snooze:custom" => {
+                s.open_custom_snooze(SnoozeTarget::EnvThread {
+                    env_id: env.clone(),
+                    thread_id: tid.clone(),
+                    advance_sheet: false,
+                });
+                s.apply_pending_layout_effects(tx);
+            }
+            other if other.starts_with("snooze:") => {
+                if let Some(preset) = other.strip_prefix("snooze:") {
+                    let _ = s.snooze_preset_from_master(&env, &tid, preset);
+                }
+            }
+            "settle" => {
+                if is_settled {
+                    s.unsettle_from_master(&env, &tid);
+                } else {
+                    s.settle_with_folded_events(&env, &tid);
+                }
+            }
+            "hide" => s.dismiss_master_entries(&entry_ids),
+            "reply" => {
+                s.enter_master_reply_mode(env.clone(), tid.clone());
+                s.apply_pending_layout_effects(tx);
+            }
+            "ask-hub" => {
+                s.ask_master_about_thread(&env, &tid, title.clone());
+                s.apply_pending_layout_effects(tx);
+            }
+            "open" => s.open_thread_from_master(&env, &tid, tx),
+            "pin" => s.toggle_pin_thread_by_id(&tid),
+            "popout" => s.pop_out_thread(&tid, tx),
+            "copy-id" => {
+                tx.copy(tid);
+                s.set_notice_banner("Copied thread ID");
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Opens a native right-click context menu for a custom Hub event row (or folded event line).
+pub fn open_master_custom_event_context_menu(
+    s: &mut AppState,
+    event_id: String,
+    anchor: impl Into<PopupAnchor>,
+    tx: &mut Tx,
+) {
+    let Some(ev) = s.custom_hub_event(&event_id).filter(|e| e.is_active()).cloned() else {
+        return;
+    };
+    let is_receipt = ev.is_receipt();
+    let is_unread = !ev.read;
+    let can_reopen = ev.resolved && ev.level != crate::hub_events::CustomEventLevel::Receipt;
+    let is_shortcut_target = s.hub_unread_shortcut_matches_custom_event(&ev.id);
+    let live_thread = ev.thread_id.as_deref().and_then(|tid| {
+        let env = ev
+            .env_id
+            .as_deref()
+            .map(crate::app::master_feed::norm_env_id)
+            .unwrap_or_else(|| s.home_master_env_id());
+        s.thread_in_env(&env, tid).map(|_| (env, tid.to_owned()))
+    });
+    let has_url = ev.url.is_some();
+
+    s.clear_active_tooltip();
+    s.close_group_menu();
+    s.sidebar_thread_menu = None;
+    s.sidebar_snooze_menu_thread = None;
+    s.master_feed.snooze_menu_target = None;
+    s.master_feed.context_menu_target = Some((
+        crate::app::CUSTOM_EVENT_ROW_ENV.to_owned(),
+        ev.id.clone(),
+    ));
+    s.master_feed.bump();
+
+    let mut menu = PopupMenu::new();
+    if !is_receipt {
+        menu = menu
+            .item(with_hint(
+                PopupItem::new("mark-unread", if is_unread { "Mark read" } else { "Mark unread" })
+                    .symbol(if is_unread { "envelope.open" } else { "envelope.badge" }),
+                is_shortcut_target.then_some("mod+shift+u"),
+            ))
+            .item(PopupItem::new("resolve", "Resolve").symbol("checkmark.circle"));
+    } else if can_reopen {
+        menu = menu.item(PopupItem::new("reopen", "Reopen").symbol("arrow.uturn.backward"));
+    }
+    menu = menu
+        .item(PopupItem::new("dismiss", "Dismiss").symbol("eye.slash"))
+        .separator()
+        .item(PopupItem::new("inspect", "Inspect").symbol("doc.text"))
+        .item(PopupItem::new("work", "Start a thread").symbol("plus.bubble"))
+        .item(PopupItem::new("ask-hub", "Ask Hub").symbol("sparkles"));
+    if has_url {
+        menu = menu.item(PopupItem::new("open-url", "Open link").symbol("arrow.up.right"));
+    }
+    if live_thread.is_some() {
+        menu = menu.item(PopupItem::new("open-thread", "Open its thread").symbol("arrow.right.circle"));
+    }
+
+    let id = ev.id;
+    tx.popup_menu(menu, anchor, move |s: &mut AppState, picked, tx: &mut Tx| {
+        s.master_feed.context_menu_target = None;
+        s.master_feed.bump();
+        let Some(action) = picked else {
+            return;
+        };
+        match action {
+            "mark-unread" => {
+                if is_unread {
+                    s.mark_custom_hub_event_read(&id);
+                    s.sync_dock_badge();
+                    s.set_notice_banner("Marked event read");
+                } else {
+                    let _ = s.mark_custom_hub_event_unread(&id);
+                }
+            }
+            "resolve" => s.resolve_custom_hub_event(&id),
+            "reopen" => s.reopen_custom_hub_event(&id),
+            "dismiss" => s.dismiss_custom_hub_event(&id),
+            "inspect" => {
+                s.master_peek_custom_event(&id);
+                s.focus_active_master_composer_in_window(tx);
+            }
+            "work" => s.launch_work_from_custom_hub_event(&id, tx),
+            "ask-hub" => s.ask_master_about_custom_hub_event(&id, tx),
+            "open-url" => s.open_custom_hub_event_url(&id, tx),
+            "open-thread" => {
+                if let Some((env, tid)) = live_thread.clone() {
+                    s.mark_custom_hub_event_read(&id);
+                    s.master_peek_thread(env, tid);
+                    s.focus_active_master_composer_in_window(tx);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
 /// Opens a right-click menu for a thread of another server. The rest is for once that is open.
 pub fn open_elsewhere_menu(
     s: &mut AppState,
@@ -722,6 +1028,9 @@ pub fn open_elsewhere_menu(
     let settled = thread.is_settled();
     let is_snoozed = thread.is_snoozed();
     let can_snooze = s.can_snooze_thread_in_env(server_id, thread);
+    let is_unread = s.is_hub_thread_unread(server_id, thread);
+    let can_toggle_unread = s.can_toggle_hub_thread_unread(server_id, thread);
+    let is_unread_shortcut_target = s.hub_unread_shortcut_matches_thread(server_id, thread_id);
     let there = server.reach == Reach::Live;
     let mut menu = PopupMenu::new()
         .item(
@@ -734,6 +1043,13 @@ pub fn open_elsewhere_menu(
                 .symbol(if settled { "arrow.uturn.backward" } else { "checkmark.circle" })
                 .enabled(server.can_organize()),
         );
+    if can_toggle_unread {
+        menu = menu.item(with_hint(
+            PopupItem::new("mark-unread", if is_unread { "Mark read" } else { "Mark unread" })
+                .symbol(if is_unread { "envelope.open" } else { "envelope.badge" }),
+            is_unread_shortcut_target.then_some("mod+shift+u"),
+        ));
+    }
     if is_snoozed {
         menu = menu.item(
             PopupItem::new("wake", "Wake now")
@@ -765,6 +1081,13 @@ pub fn open_elsewhere_menu(
                 s.apply_pending_layout_effects(tx);
             }
             Some("settle") => s.settle_thread_elsewhere(&server_id, &thread_id, !settled),
+            Some("mark-unread") => {
+                if is_unread {
+                    let _ = s.mark_thread_read_in_env(&server_id, &thread_id);
+                } else {
+                    let _ = s.mark_thread_unread_in_env(&server_id, &thread_id);
+                }
+            }
             Some("wake") => {
                 s.unsnooze_thread_elsewhere(&server_id, &thread_id);
             }

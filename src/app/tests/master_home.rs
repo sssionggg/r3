@@ -10945,3 +10945,494 @@ fn hub_decide_rows_mark_read_on_view_keep_pills_and_clear_read_protection() {
     assert!(rt.find(&format!("master-custom-cta/{custom_decide_id}")).is_some());
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_mark_unread_via_context_menu_sheet_header_and_shortcuts() {
+    let (mut state, rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.switch_tab(WorkspaceTab::Master);
+    state.sidebar.set_open(false);
+
+    let now_ms = crate::app::master_feed::now_epoch_ms();
+    state.projects.push(ProjectShell {
+        id: "proj-r3".to_owned(),
+        title: "r3".to_owned(),
+        workspace_root: "/repo/r3".to_owned(),
+        ..Default::default()
+    });
+
+    let mut read_thr = test_thread("t-read", "proj-r3", "Audit quote routing latency");
+    read_thr.latest_run_completed_at = Some("2026-12-30T18:57:00Z".to_owned().into());
+    read_thr.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    let mut run_thr = test_thread("t-run", "proj-r3", "Settle threads in filtered feed");
+    run_thr.status = "running".to_owned();
+    run_thr.active_run_id = Some("run-live".to_owned().into());
+    run_thr.latest_run_started_at = Some("2026-12-30T18:57:30Z".to_owned().into());
+    run_thr.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    state.threads.push(read_thr);
+    state.threads.push(run_thr);
+
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-read".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-run".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-run".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-prev".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 120_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            source: Some("deploy".to_owned()),
+            summary: Some("All healthchecks green".to_owned()),
+            happened_ms: Some(now_ms - 30_000),
+            ..hub_event(
+                "deploy:staging",
+                "Staging deploy succeeded",
+                CustomEventLevel::Unread,
+            )
+        }],
+        None,
+    );
+    let custom_id = state
+        .master_feed
+        .custom_events
+        .iter()
+        .find(|e| e.key.as_deref() == Some("deploy:staging"))
+        .unwrap()
+        .id
+        .clone();
+
+    let drain_changes = |rx: &std::sync::mpsc::Receiver<ClientCommand>| {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let ClientCommand::ChangeThread {
+                command_id,
+                thread_id,
+                change,
+            } = cmd
+            {
+                out.push((command_id, thread_id, change));
+            }
+        }
+        out
+    };
+    let row_level = |s: &AppState, env: &str, tid: &str| {
+        s.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|b| b.rows)
+            .find(|r| r.env_id == env && r.thread_id == tid)
+            .map(|r| r.level)
+    };
+    let custom_level = |s: &AppState, id: &str| {
+        s.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|b| b.custom_events)
+            .find(|r| r.id == id)
+            .map(|r| r.level)
+    };
+
+    let mut rt = sized(state, 1280.0, 820.0);
+    settle_frames(&mut rt, 6);
+    let _ = drain_changes(&rx_home);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Read));
+
+    // 1. Right-click context menu on a Read Hub thread row marks it unread, then read.
+    super::harness::right_click(&mut rt, "master-row-hit/env-home/t-read");
+    assert_eq!(
+        rt.state.master_feed.context_menu_target,
+        Some(("env-home".to_owned(), "t-read".to_owned()))
+    );
+    let menu = rt.popup_menu().expect("Hub thread context menu");
+    let mark_item = menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread item on Hub thread context menu");
+    assert_eq!(mark_item.title, "Mark unread");
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    assert!(rt.state.master_feed.context_menu_target.is_none());
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, "t-read");
+    assert_eq!(changes[0].2, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Unread));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked thread unread"));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    super::harness::right_click(&mut rt, "master-row-hit/env-home/t-read");
+    let menu = rt.popup_menu().expect("Hub thread context menu while unread");
+    let mark_item = menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-read item on Hub thread context menu");
+    assert_eq!(mark_item.title, "Mark read");
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(
+        changes[0].2,
+        crate::protocol::ThreadChange::Visit { opened: false, .. }
+    ));
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Read));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked thread read"));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // Running already-read thread must NOT expose Mark unread in context menu.
+    super::harness::right_click(&mut rt, "master-row-hit/env-home/t-run");
+    let run_menu = rt.popup_menu().expect("Hub running thread context menu");
+    assert!(
+        run_menu.entries().iter().all(|e| !matches!(
+            e,
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread"
+        )),
+        "busy read thread must not offer Mark unread"
+    );
+    super::harness::dismiss_popup(&mut rt);
+
+    // 2. Peek thread into Hub sheet: header button `master-sheet-unread` toggles unread/read
+    //    in place without closing the sheet, and flips the docked Hub row immediately.
+    rt.click("master-row-hit/env-home/t-read");
+    settle_frames(&mut rt, 10);
+    let _ = drain_changes(&rx_home);
+    assert!(rt.find("master-sheet-unread").is_some());
+    assert!(shows_text(&rt, "Mark unread"));
+
+    rt.click("master-sheet-unread");
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].2, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Unread));
+    assert!(!rt.state.master_feed.sheet_stack.is_empty(), "sheet stays open");
+    assert!(shows_text(&rt, "Mark read"));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // 3. Keyboard shortcut `⇧⌘U` works on Hub even while the sheet's composer is focused,
+    //    ignores key repeat, and stays in sync with Command Palette.
+    rt.update(|s, tx| {
+        s.composer.focused = true;
+        tx.focus("composer-input", false);
+    });
+    settle_frames(&mut rt, 2);
+    let cmd_shift_u = super::harness::key_ev(rune::Key::Command('u'), true, true, false);
+    rt.repeat_key(cmd_shift_u.clone());
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        row_level(&rt.state, "env-home", "t-read"),
+        Some(HqRowLevel::Unread),
+        "repeat ⇧⌘U must not toggle"
+    );
+
+    let item = rt
+        .state
+        .palette_items()
+        .into_iter()
+        .find(|it| it.id == "cmd-mark-unread")
+        .expect("Hub palette mark-unread item while unread");
+    assert_eq!(item.title, "Mark thread read");
+    assert_eq!(item.shortcut, Some("⇧⌘U"));
+
+    rt.key(cmd_shift_u.clone());
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(
+        changes[0].2,
+        crate::protocol::ThreadChange::Visit { .. }
+    ));
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Read));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // Single-key `u` works on an open sheet when text input is not focused.
+    rt.update(|s, tx| {
+        s.composer.focused = false;
+        s.master.input.focused = false;
+        tx.blur();
+    });
+    settle_frames(&mut rt, 2);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("u".into())));
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].2, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Unread));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // Peeking the running read thread hides `master-sheet-unread`.
+    rt.click("master-row-hit/env-home/t-run");
+    settle_frames(&mut rt, 6);
+    let _ = drain_changes(&rx_home);
+    assert!(rt.find("master-sheet-unread").is_none());
+
+    // 4. Base-stream keyboard triage: close sheet without re-focusing composer, focus `t-read`,
+    //    verify `u` & `⇧⌘U` & menu hint.
+    rt.update(|s, tx| {
+        s.clear_master_sheets_without_focus();
+        s.pending_focus_key = None;
+        s.composer.focused = false;
+        s.master.input.focused = false;
+        s.master_feed.focused_row_key = Some(("env-home".to_owned(), "t-read".to_owned()));
+        s.master_feed.bump();
+        tx.blur();
+    });
+    settle_frames(&mut rt, 4);
+
+    super::harness::right_click(&mut rt, "master-row-hit/env-home/t-read");
+    let focused_menu = rt.popup_menu().expect("focused Hub row menu");
+    let focused_mark = focused_menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread entry on focused Hub row");
+    assert_eq!(focused_mark.title, "Mark read");
+    assert_eq!(focused_mark.key_equivalent, "mod+shift+u".parse().ok());
+    super::harness::dismiss_popup(&mut rt);
+
+    rt.key(rune::KeyEvent::from(rune::Key::Text("u".into())));
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(
+        changes[0].2,
+        crate::protocol::ThreadChange::Visit { .. }
+    ));
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Read));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    rt.key(cmd_shift_u.clone());
+    settle_frames(&mut rt, 4);
+    let changes = drain_changes(&rx_home);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].2, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state, "env-home", "t-read"), Some(HqRowLevel::Unread));
+    rt.state.apply_event(ClientEvent::ThreadChangeFinished {
+        command_id: changes[0].0.clone(),
+        result: Ok(()),
+    });
+
+    // 5. Custom Hub event row: right-click context menu, `u` / `⇧⌘U`, and `hub-event-unread` button.
+    let custom_hit = format!("master-custom-hit/{custom_id}");
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Unread));
+    super::harness::right_click(&mut rt, &custom_hit);
+    let ev_menu = rt.popup_menu().expect("custom event context menu");
+    let ev_mark = ev_menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread entry on custom event menu");
+    assert_eq!(ev_mark.title, "Mark read");
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Read));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked event read"));
+
+    super::harness::right_click(&mut rt, &custom_hit);
+    let ev_menu2 = rt.popup_menu().expect("custom event context menu while read");
+    let ev_mark2 = ev_menu2
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread entry on read custom event menu");
+    assert_eq!(ev_mark2.title, "Mark unread");
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Unread));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked event unread"));
+
+    // Open custom event sheet (marks it read), then click `hub-event-unread` to mark it unread again.
+    rt.click(&custom_hit);
+    settle_frames(&mut rt, 6);
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Read));
+    assert!(rt.find("hub-event-unread").is_some());
+    rt.click("hub-event-unread");
+    settle_frames(&mut rt, 4);
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Unread));
+
+    // `⇧⌘U` while custom event sheet is open toggles it back to read.
+    rt.key(cmd_shift_u);
+    settle_frames(&mut rt, 4);
+    assert_eq!(custom_level(&rt.state, &custom_id), Some(HqRowLevel::Read));
+}
+
+#[test]
+fn hub_mark_unread_remote_server_thread_via_context_menu_sheet_and_shortcut() {
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.switch_tab(WorkspaceTab::Master);
+    state.sidebar.set_open(false);
+
+    let (bridge_remote, rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.tracks_visits = true;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "acme-api".to_owned(),
+        workspace_root: "/srv/acme-api".to_owned(),
+        ..Default::default()
+    }];
+    let mut r_done = test_thread("r-done", "proj-remote", "Check live prod versions");
+    r_done.latest_run_completed_at = Some("2026-12-30T18:57:00Z".to_owned().into());
+    r_done.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    remote.threads = vec![r_done];
+    remote.mark_way_synced();
+    state
+        .persisted
+        .saved_environments
+        .push(crate::storage::SavedEnvironment {
+            id: "env-remote".to_owned(),
+            label: "Prod VPS".to_owned(),
+            base_url: "http://env-remote.example.test".to_owned(),
+            bearer_token: "token-remote".to_owned(),
+            managed_local: false,
+            paired_over_https: false,
+        });
+    state.other_servers.list_mut().push(remote);
+
+    let now_ms = crate::app::master_feed::now_epoch_ms();
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-remote-done".to_owned(),
+        env_id: "env-remote".to_owned(),
+        thread_id: "r-done".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-r1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 45_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let drain_remote = |rx: &std::sync::mpsc::Receiver<ClientCommand>| {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let ClientCommand::ChangeThread {
+                thread_id, change, ..
+            } = cmd
+            {
+                out.push((thread_id, change));
+            }
+        }
+        out
+    };
+    let row_level = |s: &AppState| {
+        s.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|b| b.rows)
+            .find(|r| r.env_id == "env-remote" && r.thread_id == "r-done")
+            .map(|r| r.level)
+    };
+
+    let mut rt = sized(state, 1280.0, 820.0);
+    settle_frames(&mut rt, 6);
+    let _ = drain_remote(&rx_remote);
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Read));
+
+    // 1. Right-click remote thread row in Hub -> Mark unread sends `ThreadChange::MarkUnread`.
+    super::harness::right_click(&mut rt, "master-row-hit/env-remote/r-done");
+    let menu = rt.popup_menu().expect("remote Hub row menu");
+    assert!(menu.entries().iter().any(|e| matches!(
+        e,
+        rune::PopupEntry::Item(it) if it.id() == "mark-unread" && it.title == "Mark unread"
+    )));
+    super::harness::pick_popup(&mut rt, "mark-unread");
+    let remote_cmds = drain_remote(&rx_remote);
+    assert_eq!(remote_cmds.len(), 1);
+    assert_eq!(remote_cmds[0].0, "r-done");
+    assert_eq!(remote_cmds[0].1, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Unread));
+
+    // 2. Peek remote thread (marks it visited -> Read), then click `master-sheet-unread` -> Unread.
+    rt.click("master-row-hit/env-remote/r-done");
+    settle_frames(&mut rt, 8);
+    let _ = drain_remote(&rx_remote);
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Read));
+    assert!(rt.find("master-sheet-unread").is_some());
+
+    rt.click("master-sheet-unread");
+    settle_frames(&mut rt, 4);
+    let remote_cmds = drain_remote(&rx_remote);
+    assert_eq!(remote_cmds.len(), 1);
+    assert_eq!(remote_cmds[0].1, crate::protocol::ThreadChange::MarkUnread);
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Unread));
+
+    // 3. `⇧⌘U` while remote thread sheet is open toggles it back to Read.
+    let cmd_shift_u = super::harness::key_ev(rune::Key::Command('u'), true, true, false);
+    rt.key(cmd_shift_u);
+    settle_frames(&mut rt, 4);
+    let remote_cmds = drain_remote(&rx_remote);
+    assert_eq!(remote_cmds.len(), 1);
+    assert!(matches!(
+        remote_cmds[0].1,
+        crate::protocol::ThreadChange::Visit { .. }
+    ));
+    assert_eq!(row_level(&rt.state), Some(HqRowLevel::Read));
+}

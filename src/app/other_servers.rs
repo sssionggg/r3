@@ -3102,7 +3102,9 @@ impl AppState {
         thread.is_in_inbox()
             && !thread.is_working_or_waiting()
             && !thread.needs_attention()
-            && self.finished_after_last_visit_elsewhere(server, thread) == Some(true)
+            && (self.finished_after_last_visit_elsewhere(server, thread) == Some(true)
+                || (!server.tracks_visits()
+                    && server.live.thread_completed_unseen.contains(&thread.id)))
     }
 
     /// Threads on other servers for the Dock badge, by the same rule as the open server's.
@@ -3462,6 +3464,7 @@ impl AppState {
         let tracks_visits = server.tracks_visits();
         let remote_now_ms =
             wall_now_ms.saturating_add(server.live.server_clock_offset_ms.unwrap_or(0));
+        server.live.thread_completed_unseen.remove(thread_id);
         let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else {
             return;
         };
@@ -3507,5 +3510,59 @@ impl AppState {
         }
         self.master_feed.bump();
         self.sync_dock_badge();
+    }
+
+    /// Marks a thread on another connected server unread, optimistically updating local read
+    /// state and sending `thread.mark-unread` when the remote server tracks visits.
+    pub fn mark_thread_unread_elsewhere(&mut self, server_id: &str, thread_id: &str) -> bool {
+        self.close_thread_context_menu();
+        let env = super::master_feed::norm_env_id(server_id);
+        let can_mark = self
+            .other_servers
+            .get(&env)
+            .and_then(|o| o.thread(thread_id))
+            .is_some_and(|t| self.can_mark_unread_in_env(&env, t));
+        if !can_mark {
+            return false;
+        }
+        let Some(server) = self.other_servers.get_mut(&env) else {
+            return false;
+        };
+        let tracks_visits = server.tracks_visits();
+        let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let is_side_chat = thread.is_side_chat();
+        if tracks_visits {
+            if let Some(finished) = super::read_state::result_completed_ms(thread) {
+                thread.last_visited_at = Some(
+                    crate::protocol::iso8601_utc_from_epoch_ms(finished - 1).into_boxed_str(),
+                );
+            }
+            if let Some(bridge) = &server.bridge {
+                let command_id = Uuid::new_v4().to_string();
+                let change = ThreadChange::MarkUnread;
+                server
+                    .sent
+                    .insert(command_id.clone(), (thread_id.to_owned(), change.clone()));
+                bridge.send(ClientCommand::ChangeThread {
+                    command_id,
+                    thread_id: thread_id.to_owned(),
+                    change,
+                });
+            }
+        } else {
+            server.live.thread_completed_unseen.insert(thread_id.to_owned());
+            self.persisted.thread_last_visited_at.remove(thread_id);
+            self.save_persisted();
+        }
+        self.master_feed.bump();
+        self.sync_dock_badge();
+        self.set_notice_banner(if is_side_chat {
+            "Marked side chat unread"
+        } else {
+            "Marked thread unread"
+        });
+        true
     }
 }
