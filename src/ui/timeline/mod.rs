@@ -1217,8 +1217,36 @@ const STICKY_PROMPT_PAD: (f32, f32) = (12.0, 10.0);
 const STICKY_PROMPT_INTERSECT_BAND: f32 = 42.0;
 const STICKY_PROMPT_FADE_H: f32 = 10.0;
 const STICKY_PROMPT_COLLAPSED_LINES: usize = 2;
-const STICKY_PROMPT_LONG_LINE_CHARS: usize = 95;
 const STICKY_PROMPT_EXPANDED_MAX_H: f32 = 220.0;
+
+/// Bounded UTF-8 prefix of `text` (at most `max_chars` Unicode scalar values) so line
+/// measurement stays O(1) even when a prompt contains a huge pasted block.
+fn sticky_prompt_measure_prefix(text: &str, max_chars: usize) -> (&str, bool) {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (&text[..byte_idx], true),
+        None => (text, false),
+    }
+}
+
+/// Counts visual lines at `max_width` (with `wrap_anywhere`, matching the rendered text element)
+/// so the collapsed sticky prompt knows whether it sits on 1 line, fits within 2 lines, or
+/// overflows past 2 lines and needs the inline `More` toggle.
+fn measure_sticky_prompt_collapsed_lines(
+    full_preview: &str,
+    logical_lines: usize,
+    style: rune::TextStyle,
+    max_width: f32,
+) -> (usize, bool) {
+    if logical_lines > STICKY_PROMPT_COLLAPSED_LINES {
+        return (logical_lines, true);
+    }
+    let (probe, truncated_probe) = sticky_prompt_measure_prefix(full_preview, 1024);
+    let opts = rune::text::RichLayoutOptions::new().wrap_anywhere();
+    let measured = rune::text::measure_lines_with(probe, style, Some(max_width), opts).len();
+    let visual_lines = measured.max(logical_lines).max(1);
+    let overflows = truncated_probe || visual_lines > STICKY_PROMPT_COLLAPSED_LINES;
+    (visual_lines, overflows)
+}
 
 /// Room the Find bar takes above the sticky prompt.
 fn sticky_prompt_top(s: &AppState) -> f32 {
@@ -1290,6 +1318,7 @@ fn render_sticky_prompt_bar(
     items: &[TimelineItem],
     user_positions: &[usize],
     (gutter, lane): (f32, f32),
+    stage_w: f32,
     k: &Kit,
 ) -> Option<El> {
     if s.minimap_visible_turns.is_empty() {
@@ -1351,80 +1380,82 @@ fn render_sticky_prompt_bar(
 
     let c = &k.c;
     let full_preview = lines.join("\n");
-    let hidden_lines = lines.len().saturating_sub(STICKY_PROMPT_COLLAPSED_LINES);
-    let has_long_visible_line = lines
-        .iter()
-        .take(STICKY_PROMPT_COLLAPSED_LINES)
-        .any(|l| l.chars().count() > STICKY_PROMPT_LONG_LINE_CHARS);
-    let can_expand = automation.is_none() && (hidden_lines > 0 || has_long_visible_line);
-    let expanded =
-        can_expand && s.sticky_prompt_expanded_turn.as_deref() == Some(id.as_str());
     let prompt_font = rune::TextStyle {
         size: k.text_size(12.5),
         line_height: k.text_size(18.0),
         ..k.ty.ui
     };
+    let attachment_badge = (!attachments.is_empty() && !cleaned.trim().is_empty()).then(|| {
+        if attachments.len() == 1 {
+            "1 file".to_owned()
+        } else {
+            format!("{} files", attachments.len())
+        }
+    });
+    let pill_w = (stage_w - gutter - lane)
+        .min(crate::ui::custom::chat_column_w())
+        .max(0.0);
+    let attachment_w = attachment_badge.as_ref().map_or(0.0, |lbl| {
+        let label_w = rune::text::measure(lbl, &[], k.ty.small, None).0;
+        // action gap(6) + border(2) + px(6)*2(12) + icon(10.5) + gap(3.5) + text
+        6.0 + 2.0 + 12.0 + 10.5 + 3.5 + label_w
+    });
+    // Horizontal chrome besides the text block and optional More button:
+    // border(2) + px(14)*2(28) + accent(2.5) + 2*gap(11)(22) + jump button(22) + subpixel cushion(2)
+    let text_w_without_expand =
+        (pill_w - 2.0 - 28.0 - 2.5 - 22.0 - 22.0 - attachment_w - 2.0).max(80.0);
+    let (visual_lines, overflows_collapsed) = measure_sticky_prompt_collapsed_lines(
+        &full_preview,
+        lines.len(),
+        prompt_font,
+        text_w_without_expand,
+    );
+    let can_expand = automation.is_none() && overflows_collapsed;
+    let expanded =
+        can_expand && s.sticky_prompt_expanded_turn.as_deref() == Some(id.as_str());
+    let single_line = visual_lines <= 1 && !expanded;
     let jump_turn_id = id.clone();
     let ground = c.bg_deep;
 
     let text_block = if expanded {
-        let est_wrapped_lines: usize = lines
-            .iter()
-            .map(|l| (l.chars().count() / 68).max(1))
-            .sum();
-        let est_h = est_wrapped_lines as f32 * 21.0;
         let mut expanded_col = col()
             .key("timeline-sticky-prompt-expanded")
             .grow(1.0)
             .shrink()
             .min_w(0.0)
+            .max_h(STICKY_PROMPT_EXPANDED_MAX_H)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
             .gap(3.0);
-        if est_h > STICKY_PROMPT_EXPANDED_MAX_H {
-            expanded_col = expanded_col
-                .h(STICKY_PROMPT_EXPANDED_MAX_H)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                });
-        }
         for line in &lines {
             expanded_col = expanded_col.child(
                 text(line.clone())
                     .w_full()
                     .font(prompt_font)
                     .color(c.text_base)
-                    .wrap(),
+                    .wrap_anywhere(),
             );
         }
         expanded_col
     } else {
-        let mut collapsed_col = col()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .gap(2.0);
-        for line in lines.iter().take(STICKY_PROMPT_COLLAPSED_LINES) {
-            collapsed_col = collapsed_col.child(
-                text(line.clone())
-                    .font(prompt_font)
-                    .color(c.text_base)
-                    .truncate()
-                    .help_when_truncated(full_preview.clone()),
-            );
-        }
-        collapsed_col
+        col().grow(1.0).shrink().min_w(0.0).child(
+            text(full_preview.clone())
+                .w_full()
+                .font(prompt_font)
+                .color(c.text_base)
+                .wrap_anywhere()
+                .max_lines(STICKY_PROMPT_COLLAPSED_LINES)
+                .help_when_truncated(full_preview.clone()),
+        )
     };
 
     let mut actions = row().gap(6.0).center_y().shrink_by(0.0);
-    if lines.len() > 1 || expanded {
+    if !single_line {
         actions = actions.pt(1.0);
     }
 
-    if !attachments.is_empty() && !cleaned.trim().is_empty() {
-        let count_lbl = if attachments.len() == 1 {
-            "1 file".to_owned()
-        } else {
-            format!("{} files", attachments.len())
-        };
+    if let Some(count_lbl) = attachment_badge {
         actions = actions.child(
             row()
                 .h(22.0)
@@ -1441,15 +1472,7 @@ fn render_sticky_prompt_bar(
     }
 
     if can_expand {
-        let toggle_label = if expanded {
-            "Less".to_owned()
-        } else if hidden_lines == 1 {
-            "+1 line".to_owned()
-        } else if hidden_lines > 1 {
-            format!("+{hidden_lines} lines")
-        } else {
-            "More".to_owned()
-        };
+        let toggle_label = if expanded { "Less" } else { "More" };
         let toggle_turn_id = id.clone();
         actions = actions.child(
             row()
@@ -1517,7 +1540,6 @@ fn render_sticky_prompt_bar(
         Placement::Bottom,
     ));
 
-    let single_line = lines.len() == 1 && !expanded;
     let mut pill = row()
         .key("timeline-sticky-prompt")
         .role("button")
@@ -2337,7 +2359,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
         .child(scroll_with_bar);
 
     if let Some(sticky_prompt) =
-        render_sticky_prompt_bar(s, items, &user_positions, (gutter, lane), k)
+        render_sticky_prompt_bar(s, items, &user_positions, (gutter, lane), stage_w, k)
     {
         timeline_stage = timeline_stage.child(sticky_prompt);
     }
