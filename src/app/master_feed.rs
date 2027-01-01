@@ -250,6 +250,9 @@ pub(crate) fn extract_running_step_from_items(items: &[TimelineItem]) -> Option<
                     return Some(ex);
                 }
             }
+            TimelineItem::AssistantMessage {
+                streaming: false, ..
+            } => break,
             TimelineItem::CommandExecution(cmd) => {
                 let raw = cmd
                     .description
@@ -1142,13 +1145,6 @@ pub struct HqPrPickerState {
     pub prs: Vec<HqPrFact>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HubRibbonSummary {
-    pub decision_count: usize,
-    pub decision_has_danger: bool,
-    pub ready_count: usize,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HqProjection {
     pub live: Vec<HqLiveItem>,
@@ -1220,10 +1216,6 @@ pub struct MasterFeedState {
     pub group_by_repo: bool,
     /// Ephemeral toggle hiding clearable plain read rows from the Hub stream without dismissing them.
     pub hide_read_rows: bool,
-    /// Whether the non-blocking portion of the pinned Hub Action Deck is folded.
-    pub pinned_deck_collapsed: bool,
-    /// Whether the pinned 1-line Active Agents live ticker is expanded to show live step rows.
-    pub live_ticker_expanded: bool,
     /// Entry IDs cleared by the latest `Clear N read` action so Undo restores them cleanly.
     pub last_cleared_read_ids: Vec<String>,
     /// Threads already preview-prefetched for a given `(env_id, thread_id, run_or_updated_key)`.
@@ -1316,8 +1308,6 @@ impl Default for MasterFeedState {
             frozen_row_order: Vec::new(),
             group_by_repo: false,
             hide_read_rows: false,
-            pinned_deck_collapsed: false,
-            live_ticker_expanded: true,
             last_cleared_read_ids: Vec::new(),
             preview_prefetched: HashSet::new(),
             takeaway_cache: HashMap::new(),
@@ -1816,23 +1806,6 @@ impl MasterFeedState {
 
     pub fn toggle_hide_read_rows(&mut self) {
         self.hide_read_rows = !self.hide_read_rows;
-        self.bump();
-    }
-
-    pub fn toggle_pinned_deck_collapsed(&mut self) {
-        self.pinned_deck_collapsed = !self.pinned_deck_collapsed;
-        self.bump();
-    }
-
-    pub fn expand_pinned_deck(&mut self) {
-        if self.pinned_deck_collapsed {
-            self.pinned_deck_collapsed = false;
-            self.bump();
-        }
-    }
-
-    pub fn toggle_live_ticker(&mut self) {
-        self.live_ticker_expanded = !self.live_ticker_expanded;
         self.bump();
     }
 
@@ -4464,59 +4437,6 @@ impl AppState {
     /// How much is under `Needs you` in Hub: what the threads ask, and what came from outside.
     pub fn hub_needs_count(&self) -> usize {
         self.attention_items().len() + self.master_feed.unread_decide_custom_count()
-    }
-
-    /// Honest ambient ribbon summary covering blocking runtime asks, custom Decide events,
-    /// unread PR blockers (conflicts/CI failures/changes), and merge-ready PR threads — without
-    /// double-counting Failed / PlanReady threads already represented in `attention_items()`.
-    pub fn hub_ribbon_summary(&self, proj: &HqProjection) -> HubRibbonSummary {
-        let focused = norm_env_id(&self.environment.environment_id);
-        let attention = self.attention_items();
-        let mut decision_count = attention.len();
-        let mut decision_has_danger = attention
-            .iter()
-            .any(|item| item.kind == AttentionKind::Failed);
-        let slot_threads: HashSet<(String, String)> = attention
-            .iter()
-            .filter(|item| item.kind != AttentionKind::Workflow)
-            .map(|item| (norm_env_id(item.resolved_env_id(&focused)), item.thread_id.clone()))
-            .collect();
-        let mut ready_count = 0usize;
-        for band in &proj.bands {
-            for ev in &band.custom_events {
-                if ev.level == HqRowLevel::Decide {
-                    decision_count += 1;
-                }
-            }
-            for row in &band.rows {
-                let key = (norm_env_id(&row.env_id), row.thread_id.clone());
-                if row.level == HqRowLevel::Decide {
-                    if !slot_threads.contains(&key) {
-                        decision_count += 1;
-                    }
-                    if matches!(
-                        row.decide_reason,
-                        Some(
-                            HqDecideReason::Failed
-                                | HqDecideReason::ChecksFailed
-                                | HqDecideReason::Conflicting
-                        )
-                    ) {
-                        decision_has_danger = true;
-                    }
-                } else if row.has_ready_pr()
-                    && row.decide_reason.is_none()
-                    && !slot_threads.contains(&key)
-                {
-                    ready_count += 1;
-                }
-            }
-        }
-        HubRibbonSummary {
-            decision_count,
-            decision_has_danger,
-            ready_count,
-        }
     }
 
     /// Whether plain read rows in Hub render as compact 1-line rows.
