@@ -28,15 +28,18 @@ pub mod sidebar;
 pub mod terminal;
 pub mod theme;
 pub mod timeline;
+pub(crate) mod toasts;
 pub mod usage_bar;
 pub mod usage_view;
+
+pub(crate) use toasts::{ToastHost, mount_floating_toasts};
 
 use std::hash::{Hash, Hasher};
 
 use rune::{Color, Cursor, Cx, El, IntoPressHandler, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::shell::{INSPECTOR, SIDEBAR, SplitView, Toolbar};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Tooltip,
+    ControlSize, IconButton, IconButtonVariant, Kit, Placement, Tooltip,
 };
 
 use crate::app::{ActiveModal, AppState, WorkspaceTab};
@@ -1132,327 +1135,6 @@ pub(super) fn quit_hint(s: &AppState, k: &Kit) -> El {
         .child(theme::elevate_floating(pill, k))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ToastHost {
-    Main,
-    ThreadPopout,
-}
-
-pub(crate) fn mount_floating_toasts(
-    s: &AppState,
-    win_w: f32,
-    host: ToastHost,
-    k: &Kit,
-    layer: &mut Vec<El>,
-) {
-    let c = &k.c;
-    let max_toast_w = (win_w - 32.0).clamp(0.0, 420.0);
-    let floating_toast = |key: &'static str, border: Color| {
-        let toast = row()
-            .key(key)
-            .on_press(|_: &mut AppState| {})
-            .px(12.0)
-            .py(9.0)
-            .gap(9.0)
-            .radius(k.radius.md)
-            .center_y()
-            .fill(c.layer_01)
-            .border(1.0, border);
-        theme::elevate_floating(toast, k)
-    };
-    let message = |message: String| {
-        text(message)
-            .shrink()
-            .min_w(0.0)
-            .font(theme::meta_medium_font(k))
-            .color(c.text_base)
-    };
-    let mut toasts: Vec<El> = Vec::new();
-
-    if !s.shows_composer_offline_banner()
-        && let Some(copy) = s.offline_banner_copy()
-    {
-        let retry_label = if copy.reconnecting {
-            "Retry now"
-        } else {
-            "Reconnect"
-        };
-        let mut copy_col = col()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .gap(1.0)
-            .child(message(copy.title).truncate());
-        if let Some(desc) = copy.description {
-            copy_col = copy_col.child(
-                text(desc)
-                    .shrink()
-                    .min_w(0.0)
-                    .font(theme::meta_font(k))
-                    .color(c.text_muted)
-                    .truncate(),
-            );
-        }
-        toasts.push(
-            floating_toast("banner-offline", c.warning.border.alpha(0.75))
-                .w_full()
-                .gap(8.0)
-                .child(icon(&theme::ICON_WIFI_OFF, 14.0).color(c.icon_muted).shrink_by(0.0))
-                .child(copy_col)
-                .child(
-                    Button::new(retry_label)
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| s.reconnect_now())
-                        .build(k)
-                        .key("banner-offline-retry"),
-                )
-                .child(
-                    Button::new("Switch")
-                        .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect))
-                        .build(k)
-                        .key("banner-offline-connect"),
-                ),
-        );
-    }
-
-    if let Some(freeze) = s.host_freeze_toast.as_ref() {
-        toasts.push(
-            floating_toast("banner-host-freeze", c.warning.border.alpha(0.75))
-                .w_full()
-                .gap(8.0)
-                .child(
-                    icon(&theme::ICON_ALERT_TRIANGLE, 14.0)
-                        .color(c.warning.fg)
-                        .shrink_by(0.0),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(message(freeze.title.clone()).wrap())
-                        .child(
-                            text(freeze.description.clone())
-                                .shrink()
-                                .min_w(0.0)
-                                .font(theme::meta_font(k))
-                                .color(c.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    theme::close_icon_btn(22.0, "Dismiss host freeze notice", k)
-                        .key("banner-host-freeze-dismiss")
-                        .tab_stop(k)
-                        .on_press(|s: &mut AppState| s.clear_host_freeze_toast()),
-                ),
-        );
-    }
-
-    if let Some(err) = s.error_banner.as_ref() {
-        let stop_tid = s
-            .error_banner_stop_thread
-            .as_ref()
-            .filter(|_| s.can("orchestration:operate"))
-            .cloned();
-        toasts.push(
-            floating_toast("banner-error", c.danger.border.alpha(0.8))
-                .w_full()
-                .child(status_dot(c.danger.fg).shrink_by(0.0))
-                .child(
-                    col()
-                        .key("banner-error-message")
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .max_h(120.0)
-                        .scroll(rune::ScrollSpec::default())
-                        .child(
-                            text(err.clone())
-                                .w_full()
-                                .font(k.ty.small_medium)
-                                .color(c.text_base)
-                                .wrap(),
-                        ),
-                )
-                .children(stop_tid.map(|tid| {
-                    theme::small_button("banner-error-stop", "Stop", ButtonVariant::Danger)
-                        .on_press(move |s: &mut AppState| s.stop_thread_by_id(&tid))
-                        .build(k)
-                }))
-                .child(
-                    theme::small_button("banner-error-copy", "Copy", ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            if let Some(error) = &s.error_banner {
-                                tx.copy(error.clone());
-                            }
-                        })
-                        .build(k),
-                )
-                .child(
-                    theme::close_icon_btn(22.0, "Dismiss error", k)
-                        .key("banner-error-dismiss")
-                        .tab_stop(k)
-                        .on_press(|s: &mut AppState| s.clear_error_banner()),
-                ),
-        );
-    }
-    if let Some(notice) = s.notice_banner.as_ref() {
-        let mut toast = floating_toast("banner-notice", c.border_weak)
-            .max_w(max_toast_w.min(360.0))
-            .child(status_dot(c.info.fg).shrink_by(0.0))
-            .child(message(notice.clone()).wrap());
-        if let Some(undo_id) = s.notice_banner_undo_id
-            && s.notice_banner_undo_for.as_deref() == Some(notice.as_str())
-            && s.can_undo_sidebar_entry(undo_id)
-        {
-            toast = toast.child(
-                row()
-                    .key("banner-notice-undo")
-                    .role("button")
-                    .tab_stop(k)
-                    .label("Undo sidebar change (⌘Z)")
-                    .h(22.0)
-                    .px(8.0)
-                    .radius(5.0)
-                    .center()
-                    .shrink_by(0.0)
-                    .fill(c.layer_02)
-                    .hover_fill(c.layer_03)
-                    .border(1.0, c.border_base)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut AppState| {
-                        s.undo_sidebar_entry_by_id(undo_id);
-                    })
-                    .child(
-                        text("Undo")
-                            .font(k.ty.small_medium)
-                            .color(c.text_strong),
-                    ),
-            );
-        }
-        if s.announces_page() {
-            toast = toast.child(
-                theme::small_button("banner-notice-show-page", "Show", ButtonVariant::Outline)
-                    .on_press(|s: &mut AppState| s.open_right_panel_browser())
-                    .build(k),
-            );
-        }
-        toast = toast.child(
-            theme::close_icon_btn(22.0, "Dismiss notice", k)
-                .key("banner-notice-dismiss")
-                .tab_stop(k)
-                .on_press(|s: &mut AppState| s.clear_notice_banner()),
-        );
-        toasts.push(toast);
-    }
-
-    if toasts.is_empty() {
-        return;
-    }
-
-    // Keep toasts clear of modal close buttons, PR/panel top-right actions, Thread Find, and
-    // bottom-right chat/side-chat composers.
-    let toolbar = rune_kit::shell::toolbar_height(k)
-        + if host == ToastHost::Main && s.shows_hub_status_ribbon() {
-            master_home::MASTER_RIBBON_TOTAL_H
-        } else {
-            0.0
-        };
-    let mut stack = col()
-        .key("floating-toast-stack")
-        .motion(rune::Spring::NONE)
-        .w(max_toast_w)
-        .gap(8.0)
-        .items_end();
-    // How much of the right panel's top to leave free, where its bottom has a use of its own.
-    let below_panel_top = s
-        .is_right_panel_open()
-        .then(|| s.active_right_panel_surface())
-        .flatten()
-        .and_then(|surf| match surf.kind {
-            crate::app::RightPanelSurfaceKind::SideChat { .. } => Some(0.0),
-            crate::app::RightPanelSurfaceKind::Browser => Some(browser::ABOVE_PAGE),
-            _ => None,
-        });
-    let use_bottom_right = s.has_blocking_modal()
-        || s.is_master_new_work_popup_visible()
-        || s.active_tab != WorkspaceTab::Chat
-        || (s.is_right_panel_open() && below_panel_top.is_none());
-    let pr_bar = s.active_pr_view.is_some()
-        && match host {
-            ToastHost::ThreadPopout => false,
-            ToastHost::Main => match s.active_tab {
-                WorkspaceTab::PullRequests => {
-                    s.pr_issues_subtab == 0
-                        && pr_page::has_page_pr(s)
-                        && !s.pr_page_shows_only_list()
-                }
-                WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
-                    s.is_right_panel_open()
-                        && s.active_right_panel_surface().is_some_and(|surf| {
-                            matches!(surf.kind, crate::app::RightPanelSurfaceKind::PullRequest(_))
-                        })
-                }
-                WorkspaceTab::Master => s.master_top_sheet_pr().is_some(),
-                _ => false,
-            },
-        };
-    if pr_bar && !s.has_blocking_modal() {
-        // Follow the editor as it grows, leaving Send and Open thread reachable.
-        stack = stack
-            .anchored("pr-thread-bar", rune::Side::Top, rune::Align::End, 8.0)
-            .anchored_margin(16.0);
-    } else if use_bottom_right {
-        stack = stack.pin(None, None, Some(16.0), Some(16.0));
-    } else {
-        let find_offset = if s.on_threads_page() && s.thread_find_open {
-            58.0
-        } else {
-            0.0
-        };
-        // Leave the sticky prompt and its fade clear when a sticky prompt is visible.
-        let has_sticky = s.selected_thread.is_some()
-            && s.visible_user_prompts.iter().any(|k| k.starts_with("passed/"));
-        let prompt = if has_sticky {
-            if s.sticky_prompt_expanded_turn.is_some() {
-                160.0
-            } else {
-                82.0
-            }
-        } else {
-            0.0
-        };
-        let top = below_panel_top.map_or(toolbar + prompt, |more| toolbar * 2.0 + more)
-            + 10.0
-            + find_offset;
-        stack = stack.pin(None, Some(top), Some(16.0), None);
-    }
-    for toast in toasts {
-        stack = stack.child(toast);
-    }
-    // A sibling painted on top of a Rune modal is still inert. Give the stack
-    // to the innermost modal and paint it in a window-sized portal above it.
-    fn top_modal(node: &mut El) -> Option<&mut El> {
-        if node.handlers.modal.is_some() {
-            return Some(node);
-        }
-        node.children.iter_mut().rev().find_map(top_modal)
-    }
-    if let Some(dialog) = layer.iter_mut().rev().find_map(top_modal) {
-        const TARGET: &str = "floating-toast-overlay";
-        *dialog = std::mem::replace(dialog, el()).portal(TARGET, stack);
-        layer.push(el().key("banner-overlay").overlay_target(TARGET)
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
-    } else {
-        layer.push(stack);
-    }
-}
-
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.observe_system_dark(cx.env().system_dark);
     let dark = s.is_dark_theme();
@@ -1819,7 +1501,18 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     dialogs::mount_confirm_delete(s, &solid, &mut layer);
     dialogs::mount_confirm_rollback(s, None, &solid, &mut layer);
     custom::access::mount(s, &solid, &mut layer);
-    mount_floating_toasts(s, win_w, ToastHost::Main, &solid, &mut layer);
+    let stage_left = left_w + if list_w > 0.0 { 0.0 } else { 8.0 };
+    mount_floating_toasts(
+        s,
+        win_w,
+        ToastHost::Main {
+            stage_left,
+            stage_w,
+            bottom_inset: taken.bottom,
+        },
+        &solid,
+        &mut layer,
+    );
     if s.quit_hold.hint_visible() {
         layer.push(quit_hint(s, &solid));
     }
@@ -2007,9 +1700,11 @@ mod tests {
         rt.settle_all();
         rt.frame(5.0 / 60.0);
         let [_, prompt_y, _, prompt_h] = rect(&rt, "timeline-sticky-prompt");
-        let [x, y, w, _] = rect(&rt, "banner-notice");
+        let [comp_x, comp_y, comp_w, _] = rect(&rt, "composer-shell");
+        let [x, y, w, h] = rect(&rt, "banner-notice");
         assert!(y >= prompt_y + prompt_h);
-        assert!(w < 220.0 && (x + w - 924.0).abs() <= 1.0);
+        assert!(y + h <= comp_y);
+        assert!(w < 220.0 && ((x + w * 0.5) - (comp_x + comp_w * 0.5)).abs() <= 2.0);
     }
 
     #[test]

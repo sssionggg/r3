@@ -7105,9 +7105,11 @@ fn floating_toasts_never_push_workspace_content_down() {
         "floating notice toast must NEVER push view down (before={baseline_pr_y}, after={after_notice_y})"
     );
     let bar = rect_of(&rt, "pr-thread-bar").expect("PR editor");
+    let notice_cx = notice_rect.0 + notice_rect.2 * 0.5;
+    let bar_cx = bar.0 + bar.2 * 0.5;
     assert!(
-        notice_rect.1 + notice_rect.3 <= bar.1 && notice_rect.0 > 700.0,
-        "The PR toast {notice_rect:?} must clear the editor {bar:?}"
+        notice_rect.1 + notice_rect.3 <= bar.1 && (notice_cx - bar_cx).abs() <= 2.0,
+        "The PR toast {notice_rect:?} must sit centered above the PR editor {bar:?}"
     );
     assert!(
         notice_rect.2 >= 300.0 && notice_rect.3 < 140.0,
@@ -7140,11 +7142,15 @@ fn floating_toasts_never_push_workspace_content_down() {
     );
     assert!(rt.find("banner-offline").is_some());
     let chat_err_rect = rect_of(&rt, "banner-error").expect("error toast mounted");
+    let composer_rect = rect_of(&rt, "composer-shell").expect("chat composer mounted");
     let stack_rect = rect_of(&rt, "floating-toast-stack");
     let off_rect = rect_of(&rt, "banner-offline");
+    let err_cx = chat_err_rect.0 + chat_err_rect.2 * 0.5;
+    let composer_cx = composer_rect.0 + composer_rect.2 * 0.5;
     assert!(
-        (48.0..200.0).contains(&chat_err_rect.1) && chat_err_rect.0 > 700.0,
-        "Chat-page toast should float below the toolbar on the right, clear of the composer, got err={chat_err_rect:?} off={off_rect:?} stack={stack_rect:?} modal={} rp={} tab={:?}",
+        chat_err_rect.1 + chat_err_rect.3 <= composer_rect.1
+            && (err_cx - composer_cx).abs() <= 2.0,
+        "Chat-page toast should float centered above composer-shell, got err={chat_err_rect:?} composer={composer_rect:?} off={off_rect:?} stack={stack_rect:?} modal={} rp={} tab={:?}",
         rt.state.has_blocking_modal(),
         rt.state.is_right_panel_open(),
         rt.state.active_tab,

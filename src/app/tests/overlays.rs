@@ -642,3 +642,186 @@ fn the_github_setup_makes_a_check_that_starts_no_agent() {
     assert!(task.gate_script.flatten().is_none());
     assert!(task.prompt.contains("r3-hub") && task.prompt.contains("{{body."));
 }
+
+#[test]
+fn background_launch_toast_centers_above_hub_composer_opens_sheet_and_pulses_working_pill() {
+    let mut state = AppState::new_with_fixtures();
+    state.switch_tab(WorkspaceTab::Master);
+    let env_id = state.environment.environment_id.clone();
+    let tid = state.threads[0].id.clone();
+    let mut rt = runtime(state);
+
+    rt.update(|s, _| {
+        s.set_background_launch_toast(
+            "Started “what does Locked mean?”",
+            Some("Demo Workstation"),
+            env_id.clone(),
+            Some(tid.clone()),
+            "Started “what does Locked mean?” in background · Demo Workstation",
+        );
+    });
+    settle(&mut rt);
+
+    // Structured 2-line island copy + Open CTA, centered above Hub composer.
+    assert!(says(&rt, "Started “what does Locked mean?”"));
+    assert!(says(&rt, "Running in background · Demo Workstation"));
+    assert!(shows(&rt, "banner-notice-open"));
+
+    let toast = rect_of(&rt, "banner-notice").expect("Hub floating notice");
+    let composer = rect_of(&rt, "master-home-composer-col").expect("Hub composer column");
+    let anchor = rect_of(&rt, "hub-toast-anchor").expect("Hub stream top lip anchor");
+    let toast_cx = toast.0 + toast.2 * 0.5;
+    let comp_cx = composer.0 + composer.2 * 0.5;
+    assert!(
+        toast.1 >= anchor.1 && toast.1 + toast.3 <= composer.1 && (toast_cx - comp_cx).abs() <= 2.0,
+        "Hub launch toast {toast:?} must sit centered below Hub chrome {anchor:?} and clear composer {composer:?}"
+    );
+
+    // Clicking Open on Hub slides in the thread sheet and clears the toast.
+    click(&mut rt, "banner-notice-open");
+    assert!(!shows(&rt, "banner-notice"));
+    assert!(
+        rt.state.master_feed.sheet_stack.iter().any(|layer| {
+            matches!(&layer.kind, MasterSheetKind::Thread { thread_id, .. } if thread_id == &tid)
+        }),
+        "clicking Open on a Hub background-launch toast must open its slide-over sheet"
+    );
+
+    // Expiring a background-launch toast briefly pulses the ambient Hub `working` pill.
+    rt.update(|s, _| {
+        s.close_all_master_sheets();
+        s.set_background_launch_toast(
+            "Started “second task”",
+            Some("Demo Workstation"),
+            env_id.clone(),
+            Some(tid.clone()),
+            "Started “second task” in background · Demo Workstation",
+        );
+        s.notice_banner_expires_at = Some(Instant::now());
+        assert!(s.poll_banners());
+        assert!(s.notice_banner.is_none());
+        assert!(
+            s.is_working_pill_pulsing(),
+            "expiring a background-launch toast must trigger the working-pill handoff pulse"
+        );
+        s.toasts.working_pill_pulse_until = Some(Instant::now());
+        assert!(s.poll_banners());
+        assert!(!s.is_working_pill_pulsing());
+    });
+}
+
+#[test]
+fn toast_stack_queues_multiple_notices_pauses_on_hover_and_expands() {
+    let mut state = AppState::new_with_fixtures();
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = runtime(state);
+
+    rt.update(|s, _| {
+        s.set_notice_banner("Marked thread read");
+        s.set_notice_banner("Copied thread ID");
+        assert_eq!(
+            s.toasts.items.len(),
+            1,
+            "consecutive micro-confirmations must replace each other rather than pile up"
+        );
+        s.set_notice_banner("Thread moved · Demo Workstation");
+        s.set_notice_banner("Started “audit locks” in background · Demo Workstation");
+    });
+    settle(&mut rt);
+
+    assert_eq!(rt.state.toasts.items.len(), 3);
+    assert!(shows(&rt, "banner-notice"));
+    assert!(shows(&rt, "banner-notice-peek-1"));
+    assert!(shows(&rt, "banner-notice-peek-2"));
+    assert!(!shows(&rt, "banner-notice-clear-all"));
+
+    // Hovering pauses timers and fans out all stacked items with Clear all.
+    rt.update(|s, _| {
+        s.set_toast_stack_hovered(true);
+        assert!(
+            s.toasts.items.iter().all(|t| t.expires_at.is_none()),
+            "hovering must pause all active toast timers"
+        );
+        assert!(!s.poll_banners(), "paused toasts must not expire while hovered");
+    });
+    settle(&mut rt);
+
+    assert!(!shows(&rt, "banner-notice-peek-1"));
+    assert!(shows(&rt, "banner-notice-clear-all"));
+    assert!(says(&rt, "Copied thread ID"));
+    assert!(says(&rt, "Thread moved"));
+    assert!(says(&rt, "Started “audit locks”"));
+
+    // Leaving hover resumes timers with grace period; Clear all empties the stack.
+    rt.update(|s, _| {
+        s.set_toast_stack_hovered(false);
+        assert!(s.toasts.items.iter().all(|t| t.expires_at.is_some()));
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, "banner-notice-peek-1"));
+
+    rt.update(|s, _| s.set_toast_stack_hovered(true));
+    settle(&mut rt);
+    click(&mut rt, "banner-notice-clear-all");
+    assert!(rt.state.toasts.items.is_empty());
+    assert!(!shows(&rt, "banner-notice"));
+}
+
+#[test]
+fn micro_confirmation_toast_renders_compact_and_centers_on_composerless_pages() {
+    let mut state = AppState::new_with_fixtures();
+    state.switch_tab(WorkspaceTab::Usage);
+    let mut rt = runtime(state);
+
+    rt.update(|s, _| s.set_notice_banner("Copied thread ID"));
+    settle(&mut rt);
+
+    assert_eq!(rt.state.toasts.items.back().map(|t| t.tone), Some(ToastTone::Micro));
+    let notice = rect_of(&rt, "banner-notice").expect("compact micro pill on Usage");
+    let stage = rect_of(&rt, "workspace-main").expect("Usage workspace stage");
+    let notice_cx = notice.0 + notice.2 * 0.5;
+    let stage_cx = stage.0 + stage.2 * 0.5;
+    assert!(
+        notice.2 < 220.0 && notice.3 < 42.0,
+        "micro confirmation must render as a compact pill, got {notice:?}"
+    );
+    assert!(
+        (notice_cx - stage_cx).abs() <= 4.0 && notice.1 > stage.1 + stage.3 * 0.7,
+        "composer-less pages must pin the island at bottom-center, got notice={notice:?} stage={stage:?}"
+    );
+}
+
+#[test]
+fn pr_background_launch_toast_offers_open_action_above_pr_thread_bar() {
+    let mut state = AppState::new_with_fixtures();
+    state.switch_tab(WorkspaceTab::PullRequests);
+    let mut rt = runtime(state);
+
+    let env_id = rt.state.environment.environment_id.clone();
+    let target_tid = rt.state.threads[0].id.clone();
+    rt.update(|s, _| {
+        s.set_background_launch_toast(
+            "Started a thread for PR #12",
+            Some("Demo Workstation"),
+            env_id.clone(),
+            Some(target_tid.clone()),
+            "Started a thread for PR #12",
+        );
+    });
+    settle(&mut rt);
+
+    assert!(shows(&rt, "banner-notice-open"));
+    let toast = rect_of(&rt, "banner-notice").expect("PR launch toast");
+    let bar = rect_of(&rt, "pr-thread-bar").expect("PR thread bar");
+    assert!(
+        toast.1 + toast.3 <= bar.1
+            && ((toast.0 + toast.2 * 0.5) - (bar.0 + bar.2 * 0.5)).abs() <= 2.0,
+        "PR launch toast {toast:?} must sit centered above pr-thread-bar {bar:?}"
+    );
+
+    // Clicking Open from the PR page switches straight to Chat on that thread.
+    click(&mut rt, "banner-notice-open");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some(target_tid.as_str()));
+    assert!(!shows(&rt, "banner-notice"));
+}

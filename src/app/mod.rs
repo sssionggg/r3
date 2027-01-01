@@ -51,6 +51,7 @@ mod thread_changes;
 mod terminals;
 mod thread_alerts;
 mod threads;
+mod toasts;
 mod types;
 pub mod usage_bar;
 mod work_news;
@@ -149,6 +150,7 @@ pub use snooze::{
 };
 pub use terminals::{TerminalTab, TerminalTabState, Terminals};
 pub use thread_alerts::ThreadAlerts;
+pub use toasts::{ToastAction, ToastItem, ToastStackState, ToastTone};
 pub use types::*;
 pub use workspace_snapshots::{FetchedWorkspaceSnapshot, WorkspaceSnapshotRefreshState};
 
@@ -1133,6 +1135,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub notice_banner: Option<String>,
     pub(super) pending_banner_wake: Cell<Option<Instant>>,
     pub notice_banner_expires_at: Option<Instant>,
+    pub toasts: ToastStackState,
     pub alerts: ThreadAlerts,
     pub notice_banner_undo_for: Option<String>,
     pub notice_banner_undo_id: Option<u64>,
@@ -2821,37 +2824,9 @@ impl AppState {
         self.error_banner_stop_thread = None;
     }
 
-    pub fn set_notice_banner(&mut self, msg: impl Into<String>) {
-        let msg = crate::protocol::redact_sensitive_text(&msg.into());
-        self.notice_banner = Some(msg);
-        self.notice_banner_undo_for = None;
-        self.notice_banner_undo_id = None;
-        let ttl = Duration::from_secs(4);
-        self.notice_banner_expires_at = Some(Instant::now() + ttl);
-        self.schedule_banner_wake(ttl + Duration::from_millis(50));
-    }
-
-    pub fn set_group_undo_notice_banner(&mut self, msg: impl Into<String>) {
-        let entry_id = self.sidebar_group_undo_stack.last().map(|e| e.id);
-        let msg = msg.into();
-        self.notice_banner_undo_for = Some(msg.clone());
-        self.notice_banner_undo_id = entry_id;
-        self.notice_banner = Some(msg);
-        let ttl = Duration::from_secs(5);
-        self.notice_banner_expires_at = Some(Instant::now() + ttl);
-        self.schedule_banner_wake(ttl + Duration::from_millis(50));
-    }
-
     pub fn clear_error_banner(&mut self) {
         self.error_banner = None;
         self.error_banner_stop_thread = None;
-    }
-
-    pub fn clear_notice_banner(&mut self) {
-        self.notice_banner = None;
-        self.notice_banner_expires_at = None;
-        self.notice_banner_undo_for = None;
-        self.notice_banner_undo_id = None;
     }
 
     pub fn toggle_thread_card_pr_group(&mut self, group_key: &str) {
@@ -3054,19 +3029,6 @@ impl AppState {
             self.last_working_tick_sec = now_secs;
         }
         changed || pr_guide_dirty
-    }
-
-    pub fn poll_banners(&mut self) -> bool {
-        let mut dirty = false;
-        if self.notice_banner_expires_at.is_some_and(|dl| Instant::now() >= dl) {
-            self.clear_notice_banner();
-            dirty = true;
-        }
-        if self.host_freeze_toast_expires_at.is_some_and(|dl| Instant::now() >= dl) {
-            self.clear_host_freeze_toast();
-            dirty = true;
-        }
-        dirty
     }
 
     /// Hydrates non-secret workspace metadata from the local `0600` warm cache on cold start so

@@ -27,8 +27,6 @@ use crate::ui::theme::{
 
 const TABS_H: f32 = 32.0;
 const BAR_H: f32 = 38.0;
-/// How far below the panel's own bar the page begins.
-pub(crate) const ABOVE_PAGE: f32 = TABS_H + BAR_H;
 /// How tall the list of a page's select field gets.
 const MENU_H: f32 = 260.0;
 const MENU_ROW_H: f32 = 26.0;

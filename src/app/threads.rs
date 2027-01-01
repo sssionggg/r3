@@ -2528,8 +2528,18 @@ impl AppState {
                 pr.title.as_deref().unwrap_or_default(),
             );
             let number = pr.number;
-            self.launch_background_thread(project, title, message, Some(pr));
-            self.set_notice_banner(format!("Started a thread for PR #{number}"));
+            let tid = self.launch_background_thread(project, title, message, Some(pr));
+            let env_id = self.environment.environment_id.clone();
+            let env_label = (!self.environment.label.trim().is_empty())
+                .then(|| self.environment.label.clone());
+            let raw = format!("Started a thread for PR #{number}");
+            self.set_background_launch_toast(
+                raw.clone(),
+                env_label.as_deref(),
+                env_id,
+                Some(tid),
+                raw,
+            );
             return true;
         };
         let Some(thr_snapshot) = self.thread_by_id(&thread_id).cloned() else {
@@ -2596,7 +2606,12 @@ impl AppState {
             }
         }
 
-        self.set_notice_banner(format!("Sent a message to the thread for PR #{number}"));
+        let env_id = self.environment.environment_id.clone();
+        self.set_thread_notice_toast(
+            format!("Sent a message to the thread for PR #{number}"),
+            env_id,
+            thread_id,
+        );
         true
     }
 
@@ -2608,7 +2623,7 @@ impl AppState {
         title: String,
         message: String,
         pr_link: Option<ResolvedThreadPr>,
-    ) {
+    ) -> String {
         let model_selection = self.preferred_new_thread_model(&project);
         let use_worktree =
             pr_link.is_some() || (self.new_thread_worktree && !self.is_project_scratch(&project));
@@ -2666,6 +2681,7 @@ impl AppState {
         if let Some(pr) = pr_link.as_ref() {
             self.record_pr_quick_fix_thread(pr, &id);
         }
+        id
     }
 
     /// Creates an instant isolated-worktree draft thread sharing the parent's sidebar thread group
@@ -2778,9 +2794,19 @@ impl AppState {
         if !message.is_empty() && !self.needs_server_to_send()
             && let Some(project) = self.project_to_start_in(project_id)
         {
-            let notice = format!("Started “{title}” in background");
-            self.launch_background_thread(project, title, message.to_owned(), None);
-            self.set_notice_banner(notice);
+            let raw = format!("Started “{title}” in background");
+            let toast_title = format!("Started “{title}”");
+            let tid = self.launch_background_thread(project, title, message.to_owned(), None);
+            let env_id = self.environment.environment_id.clone();
+            let env_label = (!self.environment.label.trim().is_empty())
+                .then(|| self.environment.label.clone());
+            self.set_background_launch_toast(
+                toast_title,
+                env_label.as_deref(),
+                env_id,
+                Some(tid),
+                raw,
+            );
         }
     }
 }

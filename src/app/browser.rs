@@ -413,7 +413,7 @@ impl AppState {
             site => site,
         };
         let notice = format!("The agent opened {what}");
-        self.set_notice_banner(notice);
+        self.set_browser_page_notice_toast(notice);
         self.browser.announced.clone_from(&self.notice_banner);
     }
 
