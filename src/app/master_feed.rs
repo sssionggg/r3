@@ -27,9 +27,10 @@ use crate::hub_events::{
     default_inbox_dir, find_hub_event_blocks, mentions_hub_event, source_of, validate_http_url,
 };
 use crate::protocol::{
-    ChatAttachmentSummary, ModelSelection, ProjectEntry, ProjectShell, PullRequestEntry,
-    ServerProvider, ThreadShell, TimelineItem, VcsRef, is_runtime_request_pending,
-    parse_iso8601_utc_ms, single_line_title,
+    ChatAttachmentSummary, ModelSelection, PendingBackgroundTaskSummary, ProjectEntry,
+    ProjectShell, PullRequestEntry, ServerProvider, ThreadShell, TimelineItem, ToolActivityKind,
+    VcsRef, is_runtime_request_pending, looks_like_shell_command, parse_iso8601_utc_ms,
+    single_line_title, summarize_command_activity,
 };
 use crate::storage::{app_file_path, load_json_from, write_private_atomic};
 use crate::tracked::TrackedVec;
@@ -234,6 +235,110 @@ pub(crate) fn extract_plan_takeaway_from_items(items: &[TimelineItem]) -> Option
     None
 }
 
+/// Extracts a concise single-line thinking hint from a reasoning block (preferring the latest
+/// markdown heading outside fenced code blocks, falling back to `"Thinking…"`).
+fn extract_reasoning_step(body: &str, streaming: bool) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return streaming.then(|| "Thinking…".to_owned());
+    }
+    let mut in_fence = false;
+    let mut latest_heading: Option<String> = None;
+    let mut latest_prose: Option<String> = None;
+    for line in trimmed.lines() {
+        let lt = line.trim();
+        if lt.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || lt.is_empty() {
+            continue;
+        }
+        let is_heading = (lt.starts_with("**") && lt.ends_with("**") && lt.len() > 4)
+            || lt.starts_with('#');
+        let cleaned = clean_preview_excerpt(lt, 115);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if is_heading {
+            latest_heading = Some(cleaned);
+        } else if !looks_like_shell_command(&cleaned) {
+            latest_prose = Some(cleaned);
+        }
+    }
+    if let Some(hint) = latest_heading.or(latest_prose) {
+        if hint.eq_ignore_ascii_case("thinking") {
+            return Some("Thinking…".to_owned());
+        }
+        return Some(hint);
+    }
+    streaming.then(|| "Thinking…".to_owned())
+}
+
+/// Summarizes a pending background task for Hub's running-row subtitle without leaking raw shell
+/// commands (which servers populate into `description` when a command item has no explicit title).
+pub(crate) fn summarize_background_task_step(
+    task: &PendingBackgroundTaskSummary,
+) -> Option<String> {
+    if task.task_id.starts_with("pull-request-watch:") {
+        return Some(
+            task.description
+                .as_deref()
+                .map(|d| clean_preview_excerpt(d, 120))
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "Watching pull request".to_owned()),
+        );
+    }
+    match task.kind.as_str() {
+        "command" | "monitor" => {
+            let fallback_noun = if task.kind == "monitor" {
+                "monitor"
+            } else {
+                "command"
+            };
+            Some(summarize_command_activity(
+                task.description.as_deref(),
+                None,
+                task.command.as_deref().unwrap_or(""),
+                true,
+                fallback_noun,
+            ))
+        }
+        "subagent" => task
+            .description
+            .as_deref()
+            .map(|d| clean_preview_excerpt(d, 120))
+            .filter(|d| !d.is_empty()),
+        _ => {
+            if let Some(desc) = task
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if looks_like_shell_command(desc) {
+                    return Some(summarize_command_activity(
+                        Some(desc),
+                        None,
+                        task.command.as_deref().unwrap_or(""),
+                        true,
+                        "command",
+                    ));
+                }
+                let ex = clean_preview_excerpt(desc, 120);
+                if !ex.is_empty() {
+                    return Some(ex);
+                }
+            }
+            task.command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|cmd| summarize_command_activity(None, None, cmd, true, "command"))
+        }
+    }
+}
+
 /// Extracts the latest live activity step from a running thread's timeline slice (stopping at the
 /// most recent user prompt so stale previous-turn tool calls are never shown).
 pub(crate) fn extract_running_step_from_items(items: &[TimelineItem]) -> Option<String> {
@@ -253,36 +358,64 @@ pub(crate) fn extract_running_step_from_items(items: &[TimelineItem]) -> Option<
             TimelineItem::AssistantMessage {
                 streaming: false, ..
             } => break,
-            TimelineItem::CommandExecution(cmd) => {
-                let raw = cmd
-                    .description
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or(cmd.title.as_deref().filter(|s| !s.trim().is_empty()))
-                    .unwrap_or(&cmd.command);
-                let ex = clean_preview_excerpt(raw, 120);
-                if !ex.is_empty() {
-                    return Some(if cmd.running {
-                        format!("Running {ex}")
-                    } else {
-                        ex
-                    });
+            TimelineItem::Reasoning {
+                text: body,
+                streaming,
+                ..
+            } => {
+                if let Some(step) = extract_reasoning_step(body, *streaming) {
+                    return Some(step);
                 }
             }
+            TimelineItem::CommandExecution(cmd) => {
+                return Some(summarize_command_activity(
+                    cmd.description.as_deref(),
+                    cmd.title.as_deref(),
+                    &cmd.command,
+                    cmd.running,
+                    "command",
+                ));
+            }
             TimelineItem::FileChange(fc) => {
-                let file = fc.file_name.trim();
+                let raw = fc.file_name.trim();
+                let file = if raw.starts_with('/') || raw.contains(":\\") {
+                    raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim()
+                } else {
+                    raw
+                };
                 if !file.is_empty() {
                     return Some(format!("Editing {file}"));
                 }
             }
-            TimelineItem::ToolCall { title, detail, .. } => {
+            TimelineItem::ToolCall {
+                kind,
+                title,
+                detail,
+                running,
+                ..
+            } => {
+                if *kind == ToolActivityKind::Command {
+                    return Some(summarize_command_activity(
+                        None,
+                        Some(title),
+                        detail.as_deref().unwrap_or(""),
+                        *running,
+                        "command",
+                    ));
+                }
                 let t = clean_preview_excerpt(title, 80);
                 let d = detail
                     .as_deref()
                     .map(|s| clean_preview_excerpt(s, 70))
                     .filter(|s| !s.is_empty());
+                let dup_basename = d.as_deref().is_some_and(|raw| {
+                    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+                    !base.is_empty() && t.ends_with(base)
+                });
                 let combined = match (t.is_empty(), d) {
-                    (false, Some(d)) if !d.eq_ignore_ascii_case(&t) => format!("{t} · {d}"),
+                    (false, Some(d)) if !d.eq_ignore_ascii_case(&t) && !dup_basename => {
+                        format!("{t} · {d}")
+                    }
                     (false, _) => t,
                     (true, Some(d)) => d,
                     (true, None) => String::new(),
@@ -317,6 +450,9 @@ pub(crate) fn extract_running_step_from_items(items: &[TimelineItem]) -> Option<
                         return Some(ex);
                     }
                 }
+            }
+            TimelineItem::Compaction { status, .. } if status == "running" => {
+                return Some("Compacting context…".to_owned());
             }
             _ => {}
         }

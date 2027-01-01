@@ -31,7 +31,7 @@ use crate::app::{
     master_feed::{
         clean_preview_excerpt, extract_assistant_takeaway_from_items,
         extract_plan_takeaway_from_items, extract_running_step_from_items, norm_env_id,
-        thread_preview_stamp,
+        summarize_background_task_step, thread_preview_stamp,
     },
 };
 use crate::hub_events::{CustomEventLevel, HubRoute, source_label};
@@ -216,9 +216,7 @@ fn hq_running_fallback_step(
     if let Some(desc) = thr
         .into_iter()
         .flat_map(|t| t.pending_background_tasks.iter())
-        .filter_map(|task| task.description.as_deref())
-        .map(|d| clean_preview_excerpt(d, 140))
-        .find(|d| !d.is_empty())
+        .find_map(summarize_background_task_step)
     {
         return Some(desc);
     }

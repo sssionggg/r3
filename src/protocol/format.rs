@@ -986,6 +986,1343 @@ pub fn language_for_path(path: &str) -> Option<&'static str> {
     }
 }
 
+const MAX_COMMAND_UNWRAP_DEPTH: usize = 6;
+const MAX_COMMAND_STATEMENTS: usize = 64;
+
+#[derive(Clone, Debug)]
+struct ShellToken {
+    text: String,
+    quoted: bool,
+    has_cmd_subst: bool,
+    starts_with_redir: bool,
+    standalone_redir: bool,
+    /// Byte index in the source string right after this token ends.
+    end_byte: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatementSep {
+    Newline,
+    Semicolon,
+    And,
+    Or,
+    Pipe,
+    Background,
+}
+
+fn is_shell_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_env_assignment_token(tok: &ShellToken) -> bool {
+    if tok.quoted || tok.starts_with_redir {
+        return false;
+    }
+    let Some((name, _)) = tok.text.split_once('=') else {
+        return false;
+    };
+    is_shell_ident(name)
+}
+
+fn command_basename(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    let stripped = trimmed
+        .strip_prefix('&')
+        .map(|rest| rest.trim().trim_matches(['"', '\'']))
+        .unwrap_or(trimmed);
+    stripped
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(stripped)
+        .trim()
+}
+
+fn is_valid_program_name(prog: &str) -> bool {
+    !prog.is_empty()
+        && !prog.starts_with('-')
+        && !prog.contains(['$', '`', '\n', '\r', '\t', ' '])
+        && prog.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_skipped_shell_setup(lower: &str) -> bool {
+    matches!(
+        lower,
+        "set"
+            | "setopt"
+            | "unset"
+            | "unsetopt"
+            | "shopt"
+            | "cd"
+            | "pushd"
+            | "popd"
+            | "set-location"
+            | "push-location"
+            | "pop-location"
+            | "export"
+            | "local"
+            | "declare"
+            | "typeset"
+            | "readonly"
+            | "alias"
+            | "unalias"
+            | "source"
+            | "."
+            | "umask"
+            | "ulimit"
+            | "trap"
+            | "hash"
+            | "rehash"
+            | "true"
+            | ":"
+    )
+}
+
+fn is_control_flow_or_non_exec(lower: &str) -> bool {
+    matches!(
+        lower,
+        "if" | "then"
+            | "elif"
+            | "else"
+            | "fi"
+            | "for"
+            | "foreach"
+            | "in"
+            | "do"
+            | "done"
+            | "while"
+            | "until"
+            | "case"
+            | "esac"
+            | "select"
+            | "function"
+            | "coproc"
+            | "break"
+            | "continue"
+            | "return"
+            | "exit"
+            | "eval"
+            | "["
+            | "[["
+            | "test"
+            | "false"
+            | "shift"
+            | "wait"
+            | "read"
+            | "readarray"
+            | "mapfile"
+            | "jobs"
+            | "fg"
+            | "bg"
+            | "disown"
+            | "getopts"
+            | "let"
+            | "times"
+            | "suspend"
+            | "logout"
+            | "history"
+            | "{"
+            | "}"
+            | "("
+            | ")"
+    )
+}
+
+fn scan_balanced_cmd_subst(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() && depth > 0 {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+        } else if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+        } else {
+            match b {
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'\'' => {
+                    in_single = true;
+                    i += 1;
+                }
+                b'"' => {
+                    in_double = true;
+                    i += 1;
+                }
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    i
+}
+
+fn decode_ansi_c_quote(s: &str, start: usize) -> (String, usize) {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            i += 1;
+            break;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 1;
+                }
+                b'x' => {
+                    i += 1;
+                    let hex_start = i;
+                    while i < bytes.len() && i - hex_start < 2 && bytes[i].is_ascii_hexdigit() {
+                        i += 1;
+                    }
+                    if let Ok(val) = u8::from_str_radix(&s[hex_start..i], 16) {
+                        out.push(char::from(val));
+                    }
+                }
+                _ => {
+                    let ch = s[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, i)
+}
+
+fn read_shell_word(s: &str, start: usize, windows_paths: bool) -> (ShellToken, usize) {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    let mut text = String::new();
+    let mut quoted = false;
+    let mut has_cmd_subst = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')')
+        {
+            // Keep PowerShell call operator `&"..."` / `&'...'` attached at word start.
+            if b == b'&'
+                && i == start
+                && matches!(bytes.get(i + 1), Some(b'"' | b'\''))
+            {
+                text.push('&');
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        match b {
+            b'\'' => {
+                quoted = true;
+                i += 1;
+                let q_start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                text.push_str(&s[q_start..i]);
+                if i < bytes.len() && bytes[i] == b'\'' {
+                    i += 1;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                quoted = true;
+                let (decoded, next) = decode_ansi_c_quote(s, i + 2);
+                text.push_str(&decoded);
+                i = next;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                has_cmd_subst = true;
+                let end = scan_balanced_cmd_subst(s, i + 2);
+                text.push_str(&s[i..end]);
+                i = end;
+            }
+            b'`' => {
+                has_cmd_subst = true;
+                let q_start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'`' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                text.push_str(&s[q_start..i]);
+            }
+            b'"' => {
+                quoted = true;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\'
+                        && !windows_paths
+                        && let Some(&next_b) = bytes.get(i + 1)
+                        && matches!(next_b, b'"' | b'\\' | b'$' | b'`' | b'\n')
+                    {
+                        if next_b != b'\n' {
+                            text.push(char::from(next_b));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if (bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(')) || bytes[i] == b'`' {
+                        has_cmd_subst = true;
+                    }
+                    let ch = s[i..].chars().next().unwrap();
+                    text.push(ch);
+                    i += ch.len_utf8();
+                }
+                if i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                }
+            }
+            b'\\' if !windows_paths => {
+                if i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        i += 2;
+                    } else {
+                        let ch = s[i + 1..].chars().next().unwrap();
+                        text.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch = s[i..].chars().next().unwrap();
+                text.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    (
+        ShellToken {
+            text,
+            quoted,
+            has_cmd_subst,
+            starts_with_redir: false,
+            standalone_redir: false,
+            end_byte: i,
+        },
+        i,
+    )
+}
+
+fn parse_shell_statements(
+    command: &str,
+    windows_paths: bool,
+) -> Vec<(Vec<ShellToken>, Option<StatementSep>)> {
+    let bytes = command.as_bytes();
+    let mut i = 0usize;
+    let mut statements = Vec::new();
+    let mut cur: Vec<ShellToken> = Vec::new();
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+
+    while i < bytes.len() && statements.len() < MAX_COMMAND_STATEMENTS {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let b = bytes[i];
+        if b == b'\n' {
+            i += 1;
+            if !cur.is_empty() {
+                statements.push((std::mem::take(&mut cur), Some(StatementSep::Newline)));
+            }
+            for (delim, strip_tabs) in heredocs.drain(..) {
+                while i < bytes.len() {
+                    let line_start = i;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    let line = command[line_start..i].trim_end_matches('\r');
+                    if i < bytes.len() && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                    let candidate = if strip_tabs {
+                        line.trim_start_matches('\t')
+                    } else {
+                        line
+                    };
+                    if candidate == delim {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b';' {
+            i += 1;
+            if !cur.is_empty() {
+                statements.push((std::mem::take(&mut cur), Some(StatementSep::Semicolon)));
+            }
+            continue;
+        }
+        if b == b'&' && bytes.get(i + 1) == Some(&b'&') {
+            i += 2;
+            if !cur.is_empty() {
+                statements.push((std::mem::take(&mut cur), Some(StatementSep::And)));
+            }
+            continue;
+        }
+        if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
+            i += 2;
+            if !cur.is_empty() {
+                statements.push((std::mem::take(&mut cur), Some(StatementSep::Or)));
+            }
+            continue;
+        }
+        if b == b'|' {
+            i += if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
+            if !cur.is_empty() {
+                statements.push((std::mem::take(&mut cur), Some(StatementSep::Pipe)));
+            }
+            continue;
+        }
+        if (b == b'(' || b == b'{') && cur.is_empty() {
+            if b == b'{' && !matches!(bytes.get(i + 1), None | Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                // Ordinary word starting with `{`, not shell brace group.
+            } else {
+                i += 1;
+                continue;
+            }
+        }
+        if b == b')' {
+            i += 1;
+            if !cur.is_empty() {
+                statements.push((std::mem::take(&mut cur), Some(StatementSep::Semicolon)));
+            }
+            continue;
+        }
+        if b == b'&' && !matches!(bytes.get(i + 1), Some(b'>' | b'"' | b'\'')) {
+            i += 1;
+            if !cur.is_empty() {
+                statements.push((std::mem::take(&mut cur), Some(StatementSep::Background)));
+            }
+            continue;
+        }
+
+        // Check leading numeric fd + redirection (`2>&1`, `2>err`, `1>>log`, `>/dev/null`, `<<EOF`, `<<<word`, `&>out`).
+        let redir_op_start = {
+            let mut k = i;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k < bytes.len() && matches!(bytes[k], b'>' | b'<') {
+                Some(k)
+            } else if b == b'&' && bytes.get(i + 1) == Some(&b'>') {
+                Some(i)
+            } else {
+                None
+            }
+        };
+        if let Some(op_pos) = redir_op_start {
+            let mut k = op_pos;
+            if bytes[k] == b'&' && bytes.get(k + 1) == Some(&b'>') {
+                k += 2;
+                if bytes.get(k) == Some(&b'>') {
+                    k += 1;
+                }
+            } else if bytes[k] == b'<' && bytes.get(k + 1) == Some(&b'<') {
+                k += 2;
+                if bytes.get(k) == Some(&b'<') {
+                    // Here-string `<<<`
+                    k += 1;
+                } else {
+                    // Heredoc `<<` or `<<-`
+                    let strip_tabs = bytes.get(k) == Some(&b'-');
+                    if strip_tabs {
+                        k += 1;
+                    }
+                    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                        k += 1;
+                    }
+                    let (delim_tok, next_i) = read_shell_word(command, k, windows_paths);
+                    if !delim_tok.text.is_empty() {
+                        heredocs.push((delim_tok.text, strip_tabs));
+                    }
+                    cur.push(ShellToken {
+                        text: command[i..next_i].to_owned(),
+                        quoted: false,
+                        has_cmd_subst: false,
+                        starts_with_redir: true,
+                        standalone_redir: false,
+                        end_byte: next_i,
+                    });
+                    i = next_i;
+                    continue;
+                }
+            } else if bytes[k] == b'>' {
+                k += 1;
+                if matches!(bytes.get(k), Some(b'>' | b'&' | b'|')) {
+                    k += 1;
+                }
+            } else {
+                k += 1;
+                if matches!(bytes.get(k), Some(b'&' | b'>')) {
+                    k += 1;
+                }
+            }
+            let attached = k < bytes.len()
+                && !matches!(
+                    bytes[k],
+                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')'
+                );
+            let end = if attached {
+                let (_, next_i) = read_shell_word(command, k, windows_paths);
+                next_i
+            } else {
+                k
+            };
+            cur.push(ShellToken {
+                text: command[i..end].to_owned(),
+                quoted: false,
+                has_cmd_subst: false,
+                starts_with_redir: true,
+                standalone_redir: !attached,
+                end_byte: end,
+            });
+            i = end;
+            continue;
+        }
+
+        let (tok, next_i) = read_shell_word(command, i, windows_paths);
+        if next_i == i {
+            i += 1;
+            continue;
+        }
+        cur.push(tok);
+        i = next_i;
+    }
+
+    if !cur.is_empty() && statements.len() < MAX_COMMAND_STATEMENTS {
+        statements.push((cur, None));
+    }
+    statements
+}
+
+fn next_non_redir_index(tokens: &[ShellToken], mut idx: usize) -> Option<usize> {
+    while idx < tokens.len() {
+        if tokens[idx].starts_with_redir {
+            idx += if tokens[idx].standalone_redir { 2 } else { 1 };
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
+fn extract_posix_shell_script(
+    shell: &str,
+    tokens: &[ShellToken],
+    start: usize,
+) -> Option<Option<String>> {
+    let mut idx = start;
+    while let Some(pos) = next_non_redir_index(tokens, idx) {
+        let tok = &tokens[pos];
+        let s = tok.text.as_str();
+        if s == "--" {
+            return None;
+        }
+        if !s.starts_with('-') && !s.starts_with('+') {
+            // Positional script file like `zsh script.sh -c '...'` -> shell executes script file.
+            return None;
+        }
+        if s == "-c" || (shell == "fish" && s == "--command") {
+            let script = next_non_redir_index(tokens, pos + 1)
+                .map(|p| tokens[p].text.clone())
+                .filter(|sc| !sc.trim().is_empty());
+            return Some(script);
+        }
+        if let Some(rest) = s.strip_prefix("--command=") {
+            return Some((!rest.trim().is_empty()).then(|| rest.to_owned()));
+        }
+        // Long flags that take a separate value argument.
+        if (shell == "zsh" && s == "--emulate")
+            || (shell == "fish" && matches!(s, "--init-command" | "--debug-output" | "--debug"))
+            || (shell == "bash" && matches!(s, "--rcfile" | "--init-file"))
+        {
+            idx = next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1);
+            continue;
+        }
+        if s.starts_with("--") {
+            idx = pos + 1;
+            continue;
+        }
+        // Short option cluster (e.g. `-lc`, `-euo`, `-c'git status'`, `-O`, `-C`).
+        let chars: Vec<char> = s[1..].chars().collect();
+        let mut ci = 0usize;
+        let mut takes_next_arg = false;
+        while ci < chars.len() {
+            let ch = chars[ci];
+            if ch == 'c' && s.starts_with('-') {
+                let rest: String = chars[ci + 1..].iter().collect();
+                if !rest.is_empty() {
+                    return Some(Some(rest));
+                }
+                let script = next_non_redir_index(tokens, pos + 1)
+                    .map(|p| tokens[p].text.clone())
+                    .filter(|sc| !sc.trim().is_empty());
+                return Some(script);
+            }
+            let opt_takes_value = ch == 'o'
+                || (shell == "bash" && ch == 'O')
+                || (shell == "fish" && matches!(ch, 'C' | 'd'));
+            if opt_takes_value {
+                if ci + 1 == chars.len() {
+                    takes_next_arg = true;
+                }
+                break;
+            }
+            ci += 1;
+        }
+        idx = if takes_next_arg {
+            next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1)
+        } else {
+            pos + 1
+        };
+    }
+    None
+}
+
+fn extract_cmd_exe_payload(raw_command: &str, tokens: &[ShellToken], start: usize) -> Option<String> {
+    let mut idx = start;
+    while let Some(pos) = next_non_redir_index(tokens, idx) {
+        let s = tokens[pos].text.as_str();
+        let lower = s.to_ascii_lowercase();
+        if lower == "/c" || lower == "/k" {
+            let rest = raw_command.get(tokens[pos].end_byte..)?.trim();
+            return Some(strip_cmd_outer_quotes(rest).to_owned());
+        }
+        if lower.starts_with("/c") || lower.starts_with("/k") {
+            let after_flag = s.get(2..).unwrap_or("");
+            let tail = raw_command.get(tokens[pos].end_byte..).unwrap_or("");
+            let combined = format!("{after_flag}{tail}");
+            return Some(strip_cmd_outer_quotes(combined.trim()).to_owned());
+        }
+        idx = pos + 1;
+    }
+    None
+}
+
+fn strip_cmd_outer_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn extract_powershell_script(tokens: &[ShellToken], start: usize) -> Option<Option<String>> {
+    let mut idx = start;
+    while let Some(pos) = next_non_redir_index(tokens, idx) {
+        let lower = tokens[pos].text.to_ascii_lowercase();
+        if matches!(lower.as_str(), "-c" | "-command" | "/c" | "/command") {
+            let next_pos = next_non_redir_index(tokens, pos + 1)?;
+            let arg = tokens[next_pos].text.trim();
+            if arg == "-" || arg.is_empty() {
+                return Some(None);
+            }
+            return Some(Some(arg.to_owned()));
+        }
+        if matches!(lower.as_str(), "-f" | "-file") {
+            if let Some(next_pos) = next_non_redir_index(tokens, pos + 1)
+                && tokens[next_pos].text.trim() == "-"
+            {
+                return Some(None);
+            }
+            return None;
+        }
+        if matches!(
+            lower.as_str(),
+            "-exec" | "-executionpolicy" | "-w" | "-windowstyle" | "-workingdirectory"
+        ) {
+            idx = next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1);
+            continue;
+        }
+        idx = pos + 1;
+    }
+    None
+}
+
+fn is_nice_integer(s: &str) -> bool {
+    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn unwrap_wrapper_command(prog_lower: &str, tokens: &[ShellToken], cmd_pos: usize) -> WrapperStep {
+    match prog_lower {
+        "env" => {
+            let mut idx = cmd_pos + 1;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let tok = &tokens[pos];
+                let s = tok.text.as_str();
+                if s == "--" {
+                    return next_non_redir_index(tokens, pos + 1)
+                        .map_or(WrapperStep::None, WrapperStep::NextIndex);
+                }
+                if matches!(s, "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string") {
+                    idx = next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1);
+                    continue;
+                }
+                if s.starts_with('-') {
+                    idx = pos + 1;
+                    continue;
+                }
+                if is_env_assignment_token(tok) {
+                    if tok.has_cmd_subst {
+                        return WrapperStep::None;
+                    }
+                    idx = pos + 1;
+                    continue;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::None
+        }
+        "sudo" => {
+            let mut idx = cmd_pos + 1;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let tok = &tokens[pos];
+                let s = tok.text.as_str();
+                if s == "--" {
+                    return next_non_redir_index(tokens, pos + 1)
+                        .map_or(WrapperStep::None, WrapperStep::NextIndex);
+                }
+                if matches!(s, "-u" | "-g" | "-C" | "-p" | "-D" | "-h" | "-r" | "-t" | "-T") {
+                    idx = next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1);
+                    continue;
+                }
+                if s.starts_with('-') {
+                    idx = pos + 1;
+                    continue;
+                }
+                if is_env_assignment_token(tok) {
+                    if tok.has_cmd_subst {
+                        return WrapperStep::None;
+                    }
+                    idx = pos + 1;
+                    continue;
+                }
+                if matches!(s, "[" | "[[" | "test" | "true") {
+                    return WrapperStep::SkipStatement;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::SkipStatement
+        }
+        "timeout" | "gtimeout" => {
+            let mut idx = cmd_pos + 1;
+            let mut saw_duration = false;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let s = tokens[pos].text.as_str();
+                if !saw_duration {
+                    if s == "--" {
+                        idx = pos + 1;
+                        continue;
+                    }
+                    if matches!(s, "-k" | "-s" | "--kill-after" | "--signal") {
+                        idx = next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1);
+                        continue;
+                    }
+                    if s.starts_with('-') {
+                        idx = pos + 1;
+                        continue;
+                    }
+                    saw_duration = true;
+                    idx = pos + 1;
+                    continue;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::None
+        }
+        "nice" => {
+            let mut idx = cmd_pos + 1;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let s = tokens[pos].text.as_str();
+                if s == "--" {
+                    return next_non_redir_index(tokens, pos + 1)
+                        .map_or(WrapperStep::KeepSelf, WrapperStep::NextIndex);
+                }
+                if s == "-n" || s == "--adjustment" {
+                    let Some(val_pos) = next_non_redir_index(tokens, pos + 1) else {
+                        return WrapperStep::KeepSelf;
+                    };
+                    if !is_nice_integer(&tokens[val_pos].text) {
+                        return WrapperStep::KeepSelf;
+                    }
+                    idx = val_pos + 1;
+                    continue;
+                }
+                if let Some(rest) = s.strip_prefix("--adjustment=") {
+                    if !is_nice_integer(rest) {
+                        return WrapperStep::KeepSelf;
+                    }
+                    idx = pos + 1;
+                    continue;
+                }
+                if let Some(rest) = s.strip_prefix('-')
+                    && is_nice_integer(rest)
+                {
+                    idx = pos + 1;
+                    continue;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::KeepSelf
+        }
+        "time" => {
+            let mut idx = cmd_pos + 1;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let s = tokens[pos].text.as_str();
+                if s == "--" {
+                    return next_non_redir_index(tokens, pos + 1)
+                        .map_or(WrapperStep::None, WrapperStep::NextIndex);
+                }
+                if matches!(s, "-f" | "-o" | "--format" | "--output") {
+                    idx = next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1);
+                    continue;
+                }
+                if s.starts_with('-') {
+                    idx = pos + 1;
+                    continue;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::None
+        }
+        "nohup" | "builtin" => {
+            let mut idx = cmd_pos + 1;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                if tokens[pos].text == "--" {
+                    idx = pos + 1;
+                    continue;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::None
+        }
+        "exec" => {
+            let mut idx = cmd_pos + 1;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let s = tokens[pos].text.as_str();
+                if s == "--" {
+                    return next_non_redir_index(tokens, pos + 1)
+                        .map_or(WrapperStep::None, WrapperStep::NextIndex);
+                }
+                if s == "-a" {
+                    idx = next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1);
+                    continue;
+                }
+                if s.starts_with('-') {
+                    idx = pos + 1;
+                    continue;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::None
+        }
+        "command" => {
+            let mut idx = cmd_pos + 1;
+            let mut is_lookup = false;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let s = tokens[pos].text.as_str();
+                if s == "--" {
+                    return if is_lookup {
+                        WrapperStep::SkipStatement
+                    } else {
+                        next_non_redir_index(tokens, pos + 1)
+                            .map_or(WrapperStep::None, WrapperStep::NextIndex)
+                    };
+                }
+                if let Some(flags) = s.strip_prefix('-')
+                    && !flags.is_empty()
+                    && flags.bytes().all(|b| matches!(b, b'p' | b'v' | b'V'))
+                {
+                    if flags.contains(['v', 'V']) {
+                        is_lookup = true;
+                    }
+                    idx = pos + 1;
+                    continue;
+                }
+                return if is_lookup {
+                    WrapperStep::SkipStatement
+                } else {
+                    WrapperStep::NextIndex(pos)
+                };
+            }
+            WrapperStep::None
+        }
+        "caffeinate" => {
+            let mut idx = cmd_pos + 1;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let s = tokens[pos].text.as_str();
+                if matches!(s, "-t" | "-w") {
+                    idx = next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1);
+                    continue;
+                }
+                if s.starts_with('-') {
+                    idx = pos + 1;
+                    continue;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::KeepSelf
+        }
+        "stdbuf" | "ionice" => {
+            let mut idx = cmd_pos + 1;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let s = tokens[pos].text.as_str();
+                if s == "--" {
+                    return next_non_redir_index(tokens, pos + 1)
+                        .map_or(WrapperStep::None, WrapperStep::NextIndex);
+                }
+                if matches!(s, "-i" | "-o" | "-e" | "-c" | "-n" | "-t" | "-p") {
+                    idx = next_non_redir_index(tokens, pos + 1).map_or(tokens.len(), |v| v + 1);
+                    continue;
+                }
+                if s.starts_with('-') {
+                    idx = pos + 1;
+                    continue;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::None
+        }
+        "script" => {
+            let mut idx = cmd_pos + 1;
+            let mut saw_typescript = false;
+            while let Some(pos) = next_non_redir_index(tokens, idx) {
+                let s = tokens[pos].text.as_str();
+                if s == "--" {
+                    return next_non_redir_index(tokens, pos + 1)
+                        .map_or(WrapperStep::KeepSelf, WrapperStep::NextIndex);
+                }
+                if let Some(rest) = s.strip_prefix("--command=") {
+                    return if rest.trim().is_empty() {
+                        WrapperStep::None
+                    } else {
+                        WrapperStep::Recurse(rest.to_owned())
+                    };
+                }
+                if s == "-c" || s == "--command" {
+                    return next_non_redir_index(tokens, pos + 1)
+                        .map_or(WrapperStep::None, |p| WrapperStep::Recurse(tokens[p].text.clone()));
+                }
+                if let Some(flags) = s.strip_prefix('-')
+                    && !flags.starts_with('-')
+                    && let Some(c_idx) = flags.find('c')
+                {
+                    let rest = &flags[c_idx + 1..];
+                    if !rest.is_empty() {
+                        return WrapperStep::Recurse(rest.to_owned());
+                    }
+                    return next_non_redir_index(tokens, pos + 1)
+                        .map_or(WrapperStep::None, |p| WrapperStep::Recurse(tokens[p].text.clone()));
+                }
+                if s.starts_with('-') {
+                    idx = pos + 1;
+                    continue;
+                }
+                if !saw_typescript {
+                    saw_typescript = true;
+                    idx = pos + 1;
+                    continue;
+                }
+                return WrapperStep::NextIndex(pos);
+            }
+            WrapperStep::KeepSelf
+        }
+        _ => WrapperStep::NotWrapper,
+    }
+}
+
+enum WrapperStep {
+    NotWrapper,
+    NextIndex(usize),
+    Recurse(String),
+    SkipStatement,
+    KeepSelf,
+    None,
+}
+
+fn command_program_name_inner(command: &str, depth: usize, windows_paths: bool) -> Option<String> {
+    if depth >= MAX_COMMAND_UNWRAP_DEPTH || command.trim().is_empty() {
+        return None;
+    }
+    let statements = parse_shell_statements(command, windows_paths);
+    let mut prev_sep: Option<StatementSep> = None;
+    let mut prev_was_lookup_guard = false;
+
+    for (stmt_idx, (tokens, sep)) in statements.iter().enumerate() {
+        if prev_sep == Some(StatementSep::Pipe) {
+            return None;
+        }
+        let mut idx = 0usize;
+        let mut negated = false;
+        let mut skip_statement = false;
+        let mut this_is_lookup_guard = false;
+
+        'stmt: while let Some(pos) = next_non_redir_index(tokens, idx) {
+            let tok = &tokens[pos];
+            if !tok.quoted && tok.text == "!" {
+                negated = true;
+                idx = pos + 1;
+                continue;
+            }
+            if is_env_assignment_token(tok) {
+                if tok.has_cmd_subst {
+                    return None;
+                }
+                idx = pos + 1;
+                continue;
+            }
+            if tok.has_cmd_subst {
+                return None;
+            }
+            let prog = command_basename(&tok.text);
+            if prog.is_empty() {
+                return None;
+            }
+            let lower = prog.to_ascii_lowercase();
+            if prev_was_lookup_guard
+                && prev_sep == Some(StatementSep::Or)
+                && matches!(lower.as_str(), "exit" | "return")
+                && stmt_idx + 1 < statements.len()
+            {
+                skip_statement = true;
+                break 'stmt;
+            }
+            if is_skipped_shell_setup(&lower) {
+                if negated || tokens[pos + 1..].iter().any(|t| t.has_cmd_subst) {
+                    return None;
+                }
+                skip_statement = true;
+                break 'stmt;
+            }
+            if matches!(lower.as_str(), "type" | "which") {
+                if negated || stmt_idx + 1 >= statements.len() {
+                    return None;
+                }
+                skip_statement = true;
+                this_is_lookup_guard = true;
+                break 'stmt;
+            }
+            if is_control_flow_or_non_exec(&lower) {
+                return None;
+            }
+            if matches!(
+                lower.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "mksh" | "fish"
+            ) && let Some(script_opt) = extract_posix_shell_script(&lower, tokens, pos + 1)
+            {
+                return script_opt
+                    .and_then(|script| command_program_name_inner(&script, depth + 1, false));
+            }
+            if matches!(lower.as_str(), "cmd" | "cmd.exe")
+                && let Some(script) = extract_cmd_exe_payload(command, tokens, pos + 1)
+            {
+                return command_program_name_inner(&script, depth + 1, true);
+            }
+            if matches!(
+                lower.as_str(),
+                "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+            ) && let Some(script_opt) = extract_powershell_script(tokens, pos + 1)
+            {
+                return script_opt
+                    .and_then(|script| command_program_name_inner(&script, depth + 1, true));
+            }
+            match unwrap_wrapper_command(&lower, tokens, pos) {
+                WrapperStep::NotWrapper => {}
+                WrapperStep::NextIndex(next_pos) => {
+                    idx = next_pos;
+                    continue 'stmt;
+                }
+                WrapperStep::Recurse(script) => {
+                    return command_program_name_inner(&script, depth + 1, windows_paths);
+                }
+                WrapperStep::SkipStatement => {
+                    if negated || stmt_idx + 1 >= statements.len() {
+                        return None;
+                    }
+                    skip_statement = true;
+                    this_is_lookup_guard = lower == "command";
+                    break 'stmt;
+                }
+                WrapperStep::KeepSelf => {
+                    return is_valid_program_name(prog).then(|| prog.to_owned());
+                }
+                WrapperStep::None => return None,
+            }
+            return is_valid_program_name(prog).then(|| prog.to_owned());
+        }
+
+        if !skip_statement && tokens.iter().any(|t| !t.starts_with_redir && !is_env_assignment_token(t))
+        {
+            return None;
+        }
+        prev_sep = *sep;
+        prev_was_lookup_guard = this_is_lookup_guard;
+    }
+    None
+}
+
+/// Extracts a concise program name (e.g. `"cargo"`, `"git"`, `"pytest"`) from a raw shell command,
+/// unwrapping common shell/process launchers (`bash -lc`, `zsh -lc`, `env`, `sudo`, `timeout`) and
+/// skipping setup boilerplate (`set -euo pipefail`, `cd ...`, `export ...`, comments, env vars).
+/// Returns `None` when no clear program name can be identified (e.g. bare `set -euo pipefail` or
+/// shell control flow like `if ...; then ...; fi`).
+pub fn command_program_name(command: &str) -> Option<String> {
+    let windows_paths = command.contains(":\\")
+        || command.contains(".\\")
+        || command.contains("\\Scripts\\")
+        || command.contains("\\.bin\\");
+    command_program_name_inner(command, 0, windows_paths)
+}
+
+/// Whether `text` is a generic placeholder title for a command execution rather than a meaningful
+/// human summary.
+pub fn is_generic_command_title(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "" | "command"
+            | "run command"
+            | "ran command"
+            | "running command"
+            | "running a command"
+            | "terminal"
+            | "bash"
+            | "shell"
+            | "sh"
+            | "zsh"
+            | "powershell"
+            | "cmd"
+            | "execute"
+            | "run_command"
+            | "command_execution"
+            | "monitor"
+            | "running monitor"
+            | "running a monitor"
+    )
+}
+
+fn looks_like_cli_flag(tok: &str) -> bool {
+    tok.strip_prefix("--")
+        .or_else(|| tok.strip_prefix('-'))
+        .is_some_and(|rest| {
+            rest.as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+        })
+}
+
+/// Whether `text` contains shell syntax (multiline scripts, pipes/chains, redirections, CLI flags,
+/// leading executable paths, or env assignments) rather than natural-language prose.
+pub fn has_shell_command_syntax(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains(['\n', '\r']) {
+        return true;
+    }
+    if trimmed.starts_with("#!")
+        || trimmed.starts_with("# ")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with('\\')
+    {
+        return true;
+    }
+    if trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains('|')
+        || trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains("<<")
+        || trimmed.contains(">>")
+        || trimmed.contains("2>&1")
+        || trimmed.contains(">&")
+        || trimmed.contains("&>")
+        || trimmed.contains(">/")
+        || trimmed.contains("</")
+        || trimmed.ends_with('&')
+    {
+        return true;
+    }
+    for (idx, tok) in trimmed.split_whitespace().enumerate() {
+        if looks_like_cli_flag(tok) || tok.contains('\\') {
+            return true;
+        }
+        if let Some((name, val)) = tok.split_once('=')
+            && !val.is_empty()
+            && is_shell_ident(name)
+            && (idx == 0
+                || name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `text` looks like a raw shell command (either containing shell syntax or starting with a
+/// lowercase command invocation like `cargo test popovers` or `git status`).
+pub fn looks_like_shell_command(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    has_shell_command_syntax(trimmed)
+        || trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+}
+
+fn matches_raw_command(candidate: &str, command: &str) -> bool {
+    let cmd_trimmed = command.trim();
+    if cmd_trimmed.is_empty() {
+        return false;
+    }
+    let cand = collapse_single_line(candidate);
+    if cand.is_empty() {
+        return false;
+    }
+    if cand == collapse_single_line(cmd_trimmed) {
+        return true;
+    }
+    cmd_trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .is_some_and(|first_line| cand == collapse_single_line(first_line))
+}
+
+fn usable_command_summary(candidate: Option<&str>, command: &str) -> Option<String> {
+    let raw = candidate?.trim();
+    if raw.is_empty()
+        || is_generic_command_title(raw)
+        || matches_raw_command(raw, command)
+        || looks_like_shell_command(raw)
+    {
+        return None;
+    }
+    let collapsed = collapse_single_line(raw);
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(truncate_title_seed(&collapsed, 120))
+    }
+}
+
+/// Produces a calm, scannable one-line activity summary for a command execution without leaking
+/// exact shell commands (such as `set -euo pipefail` or chained `cargo clippy --locked ... && ...`).
+///
+/// Prefers a genuine human-readable `description` or `title` when available, otherwise summarizes
+/// by extracted program name (`"Running cargo"` / `"Ran git"`) or falls back to
+/// `"Running <fallback_noun>"` / `"Ran <fallback_noun>"`.
+pub fn summarize_command_activity(
+    description: Option<&str>,
+    title: Option<&str>,
+    command: &str,
+    running: bool,
+    fallback_noun: &str,
+) -> String {
+    if let Some(summary) =
+        usable_command_summary(description, command).or_else(|| usable_command_summary(title, command))
+    {
+        if !running
+            && let Some(rest) = summary.strip_prefix("Running ")
+            && !rest.trim().is_empty()
+        {
+            return format!("Ran {rest}");
+        }
+        return summary;
+    }
+
+    let raw_cmd = if !command.trim().is_empty() {
+        command
+    } else {
+        description
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| title.filter(|s| !s.trim().is_empty()))
+            .unwrap_or("")
+    };
+    let verb = if running { "Running" } else { "Ran" };
+    match command_program_name(raw_cmd) {
+        Some(program) => format!("{verb} {program}"),
+        None => format!("{verb} {fallback_noun}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,5 +2429,189 @@ mod tests {
         let userinfo = redact_sensitive_text("git fetch https://ci:ghp_secretpass@github.com/acme/r3");
         assert!(!userinfo.contains("ghp_secretpass"), "{userinfo}");
         assert!(userinfo.contains("https://[REDACTED]@github.com/acme/r3"), "{userinfo}");
+    }
+
+    #[test]
+    fn command_program_name_unwraps_shells_wrappers_and_setup() {
+        for (cmd, expected) in [
+            (
+                "cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --release -- -D warnings && RUNE_VERIFY_MEMO=panic cargo test --locked",
+                Some("cargo"),
+            ),
+            (
+                "set -euo pipefail\ngit pull origin main\ncargo build --release --locked",
+                Some("git"),
+            ),
+            ("set -euo pipefail", None),
+            ("bash -euo pipefail -c \"ls -la\"", Some("ls")),
+            (
+                "zsh -lc 'CI=1 env -u DEBUG sudo -u root pnpm test'",
+                Some("pnpm"),
+            ),
+            (
+                "/bin/zsh -lc 'git status\nsed -n '\"'1,20p' apps/web/src/components/DiffPanel.tsx\"",
+                Some("git"),
+            ),
+            ("powershell -NoP -exec bypass -c \"git status\"", Some("git")),
+            (
+                "powershell -Command \".venv\\Scripts\\python.exe -m pytest\"",
+                Some("python.exe"),
+            ),
+            ("cmd /c \"node_modules\\.bin\\vitest run\"", Some("vitest")),
+            ("cmd /c\"npm test\"", Some("npm")),
+            ("cmd.exe /s /Kgit status", Some("git")),
+            (
+                "cmd /s /c \"\"C:\\Program Files\\Git\\cmd\\git.exe\" status\"",
+                Some("git.exe"),
+            ),
+            ("fish -C 'set -x CI 1' -c 'git status'", Some("git")),
+            ("fish --command=", None),
+            ("bash -O extglob -c 'git status'", Some("git")),
+            ("zsh --emulate sh -c 'git status'", Some("git")),
+            ("zsh script.sh -c 'git status'", Some("zsh")),
+            ("pwsh -NoProfile -Command -", None),
+            ("cd packages/client-runtime && cargo test", Some("cargo")),
+            ("# first comment\n  # second comment\ngit status", Some("git")),
+            ("source ~/.nvm/nvm.sh && nvm use", Some("nvm")),
+            (
+                "DIR=\"$(python3 -c 'import sys; print(sys.version)')\" && pnpm test",
+                None,
+            ),
+            ("timeout 10s python3 script.py", Some("python3")),
+            ("nice -n -5 python3 -c \"print(1)\"", Some("python3")),
+            ("nice --adjustment=10 cargo test", Some("cargo")),
+            ("nice -n invalid cargo", Some("nice")),
+            ("/usr/bin/time -f \"%M KB\" -o time.txt cargo test", Some("cargo")),
+            ("script -qec \"cd /app && pytest -q\" /dev/null", Some("pytest")),
+            ("script -q -a /dev/null git status", Some("git")),
+            ("! git diff --quiet", Some("git")),
+            ("! true || npm test", None),
+            ("command -v git", None),
+            ("command -v pnpm >/dev/null && pnpm install", Some("pnpm")),
+            (
+                "command -V rg >/dev/null 2>&1 || exit 1; rg TODO",
+                Some("rg"),
+            ),
+            ("if test -f Cargo.toml; then cargo test; fi", None),
+            (">\"\" git status", Some("git")),
+            ("command nohup 2>err git status", Some("git")),
+            ("cd repo <<'EOF'\nbody\nEOF\ngit status", Some("git")),
+            ("RUNE_VERIFY_MEMO=panic cargo test --locked", Some("cargo")),
+            ("./target/release/r3 --version", Some("r3")),
+        ] {
+            assert_eq!(
+                command_program_name(cmd).as_deref(),
+                expected,
+                "command: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn summarize_command_activity_hides_raw_commands_and_keeps_human_labels() {
+        assert_eq!(
+            summarize_command_activity(
+                None,
+                None,
+                "cargo clippy --locked --all-targets -- -D warnings && cargo test",
+                true,
+                "command",
+            ),
+            "Running cargo"
+        );
+        assert_eq!(
+            summarize_command_activity(None, None, "set -euo pipefail", true, "command"),
+            "Running command"
+        );
+        assert_eq!(
+            summarize_command_activity(
+                None,
+                None,
+                "set -euo pipefail\ngit pull origin main\ncargo build --release",
+                true,
+                "command",
+            ),
+            "Running git"
+        );
+        assert_eq!(
+            summarize_command_activity(
+                None,
+                None,
+                "set -euo pipefail\ngit pull origin main",
+                false,
+                "command",
+            ),
+            "Ran git"
+        );
+        assert_eq!(
+            summarize_command_activity(
+                Some("cargo test popovers"),
+                None,
+                "cargo test popovers",
+                true,
+                "command",
+            ),
+            "Running cargo"
+        );
+        assert_eq!(
+            summarize_command_activity(
+                Some("Run clippy and release tests"),
+                None,
+                "cargo clippy --locked --all-targets -- -D warnings",
+                true,
+                "command",
+            ),
+            "Run clippy and release tests"
+        );
+        assert_eq!(
+            summarize_command_activity(
+                Some("Build & test r3 for PR #4104"),
+                None,
+                "cargo build --release",
+                true,
+                "command",
+            ),
+            "Build & test r3 for PR #4104"
+        );
+        assert_eq!(
+            summarize_command_activity(
+                None,
+                Some("Unit test execution"),
+                "cargo test --locked",
+                true,
+                "command",
+            ),
+            "Unit test execution"
+        );
+        assert_eq!(
+            summarize_command_activity(
+                None,
+                Some("Terminal"),
+                "cargo build --release",
+                true,
+                "command",
+            ),
+            "Running cargo"
+        );
+        assert_eq!(
+            summarize_command_activity(
+                None,
+                Some("Running cargo check"),
+                "cargo check",
+                false,
+                "command",
+            ),
+            "Ran cargo check"
+        );
+        assert_eq!(
+            summarize_command_activity(
+                Some("while true; do sleep 5; done"),
+                None,
+                "",
+                true,
+                "monitor",
+            ),
+            "Running monitor"
+        );
     }
 }
