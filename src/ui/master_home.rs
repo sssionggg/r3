@@ -48,7 +48,7 @@ use crate::ui::master_thread::{
 use crate::ui::theme::{
     Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_ALERT, ICON_CHECK, ICON_CHECK_CIRCLE,
     ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_MAIL,
-    ICON_MAIL_OPEN, ICON_PR, ICON_SHIELD, ICON_SPARK, SCROLL_FADE, TabStop as _,
+    ICON_MAIL_OPEN, ICON_PLUS, ICON_PR, ICON_SHIELD, ICON_SPARK, SCROLL_FADE, TabStop as _,
     centered_status, elevate_overlay, h_hairline, icon_tile, icon_tooltip, is_dark,
     loading_spinner, pressable, provider_badge_mark, scroll_pane, selection_fill, small_button,
     status_dot, v_hairline,
@@ -761,13 +761,37 @@ fn master_header_bar(
             });
     }
 
+    let kbd_font = k.ty.small_medium;
+    let cap_h = k.text_size(18.0);
     let new_work_btn = icon_tooltip(
-        small_button("", "+ New work", ButtonVariant::Outline)
+        Button::new("New work")
+            .accent()
+            .control_size(ControlSize::Large)
+            .icon(&ICON_PLUS)
+            .trailing_with(move |ink| {
+                let cap_bg = if ink.luminance() > 0.5 {
+                    Color::BLACK.alpha(0.18)
+                } else {
+                    Color::BLACK.alpha(0.10)
+                };
+                row()
+                    .h(cap_h)
+                    .px(5.0)
+                    .radius(4.0)
+                    .center()
+                    .shrink_by(0.0)
+                    .fill(cap_bg)
+                    .child(text("⌘N").font(kbd_font).color(ink.alpha(0.92)).nowrap())
+            })
             .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.enter_master_new_work_mode();
                 s.focus_active_master_composer_in_window(tx);
             })
-            .build(k),
+            .build(k)
+            .pl(11.0)
+            .pr(7.0)
+            .radius(k.radius.md)
+            .shrink_by(0.0),
         "master-header-new-work",
         "New work",
         Some("⌘N"),
