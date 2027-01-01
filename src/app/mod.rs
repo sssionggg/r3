@@ -592,10 +592,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pr_search_query: TextEdit,
     pub pr_confirm_merge: Option<PrConfirmMerge>,
     /// The pull request open on the Pull Requests page. `active_pr_view` is shared with the right
-    /// panel, so this is what brings the page back to it.
+    /// panel and Hub PR sheet, so this is what brings the page back to it.
     pub pr_page_key: Option<String>,
-    pub pr_page_tab: PrViewTab,
-    /// The pull request whose merge methods are listed on the page.
+    /// The pull request whose merge methods menu is open.
     pr_merge_menu: Option<String>,
     /// Whether a page with room for one of them shows the pull request, not the list.
     pub pr_page_detail_open: bool,

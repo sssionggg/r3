@@ -1507,10 +1507,10 @@ fn multi_pr_badge_and_github_pr_detail_drawer() {
 
     let mut rt = mount_sized(state, 1440.0, 900.0);
 
-    // Clicking the PR badge opens the in-app GitHub PR drawer with multi-PR switcher.
+    // Clicking the PR badge opens the unified PR detail view with multi-PR switcher.
     rt.click(&format!("pr-badge/{tid}"));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("pr-detail-drawer").is_some());
+    assert!(rt.find("pr-detail").is_some());
     assert!(rt.find("pr-view-switcher").is_some());
     assert!(rt.find("pr-switch/t3tools/t3code#3795").is_some());
     assert!(rt.find("pr-switch/t3tools/t3code#3796").is_some());
@@ -1542,13 +1542,14 @@ fn multi_pr_badge_and_github_pr_detail_drawer() {
     });
     rt.frame(2.0 / 60.0);
 
-    rt.click("pr-tab-checks");
+    rt.click("pr-page-tab/checks");
     rt.frame(3.0 / 60.0);
     assert!(rt.find("pr-check/0").is_some());
 
-    rt.click("pr-tab-files");
+    rt.click("pr-page-tab/files");
     rt.frame(4.0 / 60.0);
-    assert!(rt.find("pr-file/0").is_some());
+    assert!(rt.find("pr-diff/t3tools/t3code#3795").is_some());
+    assert!(rt.find("pr-file-toggle/0").is_some());
 
     // Switch to the second tracked PR on this thread (opens as a peer Right Panel tab).
     rt.click("pr-switch/t3tools/t3code#3796");
@@ -1564,7 +1565,7 @@ fn multi_pr_badge_and_github_pr_detail_drawer() {
 
     rt.click("rp-tab-close/pr:t3tools/t3code#3795");
     rt.frame(7.0 / 60.0);
-    assert!(rt.find("pr-detail-drawer").is_none());
+    assert!(rt.find("pr-detail").is_none());
     assert!(!rt.state.is_right_panel_open());
     assert!(rt.find("rp-empty-launcher").is_none());
 }
@@ -1602,7 +1603,7 @@ fn pr_badge_hover_card_lists_all_linked_prs_and_opens_clicked_pr() {
     rt.frame(2.0 / 60.0);
     assert!(rt.state.pr_hover.active.is_none());
     assert_eq!(rt.state.active_pr_view.as_ref().unwrap().number, 3796);
-    assert!(rt.find("pr-detail-drawer").is_some());
+    assert!(rt.find("pr-detail").is_some());
 }
 
 #[test]
@@ -1669,7 +1670,7 @@ fn markdown_pr_link_expands_in_right_panel_and_panel_maximizes() {
 
     assert!(rt.state.is_right_panel_open());
     assert_eq!(rt.state.active_pr_view.as_ref().unwrap().number, 3795);
-    assert!(rt.find("pr-detail-drawer").is_some());
+    assert!(rt.find("pr-detail").is_some());
     assert!(rt.find("rp-tab/pr:t3tools/t3code#3795").is_some());
 
     // Maximize right panel -> hides chat column; Restore -> returns side-by-side.
@@ -1677,7 +1678,7 @@ fn markdown_pr_link_expands_in_right_panel_and_panel_maximizes() {
     rt.frame(2.0 / 60.0);
     assert!(rt.state.is_right_panel_maximized());
     assert!(rt.find("chat-workspace").is_none());
-    assert!(rt.find("pr-detail-drawer").is_some());
+    assert!(rt.find("pr-detail").is_some());
 
     rt.click("rp-maximize-toggle");
     rt.frame(3.0 / 60.0);
@@ -2561,7 +2562,7 @@ fn pull_request_page_answers_comments_on_the_code_and_moves_on_after_a_merge() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
-        rt.state.pr_page_tab,
+        rt.state.active_pr_view.as_ref().unwrap().tab,
         PrViewTab::Conversation,
         "Pull Requests page must default to the Conversation tab"
     );
@@ -2967,27 +2968,33 @@ fn latest_ux_and_github_pr_batch_regressions() {
     rt.update(|s, _| s.run_palette_action(pr_item.unwrap().action));
     rt.frame(6.0 / 60.0);
     assert!(rt.state.is_right_panel_open());
-    assert!(rt.find("pr-detail-drawer").is_some());
-    assert!(rt.find("pr-view-approve").is_some());
-    assert!(rt.find("pr-view-merge-method").is_some());
-    assert!(rt.find("pr-view-merge").is_some());
+    assert!(rt.find("pr-detail").is_some());
+    assert!(rt.find("pr-page-approve").is_some());
+    assert!(rt.find("pr-page/merge-method").is_some());
+    assert!(rt.find("pr-page-merge").is_some());
 
-    // Cycle merge method Squash -> Merge -> Rebase and invoke Approve in demo mode.
+    // Pick merge method via the shared popover (Squash -> Merge -> Rebase) and invoke Approve.
     assert_eq!(
         rt.state.active_pr_view.as_ref().map(|v| v.merge_method.as_str()),
         Some("squash")
     );
-    rt.click("pr-view-merge-method");
+    rt.click("pr-page/merge-method");
+    rt.frame(6.1 / 60.0);
+    rt.click("pr-page-merge-method/merge");
+    rt.frame(6.2 / 60.0);
     assert_eq!(
         rt.state.active_pr_view.as_ref().map(|v| v.merge_method.as_str()),
         Some("merge")
     );
-    rt.click("pr-view-merge-method");
+    rt.click("pr-page/merge-method");
+    rt.frame(6.3 / 60.0);
+    rt.click("pr-page-merge-method/rebase");
+    rt.frame(6.4 / 60.0);
     assert_eq!(
         rt.state.active_pr_view.as_ref().map(|v| v.merge_method.as_str()),
         Some("rebase")
     );
-    rt.click("pr-view-approve");
+    rt.click("pr-page-approve");
     assert!(
         rt.state
             .notice_banner
@@ -3954,9 +3961,10 @@ fn worktree_base_ref_pr_draft_recovery_and_smooth_earlier_history_scroll() {
         s.open_pull_request_entry(&conflict_pr);
     });
     rt.frame(2.0 / 60.0);
-    assert!(rt.find("pr-detail-drawer").is_none());
+    assert!(rt.find("right-panel-root").is_none());
     assert_eq!(rt.state.pr_page_key.as_deref(), Some("acme/orders-core-rs#142"));
     assert!(rt.find("pr-page-detail").is_some());
+    assert!(rt.find("pr-detail").is_some());
 
     // 5. Loading earlier messages across the old 4 -> 12 turn boundary stays pixel-anchored
     // at BOTH mid-scroll and offset 0.0 (never jumping to the top of newly prepended history!).
@@ -5290,7 +5298,7 @@ fn lightbox_commentary_spacing_sidebar_context_menu_draft_hero_and_pr_header_lin
     rt.update(|s, _| s.open_thread_pr(Some(draft_id.clone()), sample_pr));
     rt.frame(17.0 / 60.0);
     let (link_x, _) = rt
-        .find("pr-view-open-github")
+        .find("pr-page-open-host")
         .expect("whole PR header link should be clickable");
     let (refresh_x, _) = rt
         .find("pr-view-refresh")
@@ -7300,12 +7308,17 @@ fn pr_page_excludes_umbrella_catch_all_project_and_filters_external_prs_by_repo(
 
     rt.click("pr-row/acme/payments-api-519");
     rt.frame(3.0 / 60.0);
+    let in_host_link = |words: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| e.path.contains("pr-page-open-host") && e.text.as_deref() == Some(words))
+    };
     assert!(
-        harness::says(&rt, "payments-api #519"),
-        "PR detail header must display the repo name instead of the umbrella folder name"
+        in_host_link("acme/payments-api") && in_host_link("#519"),
+        "PR detail header must display the repo name and PR number instead of the umbrella folder name"
     );
     assert!(
-        !harness::says(&rt, "demo #519"),
+        !harness::says(&rt, "demo #519") && !in_host_link("demo"),
         "PR detail header must not display the umbrella catch-all folder name"
     );
 }
@@ -8231,15 +8244,15 @@ fn conflicting_own_pr_offers_a_quote_and_disables_merge() {
         "conflicts can be quoted in the PR message"
     );
     assert!(
-        rt.find("pr-view-approve").is_none(),
+        rt.find("pr-page-approve").is_none(),
         "own PR with empty viewerPermissions.verdicts must NOT show Approve button"
     );
     assert!(
-        rt.elements().iter().any(|e| e.key.as_deref() == Some("pr-view-merge") && e.disabled),
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("pr-page-merge") && e.disabled),
         "conflicting PR must keep Merge disabled"
     );
     assert!(
-        rt.find("pr-view-merge-method").is_none(),
+        rt.find("pr-page/merge-method").is_none(),
         "conflicting PR must hide merge method switcher"
     );
 
@@ -9035,7 +9048,7 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
     let mut rt = mount_sized(state, 1280.0, 820.0);
 
     let (_, github_cy) = rt
-        .find("pr-view-open-github")
+        .find("pr-page-open-host")
         .expect("PR GitHub header link must remain visible");
     let (_, switcher_cy) = rt
         .find("pr-view-switcher")
@@ -9048,7 +9061,7 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
     let in_link = |words: &str| {
         rt.elements()
             .iter()
-            .any(|e| e.path.contains("pr-view-open-github") && e.text.as_deref() == Some(words))
+            .any(|e| e.path.contains("pr-page-open-host") && e.text.as_deref() == Some(words))
     };
     assert!(
         in_link("acme/orders-core-rs") && in_link("#205"),
@@ -9081,7 +9094,7 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("pr-detail-quick-side-chat").is_none());
     assert!(rt.find("pr-blocker-add/changes-requested").is_some());
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("pr-view-merge") && e.disabled));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("pr-page-merge") && e.disabled));
 
 }
 
@@ -10055,8 +10068,8 @@ fn pr_merge_queue_renders_in_header_and_status_card_and_refresh_button_spins_and
         }
     });
     rt.frame(0.06);
-    assert!(rt.find("pr-view-merge-queued").is_some());
-    assert!(rt.find("pr-view-merge").is_none());
+    assert!(rt.find("pr-page-merge-queued").is_some());
+    assert!(rt.find("pr-page-merge").is_none());
 
     // 6. Refresh button on Pull Requests page starts rotating immediately on press and stops cleanly.
     rt.update(|s, _| {

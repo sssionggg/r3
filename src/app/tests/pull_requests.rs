@@ -243,7 +243,7 @@ fn drawer_sends_verbatim_to_the_named_thread_and_keeps_the_chat_draft() {
     );
     assert!(rt.find("pr-thread-bar").is_some());
     assert!(reads(&rt, "Merge opens when checks pass"));
-    assert!(disabled(&rt, "pr-view-merge"));
+    assert!(disabled(&rt, "pr-page-merge"));
     rt.update(|s, _| {
         s.composer = crate::composer_md::new_edit("Keep this draft");
         let thread = s.thread_by_id_mut("thr-rune-port").unwrap();
@@ -520,10 +520,10 @@ fn tabs_and_viewed_boxes_say_what_they_are_and_can_be_reached_with_the_keyboard(
 
     let (mut rt, _sent) = drawer(may_all());
     load_diff(&mut rt, PR, 3);
-    for tab in ["overview", "files", "checks", "commits"] {
-        assert!(focusable(&rt, &format!("pr-tab-{tab}")), "{tab}");
+    for tab in ["conversation", "files", "checks", "commits"] {
+        assert!(focusable(&rt, &format!("pr-page-tab/{tab}")), "{tab}");
     }
-    click(&mut rt, "pr-tab-files");
+    click(&mut rt, "pr-page-tab/files");
     assert!(focusable(&rt, "pr-file-viewed/0"));
     click(&mut rt, "pr-file-viewed/0");
     assert_eq!(checked(&rt, "pr-file-viewed/0"), Some(true));
@@ -557,17 +557,17 @@ fn the_drawer_asks_before_it_turns_auto_merge_on() {
     let (mut rt, sent) = drawer(may_all());
     waiting(&mut rt);
     assert!(reads(&rt, "Auto-merge"));
-    assert!(rt.find("pr-view-merge-method").is_some());
+    assert!(rt.find("pr-page/merge-method").is_some());
 
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
     assert_eq!(auto_merges(&sent), 0, "the first press only asks");
     assert!(reads(&rt, "Confirm auto-merge"));
-    assert!(rt.find("pr-view-merge-method").is_none(), "what is confirmed stays as it was read");
-    click(&mut rt, "pr-view-merge-cancel");
+    assert!(rt.find("pr-page/merge-method").is_none(), "what is confirmed stays as it was read");
+    click(&mut rt, "pr-page-merge-cancel");
     assert!(!reads(&rt, "Confirm auto-merge"));
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
     assert_eq!(auto_merges(&sent), 0, "cancelling starts over");
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
     assert_eq!(auto_merges(&sent), 1);
 }
 
@@ -575,9 +575,9 @@ fn the_drawer_asks_before_it_turns_auto_merge_on() {
 fn the_drawer_names_the_host_and_offers_one_approval() {
     let (mut rt, sent) = drawer(may_all());
     waiting(&mut rt);
-    assert_eq!(tip(&mut rt, "pr-view-approve"), "Approve this pull request on GitLab");
-    assert!(tip(&mut rt, "pr-view-merge").contains("GitLab"));
-    assert!(!disabled(&rt, "pr-view-approve"));
+    assert_eq!(tip(&mut rt, "pr-page-approve"), "Approve this pull request on GitLab");
+    assert!(tip(&mut rt, "pr-page-merge").contains("GitLab"));
+    assert!(!disabled(&rt, "pr-page-approve"));
 
     let mut loaded = detail(PR, may_all());
     loaded.provider = "gitlab".to_owned();
@@ -590,12 +590,12 @@ fn the_drawer_names_the_host_and_offers_one_approval() {
         listed.mergeability = "mergeable".to_owned();
     });
     settle(&mut rt);
-    assert!(disabled(&rt, "pr-view-approve"));
+    assert!(disabled(&rt, "pr-page-approve"));
     commands(&sent);
-    rt.click("pr-view-approve");
+    rt.click("pr-page-approve");
     settle(&mut rt);
     assert!(commands(&sent).is_empty(), "it is approved already");
-    assert_eq!(tip(&mut rt, "pr-view-merge"), "Merge this pull request on GitLab");
+    assert_eq!(tip(&mut rt, "pr-page-merge"), "Rebase and merge on GitLab");
 }
 
 fn load_diff(rt: &mut Runtime<AppState>, key: &str, lines: usize) {
@@ -611,40 +611,104 @@ fn load_diff(rt: &mut Runtime<AppState>, key: &str, lines: usize) {
 }
 
 #[test]
-fn a_diff_cut_off_in_the_drawer_opens_whole_on_the_page() {
-    let (mut rt, _sent) = drawer(may_all());
+fn unified_pr_diff_and_merge_menu_work_in_right_panel_and_hub_sheet() {
+    let reviewable_detail = || {
+        let mut loaded = detail(PR, may_all());
+        loaded.merge_capabilities = serde_json::from_value(every_method()).expect("settings");
+        if let Some(caps) = loaded.capabilities.as_mut() {
+            caps.review = Some(crate::protocol::PullRequestReviewCapabilities {
+                verdicts: vec![
+                    "comment".to_owned(),
+                    "approve".to_owned(),
+                    "request-changes".to_owned(),
+                ],
+                inline_comment: true,
+                range_comment: Some(true),
+                reply: true,
+                resolve: true,
+            });
+        }
+        loaded
+    };
+
+    // 1. Thread right panel renders the full virtualized DiffView with no 80-line truncation
+    //    or "Open full diff in PRs" detour, and opens the shared merge-method popover in place.
+    let (mut rt, sent) = drawer(may_all());
+    rt.on_key = Some(handle_key);
+    apply(&mut rt, ClientEvent::PullRequestDetailLoaded { key: PR.to_owned(), detail: reviewable_detail() });
     load_diff(&mut rt, PR, 200);
-    click(&mut rt, "pr-tab-files");
-    assert!(rt.find("pr-file-open-page/1").is_none(), "a closed file leaves nothing out");
+
+    click(&mut rt, "pr-page/merge-method");
+    assert!(rt.find("pr-page-merge-method/rebase").is_some());
+    click(&mut rt, "pr-page-merge-method/rebase");
+    assert_eq!(active(&rt).merge_method, "rebase");
+
+    click(&mut rt, "pr-page-tab/files");
+    assert_eq!(active(&rt).tab, PrViewTab::Files);
+    assert!(rt.find(&format!("pr-diff/{PR}")).is_some(), "right panel mounts DiffView");
+    assert!(rt.find("pr-files-open-page").is_none(), "no Open full diff in PRs workaround");
     click(&mut rt, "pr-file-toggle/1");
-    assert!(rt.find("pr-file-rest/1").is_some(), "the host still has it too");
-    rt.update(|_, tx| tx.scroll_into_view("pr-file-open-page/1"));
-    for _ in 0..5 {
-        settle(&mut rt);
-    }
-    click(&mut rt, "pr-file-open-page/1");
+    assert!(!active(&rt).diff_state.collapsed(1));
+    assert!(rt.find("pr-file-open-page/1").is_none(), "200-line file is not truncated at 80 lines");
 
-    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
-    assert_eq!(rt.state.pr_page_key.as_deref(), Some(PR));
-    assert_eq!(rt.state.pr_page_tab, PrViewTab::Files);
-    let shown = active(&rt);
-    assert_eq!(shown.key, PR);
-    assert!(shown.diff.is_some(), "what was loaded is kept");
-    assert!(!shown.diff_state.collapsed(1), "the file is open");
-
-    // A pull request the page's list doesn't have opens there as well, from the toolbar.
-    let (mut rt, _sent) = drawer(may_all());
-    load_diff(&mut rt, PR, 3);
-    rt.update(|s, _| {
-        s.pull_requests.retain(|p| p.number != 3795);
-        s.pr_page_key = None;
+    // Inline review commenting + "Show" from the review dialog stay in the right panel.
+    let line = rune_kit::diff::LineRef::new(rune_kit::diff::Side::New, 2);
+    rt.update(|s, tx| {
+        s.start_line_comment(rune_kit::diff::LineRange { file: 1, start: line, end: line });
+        s.apply_pending_layout_effects(tx);
     });
-    click(&mut rt, "pr-tab-files");
-    click(&mut rt, "pr-files-open-page");
-    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
-    assert_eq!(rt.state.pr_page_key.as_deref(), Some(PR));
-    assert_eq!(active(&rt).key, PR);
-    assert_eq!(rt.state.pr_page_tab, PrViewTab::Files);
+    settle(&mut rt);
+    assert!(rt.state.pr_reviews.is_writing());
+    type_in(&mut rt, "Check this line");
+    click(&mut rt, "pr-line-comment-add");
+    click(&mut rt, "pr-page-tab/conversation");
+    assert_eq!(active(&rt).tab, PrViewTab::Conversation);
+    click(&mut rt, "pr-page-review");
+    let cid = rt.state.pr_reviews.comments(PR)[0].id.clone();
+    commands(&sent);
+    click(&mut rt, &format!("confirm-pr-review-show/{cid}"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat, "stays in thread right panel");
+    assert_eq!(active(&rt).tab, PrViewTab::Files);
+    assert!(commands(&sent).is_empty(), "showing a line comment in place sends no reload RPC");
+
+    // 2. Hub PR sheet renders the exact same unified pr-detail view, DiffView, and merge popover.
+    let (mut state, _sent) = live();
+    let entry = state.pull_requests.iter().find(|p| p.number == 3795).cloned().expect("listed");
+    let resolved = crate::ui::prs_issues_view::make_resolved_pr_link(&entry);
+    state.switch_tab(WorkspaceTab::Master);
+    let env_id = crate::app::master_feed::norm_env_id(&state.environment.environment_id);
+    state.push_master_sheet_pr(env_id, None, resolved);
+    let mut rt = super::harness::runtime(state);
+    rt.on_key = Some(handle_key);
+    apply(&mut rt, ClientEvent::PullRequestDetailLoaded { key: PR.to_owned(), detail: reviewable_detail() });
+    load_diff(&mut rt, PR, 200);
+
+    assert!(rt.find("pr-detail").is_some(), "Hub sheet mounts unified pr-detail");
+    click(&mut rt, "pr-page/merge-method");
+    assert!(rt.find("pr-page-merge-method/merge").is_some(), "merge popover works in Hub sheet");
+    click(&mut rt, "pr-page-merge-method/merge");
+    assert_eq!(active(&rt).merge_method, "merge");
+
+    click(&mut rt, "pr-page-tab/files");
+    assert!(rt.find(&format!("pr-diff/{PR}")).is_some(), "Hub sheet mounts DiffView");
+    assert!(rt.find("pr-files-open-page").is_none());
+    click(&mut rt, "pr-file-toggle/0");
+    assert!(!active(&rt).diff_state.collapsed(0));
+
+    // Inline comment + Show from review dialog stay inside the Hub PR sheet.
+    rt.update(|s, tx| {
+        s.start_line_comment(rune_kit::diff::LineRange { file: 0, start: line, end: line });
+        s.apply_pending_layout_effects(tx);
+    });
+    settle(&mut rt);
+    type_in(&mut rt, "Looks good in Hub");
+    click(&mut rt, "pr-line-comment-add");
+    click(&mut rt, "pr-page-tab/conversation");
+    click(&mut rt, "pr-page-review");
+    let cid = rt.state.pr_reviews.comments(PR)[0].id.clone();
+    click(&mut rt, &format!("confirm-pr-review-show/{cid}"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master, "stays in Hub PR sheet");
+    assert_eq!(active(&rt).tab, PrViewTab::Files);
 }
 
 #[test]
@@ -678,7 +742,7 @@ fn the_drawer_counts_the_linked_threads_it_leaves_out() {
     assert!(threads.len() >= 5 && sides.len() >= 5);
     assert!(rt.find("pr-view-more-threads").is_some());
     assert!(rt.find("pr-view-more-side-chats").is_some());
-    let (threads, sides) = (threads.len() - 2, sides.len() - 3);
+    let (threads, sides) = (threads.len() - 3, sides.len() - 3);
     assert!(reads(&rt, &format!("+{threads} more")), "{threads} threads are left out");
     assert!(reads(&rt, &format!("+{sides} more")), "{sides} side chats are left out");
 }
@@ -1098,8 +1162,8 @@ fn unresolved_threads_block_merge_disables_immediate_merge_but_allows_auto_merge
     let gate = rt.state.pr_gate(PR).expect("pr gate");
     assert!(gate.unresolved_threads_block_merge);
     assert!(!gate.merge_ready(), "unresolved threads block immediate merge");
-    assert!(disabled(&rt, "pr-view-merge"));
-    assert_eq!(tip(&mut rt, "pr-view-merge"), "Resolve all threads before merging");
+    assert!(disabled(&rt, "pr-page-merge"));
+    assert_eq!(tip(&mut rt, "pr-page-merge"), "Resolve all threads before merging");
 
     // Clicking merge does not send a merge command while blocked.
     commands(&sent);
@@ -1113,7 +1177,7 @@ fn unresolved_threads_block_merge_disables_immediate_merge_but_allows_auto_merge
     apply(&mut rt, ClientEvent::PullRequestDetailLoaded { key: PR.to_owned(), detail: cleared });
     let gate = rt.state.pr_gate(PR).expect("pr gate");
     assert!(gate.merge_ready());
-    assert!(!disabled(&rt, "pr-view-merge"));
+    assert!(!disabled(&rt, "pr-page-merge"));
 }
 
 #[test]

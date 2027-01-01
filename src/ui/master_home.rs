@@ -5721,15 +5721,27 @@ fn render_top_sheet_contents(
                     Some("Esc"),
                     Placement::Bottom,
                 ));
-            let body = crate::ui::pr_detail_view::pr_detail_drawer(s, k).unwrap_or_else(|| {
-                centered_status(
-                    Some(loading_spinner(13.0, c.text_muted)),
-                    "Loading pull request…",
-                    None,
-                    None,
-                    k,
-                )
-            });
+            let body = s
+                .active_pr_view
+                .as_ref()
+                .map(|view| {
+                    crate::ui::pr_detail_view::pr_detail_view(
+                        s,
+                        view,
+                        crate::ui::pr_detail_view::PrDetailHost::Sheet,
+                        sheet_w,
+                        k,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    centered_status(
+                        Some(loading_spinner(13.0, c.text_muted)),
+                        "Loading pull request…",
+                        None,
+                        None,
+                        k,
+                    )
+                });
             col()
                 .key(format!("master-sheet-pr/{env_id}/{pr_key}"))
                 .w_full()

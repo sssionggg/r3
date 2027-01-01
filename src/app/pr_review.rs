@@ -501,9 +501,18 @@ impl AppState {
         let Some(file) = file else {
             return;
         };
-        self.open_active_pr_diff_on_page(Some(file), tx);
-        if let Some(view) = self.active_pr_view.as_mut() {
-            view.diff_state.scroll_to_line(file, at, tx);
+        if self.is_active_pr_on_screen() {
+            self.set_pr_view_tab(super::PrViewTab::Files);
+            if let Some(view) = self.active_pr_view.as_mut() {
+                view.diff_state.set_collapsed(file, false);
+                view.diff_state.scroll_to_line(file, at, tx);
+            }
+            self.apply_pending_layout_effects(tx);
+        } else {
+            self.open_active_pr_diff_on_page(Some(file), tx);
+            if let Some(view) = self.active_pr_view.as_mut() {
+                view.diff_state.scroll_to_line(file, at, tx);
+            }
         }
     }
 

@@ -1922,7 +1922,7 @@ impl AppState {
         let on_files_tab = self
             .active_pr_view
             .as_ref()
-            .is_some_and(|v| v.tab == PrViewTab::Files || self.pr_page_tab == PrViewTab::Files);
+            .is_some_and(|v| v.tab == PrViewTab::Files);
         let env_id = self
             .active_pr_view
             .as_ref()
@@ -2100,8 +2100,7 @@ impl AppState {
         self.restore_prs_scroll();
     }
 
-    /// Opens the pull request in view on the Pull Requests page, which shows its whole diff, at
-    /// `file` if there is one to go to.
+    /// Opens the pull request in view on the Pull Requests page at `file` if there is one to go to.
     pub fn open_active_pr_diff_on_page(&mut self, file: Option<usize>, tx: &mut Tx) {
         let Some(view) = self.active_pr_view.as_ref() else {
             return;
@@ -2114,23 +2113,12 @@ impl AppState {
         self.switch_tab(WorkspaceTab::PullRequests);
         self.pr_page_detail_open = true;
         self.select_page_pr_in_env(env_id, pr, 0.0);
-        self.set_pr_page_tab(PrViewTab::Files);
+        self.set_pr_view_tab(PrViewTab::Files);
         if let (Some(file), Some(view)) = (file, self.active_pr_view.as_mut()) {
             view.diff_state.set_collapsed(file, false);
             view.diff_state.scroll_to_file(file, tx);
         }
         self.apply_pending_layout_effects(tx);
-    }
-
-    pub fn set_pr_page_tab(&mut self, tab: PrViewTab) {
-        self.note_user_activity();
-        self.pr_page_tab = tab;
-        self.close_pr_reply();
-        match tab {
-            PrViewTab::Files => self.ensure_active_pr_diff_loaded(),
-            PrViewTab::Checks => self.ensure_active_pr_artifacts_loaded(),
-            _ => {}
-        }
     }
 
     pub fn is_pr_page_refreshing(&self) -> bool {
@@ -2227,11 +2215,12 @@ impl AppState {
             })
             .map(|a| (a.file, a.at));
         let Some((file, at)) = first else {
-            self.set_pr_page_tab(PrViewTab::Conversation);
+            self.set_pr_view_tab(PrViewTab::Conversation);
             return;
         };
-        self.set_pr_page_tab(PrViewTab::Files);
+        self.set_pr_view_tab(PrViewTab::Files);
         if let Some(view) = self.active_pr_view.as_mut() {
+            view.diff_state.set_collapsed(file, false);
             view.diff_state.scroll_to_line(file, at, tx);
         }
     }
@@ -2275,7 +2264,11 @@ impl AppState {
                 self.pr_page_load_at = None;
                 if self.active_tab == WorkspaceTab::PullRequests {
                     self.activate_active_pr_view(false);
-                    if self.pr_page_tab == PrViewTab::Files {
+                    if self
+                        .active_pr_view
+                        .as_ref()
+                        .is_some_and(|v| v.tab == PrViewTab::Files)
+                    {
                         self.ensure_active_pr_diff_loaded();
                     }
                 }
@@ -3791,6 +3784,8 @@ impl AppState {
     }
 
     pub fn set_pr_view_tab(&mut self, tab: PrViewTab) {
+        self.note_user_activity();
+        self.close_pr_reply();
         if let Some(view) = self.active_pr_view.as_mut() {
             view.tab = tab;
         }
@@ -3798,19 +3793,6 @@ impl AppState {
             PrViewTab::Files => self.ensure_active_pr_diff_loaded(),
             PrViewTab::Commits | PrViewTab::Conversation => self.ensure_active_pr_activity_loaded(),
             PrViewTab::Checks => self.ensure_active_pr_artifacts_loaded(),
-        }
-    }
-
-    pub fn cycle_active_pr_merge_method(&mut self, methods: &[String]) {
-        if methods.is_empty() {
-            return;
-        }
-        if let Some(view) = self.active_pr_view.as_mut() {
-            let pos = methods
-                .iter()
-                .position(|m| m == &view.merge_method)
-                .unwrap_or(0);
-            view.merge_method = methods[(pos + 1) % methods.len()].clone();
         }
     }
 
@@ -3839,16 +3821,14 @@ impl AppState {
         self.pr_merge_menu.is_some()
     }
 
-    /// Whether the ways to merge the page's pull request are listed.
+    /// Whether the merge-method menu is open for the currently visible pull request.
     pub fn is_pr_merge_menu_open(&self) -> bool {
-        self.active_tab == WorkspaceTab::PullRequests
-            && self.pr_issues_subtab == 0
-            && !self.pr_page_shows_only_list()
+        self.is_active_pr_on_screen()
             && self.pr_confirm_merge.is_none()
             && self.active_pr_view.as_ref().is_some_and(|view| {
                 view.action_busy.is_none()
                     && self.pr_merge_menu.as_ref() == Some(&view.key)
-                    && crate::ui::pr_page::can_show_pr_merge_menu(self, view)
+                    && crate::ui::pr_detail_view::can_show_pr_merge_menu(self, view)
             })
     }
 

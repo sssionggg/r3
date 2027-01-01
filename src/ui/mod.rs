@@ -1751,7 +1751,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         )
         .build(&k, &mut layer);
     }
-    pr_page::mount_merge_menu(s, &solid, &mut layer);
+    pr_detail_view::mount_merge_menu(s, &solid, &mut layer);
     dialogs::mount_dialogs(s, &solid, (win_w, win_h), &mut layer);
     usage_view::recaps::mount(s, &k, &mut layer);
     annotate::mount_annotate_modal(s, (win_w, win_h), &k, &mut layer);

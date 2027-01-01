@@ -4032,7 +4032,7 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
     );
     assert!(rt.find("master-sheet-under/0").is_some());
     assert!(rt.find("master-sheet-pr/env-home/acme/core-rs#4056").is_some());
-    assert!(rt.find("pr-detail-drawer").is_some());
+    assert!(rt.find("pr-detail").is_some());
     assert!(rt.duplicate_keys().is_empty());
 
     // 2. Switching to sibling PR #4057 inside the PR switcher replaces Layer 2 in place so depth

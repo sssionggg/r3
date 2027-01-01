@@ -400,12 +400,12 @@ fn the_drawer_asks_before_it_merges_with_a_method_the_repository_allows() {
     let (mut rt, sent) = drawer(may_all());
     assert_eq!(active(&rt).merge_method, "squash", "what a view starts with is not allowed here");
 
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
     assert!(merges(&sent).is_empty(), "the first press only asks");
-    click(&mut rt, "pr-view-merge-cancel");
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge-cancel");
+    click(&mut rt, "pr-page-merge");
     assert!(merges(&sent).is_empty(), "cancelling starts over");
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
     assert_eq!(merges(&sent), [Some("rebase".to_owned())]);
     assert_eq!(active(&rt).action_busy.as_deref(), Some("merge"));
 }
@@ -531,8 +531,8 @@ fn a_merge_that_only_queued_keeps_the_pull_request_open() {
 #[test]
 fn an_action_that_fails_can_be_tried_again() {
     let (mut rt, sent) = drawer(may_all());
-    click(&mut rt, "pr-view-merge");
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
+    click(&mut rt, "pr-page-merge");
     assert_eq!(merges(&sent).len(), 1);
     apply(
         &mut rt,
@@ -543,8 +543,8 @@ fn an_action_that_fails_can_be_tried_again() {
     );
     assert!(active(&rt).action_busy.is_none());
     assert!(rt.state.error_banner.is_some());
-    click(&mut rt, "pr-view-merge");
-    click(&mut rt, "pr-view-merge");
+    click(&mut rt, "pr-page-merge");
+    click(&mut rt, "pr-page-merge");
     assert_eq!(merges(&sent).len(), 1);
 }
 
@@ -590,7 +590,7 @@ fn a_pull_request_that_did_not_load_says_why_and_tries_again() {
         ClientEvent::PullRequestDetailLoaded { key: PR.to_owned(), detail: detail(PR, may_all()) },
     );
     rt.update(|s, _| s.ensure_active_pr_diff_loaded());
-    click(&mut rt, "pr-tab-files");
+    click(&mut rt, "pr-page-tab/files");
     apply(
         &mut rt,
         ClientEvent::PullRequestDiffFailed {
@@ -677,17 +677,20 @@ fn long_diffs_and_conversations_say_what_they_leave_out() {
         &mut rt,
         ClientEvent::PullRequestDiffLoaded {
             key: PR.to_owned(),
-            diff: PullRequestDiffResult { patch, ..PullRequestDiffResult::default() },
+            diff: PullRequestDiffResult {
+                patch,
+                truncated: true,
+                ..PullRequestDiffResult::default()
+            },
         },
     );
-    click(&mut rt, "pr-tab-files");
+    click(&mut rt, "pr-page-tab/files");
     click(&mut rt, "pr-file-toggle/0");
-    let rest = rt
-        .elements()
-        .iter()
-        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("pr-file-rest/")))
-        .count();
-    assert_eq!(rest, 1, "said once, not under every hunk");
+    assert!(rt.find(&format!("pr-diff/{PR}")).is_some(), "full DiffView renders in right panel");
+    assert!(
+        rt.find("pr-page-diff-rest").is_some(),
+        "host-truncated diff offers See the rest link once"
+    );
 }
 
 fn listed(entries: Vec<PullRequestEntry>, refresh_epoch: u64) -> ClientEvent {

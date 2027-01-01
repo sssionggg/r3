@@ -1193,7 +1193,18 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
         None => render_empty_launcher(s, k),
         Some(RightPanelSurfaceKind::Diff) => diff_view::diff_workspace(s, k),
         Some(RightPanelSurfaceKind::Files) => files_view::files_workspace(s, k),
-        Some(RightPanelSurfaceKind::PullRequest(_)) => pr_detail_view::pr_detail_drawer(s, k)
+        Some(RightPanelSurfaceKind::PullRequest(_)) => s
+            .active_pr_view
+            .as_ref()
+            .map(|view| {
+                let panel_w = s.right_panel_w.get();
+                let w = if panel_w > 0.0 {
+                    panel_w
+                } else {
+                    s.inspector.width()
+                };
+                pr_detail_view::pr_detail_view(s, view, pr_detail_view::PrDetailHost::RightPanel, w, k)
+            })
             .unwrap_or_else(|| render_empty_launcher(s, k)),
         Some(RightPanelSurfaceKind::LinkedPullRequests) => {
             render_linked_pull_requests_surface(s, k)
