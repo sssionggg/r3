@@ -2747,8 +2747,9 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     settle_frames(&mut rt, 2);
 
     // 4. `Enter` peeks focused row in Slide-Over Sheet and auto-focuses the sheet composer;
-    //    `Esc` closes the sheet back to Hub WITHOUT re-focusing Hub's composer so `j`/`k` triage
-    //    continues uninterrupted on `t-k3`.
+    //    1st `Esc` blurs the composer while staying in the sheet and keeping `t-k3` highlighted,
+    //    and 2nd `Esc` closes the sheet back to Hub WITHOUT re-focusing Hub's composer so `j`/`k`
+    //    triage continues uninterrupted on `t-k3`.
     rt.key(rune::KeyEvent::from(rune::Key::Enter));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2756,6 +2757,21 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some(("env-home", "t-k3"))
     );
     assert!(rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-k3")),
+        "1st Esc while sheet composer is focused must blur input and stay inside the sheet"
+    );
+    assert!(
+        !rt.state.composer.focused && !rt.state.master.input.focused,
+        "1st Esc must blur the sheet composer"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k3".to_owned()))
+    );
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 2);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
@@ -3151,13 +3167,31 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         "Dismissing autocomplete must keep the Slide-Over Sheet open"
     );
 
-    // Next Esc (even with non-empty text in composer) pops the sheet and focuses HQ's composer.
+    // Next Esc (even with non-empty text in composer) blurs the sheet composer while keeping the
+    // sheet open and highlighting `t-af1`; a following Esc pops the sheet and keeps Hub's row
+    // highlighted with Ask Hub unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-af1")),
+        "1st Esc after autocomplete dismissal must blur composer while keeping the sheet open"
+    );
+    assert!(!rt.state.composer.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-af1".to_owned()))
+    );
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     assert!(
-        rt.state.master.input.focused && !rt.state.composer.focused,
-        "Popping the last Slide-Over Sheet with Esc must return focus to HQ composer"
+        !rt.state.master.input.focused && !rt.state.composer.focused,
+        "2nd Esc popping the last thread sheet must keep Ask Hub unfocused for j/k navigation"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-af1".to_owned()))
     );
 
     // 2. Stacking Layer 2, stepping ‹ / ›, and Settle & Next all auto-focus the active composer.
@@ -3176,7 +3210,12 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         "Stacking Layer 2 must auto-focus Layer 2's composer"
     );
 
-    // Esc pops Layer 2 back to Layer 1 and keeps Layer 1's composer focused.
+    // 1st Esc blurs Layer 2's composer while staying on Layer 2; 2nd Esc pops Layer 2 back to
+    // Layer 1 without re-trapping focus in Layer 1's composer.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert!(!rt.state.composer.focused);
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
@@ -3185,8 +3224,12 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         Some(("env-home", "t-af1"))
     );
     assert!(
-        rt.state.composer.focused,
-        "Popping Layer 2 back to Layer 1 must keep Layer 1's composer focused"
+        !rt.state.composer.focused,
+        "Popping Layer 2 back to Layer 1 with Esc must keep Layer 1 unfocused for triage"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-af1".to_owned()))
     );
 
     // Stepping with › button moves to t-af2 and focuses native composer.
@@ -3230,7 +3273,8 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.is_sheet_reply_focused());
 
-    // Typing goes into remote sheet reply input, and Esc pops cleanly back to HQ composer.
+    // Typing goes into remote sheet reply input; 1st Esc blurs while staying in the sheet, and
+    // 2nd Esc pops cleanly back to Hub keeping `t-rem1` highlighted and Ask Hub unfocused.
     rt.key(rune::KeyEvent::from(rune::Key::Text("hi".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -3242,11 +3286,23 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         Some("hi")
     );
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem1".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     assert!(
-        rt.state.master.input.focused,
-        "Esc from remote Slide-Over Sheet must return focus to HQ composer"
+        !rt.state.master.input.focused,
+        "2nd Esc from remote Slide-Over Sheet must keep Ask Hub unfocused with row highlighted"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem1".to_owned()))
     );
 
     // 3. Settle & Next advances from t-af1 to t-af2 and auto-focuses t-af2's composer.
@@ -3726,7 +3782,14 @@ fn hub_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
     assert!(rt.state.composer.focused);
     assert!(rt.find("composer-sheet-reply-hint").is_none());
 
-    // Pressing Esc closes back to Hub cleanly.
+    // 1st Esc blurs the focused composer while staying in the sheet; 2nd Esc closes back to Hub.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.composer.focused);
     rt.key(rune::KeyEvent {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
@@ -4060,8 +4123,13 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
     assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
     assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-pr")));
 
-    // 5. Pressing Esc from Layer 1 returns to Hub while preserving j/k triage mode (Hub composer
-    //    unfocused, `t-pr` still highlighted, `k` steps cleanly up to `t-older`).
+    // 5. From focused Layer 1, 1st Esc blurs the composer (staying in Layer 1) and 2nd Esc
+    //    returns to Hub while preserving j/k triage mode (Hub composer unfocused, `t-pr` still
+    //    highlighted, `k` steps cleanly up to `t-older`).
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.composer.focused);
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
@@ -7221,13 +7289,17 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
     assert!(under0_x < r_d3_2[0] && under1_x > r_d3_2[0] && under1_x < r_d3_3[0]);
 
     // Click `master-sheet-under/0` to collapse layers 2 & 3 together back to Layer 1, then press
-    // Esc while focused on `composer-input` and confirm animated slide-out (not instant cut).
+    // Esc to blur `composer-input` and a second Esc to confirm animated slide-out (not instant cut).
     rt.click("master-sheet-under/0");
     for _ in 0..55 {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
     assert!(rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.composer.focused);
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
@@ -12136,5 +12208,716 @@ fn hub_folded_events_and_receipt_rows_highlight_while_expanded() {
     assert_eq!(rt.state.master_top_sheet_pr(), Some(("env-home", "acme/api#88")));
     assert_eq!(info(&rt, rcpt_merged_peek).fill, sel_fill);
     assert_eq!(info(&rt, &rcpt_custom_key).fill, rune::Color::TRANSPARENT);
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_sheet_two_stage_esc_and_unfocused_jk_navigation_for_local_and_remote_sheets() {
+    use crate::app::{OtherServer, Reach};
+    use crate::protocol::ProjectShell;
+
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t1 = test_thread("t-loc-1", "proj-t3code", "Local first thread");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t2 = test_thread("t-loc-2", "proj-t3code", "Local second thread");
+    t2.latest_run_completed_at = Some("2026-12-30T05:01:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.timelines.insert("t-loc-1".to_owned(), Vec::new());
+    state.timelines.insert("t-loc-2".to_owned(), Vec::new());
+
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Remote Box".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-rem".to_owned(),
+        title: "remote-repo".to_owned(),
+        workspace_root: "/srv/remote-repo".to_owned(),
+        ..Default::default()
+    }];
+    let mut r1 = test_thread("t-rem-1", "proj-rem", "Remote third thread");
+    r1.latest_run_completed_at = Some("2026-12-30T05:02:00Z".to_owned().into());
+    remote.threads = vec![r1];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Remote Box".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, (env, tid)) in [
+        ("env-home", "t-loc-1"),
+        ("env-home", "t-loc-2"),
+        ("env-remote", "t-rem-1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: env.to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1360.0, 860.0);
+
+    // 1. Native local-env thread sheet flow: click row -> input focused -> type draft -> 1st Esc
+    //    blurs input while staying in sheet & keeping row highlighted.
+    rt.click("master-row-peek/env-home/t-loc-2");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("draft".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.composer.text, "draft");
+
+    // 1st Esc blurs native composer, preserves draft, keeps sheet open, highlights `t-loc-2`.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(!rt.state.composer.focused);
+    assert!(!rt.state.pending_focus_composer);
+    assert!(rt.state.pending_focus_key.is_none());
+    assert_eq!(rt.state.composer.text, "draft");
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+
+    // `k` and `[` step up to `t-loc-1` WITHOUT re-focusing composer and keep `focused_row_key` synced.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-1")));
+    assert!(!rt.state.composer.focused, "k step must keep local composer unfocused");
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-1".to_owned()))
+    );
+    assert!(rt.state.composer.text.is_empty());
+
+    // `]` steps down to `t-loc-2` unfocused, then `j` crosses local -> remote (`t-rem-1`) unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("]".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(!rt.state.composer.focused, "] step must keep local composer unfocused");
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-rem-1")));
+    assert!(
+        !rt.state.master_feed.is_sheet_reply_focused() && !rt.state.composer.focused,
+        "j step into remote sheet must keep reply input unfocused"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem-1".to_owned()))
+    );
+
+    // `[` crosses remote -> local (`t-loc-2`): `was_chat_composer_visible` must NOT auto-focus!
+    rt.key(rune::KeyEvent::from(rune::Key::Text("[".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(
+        !rt.state.composer.focused,
+        "stepping remote -> local must keep native composer unfocused"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+
+    // `r` focuses native composer cleanly; typing appends; 1st Esc blurs; 2nd Esc closes sheet
+    // keeping `t-loc-2` highlighted and Ask Hub unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("r".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("!".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.composer.text, "draft!");
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(!rt.state.composer.focused);
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+
+    // `k` immediately navigates Hub list without typing into Ask Hub; 3rd Esc clears highlight.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master.input.text.is_empty());
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-1".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.focused_row_key.is_none());
+    assert!(!rt.state.master.input.focused);
+
+    // 2. Remote-env thread sheet (`master-sheet-reply-input`) full two-stage Esc + j/k + r flow.
+    rt.click("master-row-peek/env-remote/t-rem-1");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-rem-1")));
+    assert!(rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Text("ping".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state
+            .master_feed
+            .sheet_stack
+            .last()
+            .map(|l| l.reply_input.text.as_str()),
+        Some("ping")
+    );
+
+    // 1st Esc blurs remote reply input, stays in sheet, highlights `t-rem-1`.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-rem-1")));
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem-1".to_owned()))
+    );
+
+    // `r` refocuses remote reply input and typing continues.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("r".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Text("?".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state
+            .master_feed
+            .sheet_stack
+            .last()
+            .map(|l| l.reply_input.text.as_str()),
+        Some("ping?")
+    );
+
+    // 1st Esc blurs -> `k` steps to local `t-loc-2` unfocused -> `j` steps back to `t-rem-1` unfocused
+    // -> 2nd Esc closes remote sheet keeping `t-rem-1` highlighted & Ask Hub unfocused -> `k`
+    // navigates Hub -> 3rd Esc clears highlight.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-loc-2")));
+    assert!(!rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-rem-1")));
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-rem-1".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-loc-2".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.focused_row_key.is_none());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_sheet_keyboard_settle_and_snooze_keep_next_sheet_unfocused_for_rapid_triage() {
+    use crate::app::{OtherServer, Reach};
+    use crate::protocol::ProjectShell;
+
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    for (tid, title, ts) in [
+        ("t-tri-1", "Triage thread 1", "2026-12-30T05:00:00Z"),
+        ("t-tri-2", "Triage thread 2", "2026-12-30T05:01:00Z"),
+        ("t-tri-4", "Triage thread 4", "2026-12-30T05:03:00Z"),
+    ] {
+        let mut t = test_thread(tid, "proj-t3code", title);
+        t.latest_run_completed_at = Some(ts.to_owned().into());
+        state.threads.push(t);
+        state.timelines.insert(tid.to_owned(), Vec::new());
+    }
+
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Remote".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-rem".to_owned(),
+        title: "rem-repo".to_owned(),
+        workspace_root: "/srv/rem".to_owned(),
+        ..Default::default()
+    }];
+    let mut r3 = test_thread("t-tri-3", "proj-rem", "Remote triage thread 3");
+    r3.latest_run_completed_at = Some("2026-12-30T05:02:00Z".to_owned().into());
+    remote.threads = vec![r3];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Remote".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, (env, tid)) in [
+        ("env-home", "t-tri-1"),
+        ("env-home", "t-tri-2"),
+        ("env-remote", "t-tri-3"),
+        ("env-home", "t-tri-4"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: env.to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1360.0, 860.0);
+    rt.click("master-row-peek/env-home/t-tri-1");
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.composer.focused);
+
+    // 1st Esc enters unfocused sheet triage mode on `t-tri-1`.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.composer.focused);
+
+    // Keyboard `e` settles `t-tri-1` and advances to local `t-tri-2` WITHOUT re-focusing composer.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-tri-1").unwrap().is_settled());
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-tri-2")));
+    assert!(!rt.state.composer.focused, "keyboard e must keep next local sheet unfocused");
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-tri-2".to_owned()))
+    );
+
+    // Keyboard `e` again settles `t-tri-2` and advances to remote `t-tri-3` unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-tri-2").unwrap().is_settled());
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-tri-3")));
+    assert!(
+        !rt.state.master_feed.is_sheet_reply_focused() && !rt.state.composer.focused,
+        "keyboard e into remote sheet must keep reply input unfocused"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-remote".to_owned(), "t-tri-3".to_owned()))
+    );
+
+    // Keyboard `s` -> pick 1h snoozes `t-tri-3` and advances to local `t-tri-4` unfocused.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("s".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.popup_menu().is_some());
+    rt.resolve_popup(Some("snooze:1h")).unwrap();
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_in_env("env-remote", "t-tri-3").unwrap().is_snoozed());
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-tri-4")));
+    assert!(!rt.state.composer.focused, "keyboard s preset must keep next sheet unfocused");
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-tri-4".to_owned()))
+    );
+
+    // Keyboard `e` on the final card settles it and closes back to Hub without focusing Ask Hub.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-tri-4").unwrap().is_settled());
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.composer.focused && !rt.state.master.input.focused);
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_sheet_stacked_layers_non_composer_sheets_and_running_agent_esc_safety() {
+    use crate::client::ClientCommand;
+    use crate::hub_events::{CustomEventInput, CustomEventLevel};
+    use crate::protocol::ResolvedThreadPr;
+
+    let (mut state, rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t1 = test_thread("t-stk-1", "proj-t3code", "Primary running thread");
+    t1.status = "running".to_owned();
+    t1.active_run_id = Some("run-live-1".into());
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t2 = test_thread("t-stk-2", "proj-t3code", "Stacked child thread");
+    t2.latest_run_completed_at = Some("2026-12-30T05:01:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.timelines.insert("t-stk-1".to_owned(), Vec::new());
+    state.timelines.insert("t-stk-2".to_owned(), Vec::new());
+    state.thread_diffs.insert(
+        "t-stk-1".to_owned(),
+        "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n".to_owned(),
+    );
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, tid) in ["t-stk-1", "t-stk-2"].into_iter().enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            key: Some("deploy:99".to_owned()),
+            level: CustomEventLevel::Unread,
+            source: Some("deploy".to_owned()),
+            title: Some("Canary deployed".to_owned()),
+            summary: Some("All pods healthy".to_owned()),
+            happened_ms: Some(now_ms + 2_000),
+            ..Default::default()
+        }],
+        None,
+    );
+    let custom_id = state.master_feed.custom_events[0].id.clone();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1360.0, 860.0);
+    while rx_home.try_recv().is_ok() {}
+
+    // 1. Running agent in a native Hub thread sheet: Esc blurs then pops and NEVER arms esc_stop
+    //    or sends StopThread.
+    rt.click("master-row-peek/env-home/t-stk-1");
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.composer.focused);
+    assert!(!rt.state.can_esc_stop());
+    assert!(!rt.state.esc_stop_armed());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.composer.focused);
+    assert!(!rt.state.esc_stop_armed());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.esc_stop_armed());
+    assert!(
+        !rx_home
+            .try_iter()
+            .any(|cmd| matches!(cmd, ClientCommand::StopThread(_))),
+        "two-stage Esc inside a Hub thread sheet must never stop a running agent"
+    );
+
+    // 2. Stacked thread sheets [L1: t-stk-1, L2: t-stk-2]:
+    //    1st Esc blurs L2 -> 2nd Esc pops L2 to L1 (L1 unfocused, focused_row_key on t-stk-1)
+    //    -> 3rd Esc pops L1 to Hub (t-stk-1 highlighted, Ask Hub unfocused) -> 4th Esc clears.
+    rt.click("master-row-peek/env-home/t-stk-1");
+    settle_frames(&mut rt, 3);
+    rt.update(|s, tx| {
+        s.push_master_sheet_thread("env-home".to_owned(), "t-stk-2".to_owned());
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert!(rt.state.composer.focused);
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert!(!rt.state.composer.focused);
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-stk-1")));
+    assert!(!rt.state.composer.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-stk-1".to_owned()))
+    );
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-stk-1".to_owned()))
+    );
+
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.focused_row_key.is_none());
+
+    // 3. Non-composer sheets (Diff, PR, Recap, CustomEvent) all still pop on 1st Esc.
+    // 3a. Local Diff sheet: pressing `r` must not corrupt reply_input.focused; 1st Esc pops to Hub
+    //     keeping `t-stk-1` highlighted & Ask Hub unfocused.
+    rt.update(|s, tx| {
+        s.master_peek_diff("env-home".to_owned(), "t-stk-1".to_owned());
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(!rt.state.is_master_sheet_input_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Text("r".into())));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master_feed.is_sheet_reply_focused());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-stk-1".to_owned()))
+    );
+
+    // 3b. Stacked PR sheet over Layer 1 thread: 1st Esc pops PR to Layer 1 unfocused; 2nd pops L1.
+    let sample_pr = ResolvedThreadPr {
+        project_id: "proj-t3code".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/core-rs".to_owned(),
+        number: 777,
+        url: "https://github.com/acme/core-rs/pull/777".to_owned(),
+        state: Some("open".to_owned()),
+        is_draft: false,
+        title: Some("Sample PR".to_owned()),
+        head_branch: Some("feat/test".to_owned()),
+        base_branch: Some("main".to_owned()),
+        checks_state: Some("passing".to_owned()),
+        review_decision: None,
+        mergeability: None,
+        rebase_required: None,
+        additions: Some(10),
+        deletions: Some(2),
+    };
+    rt.click("master-row-peek/env-home/t-stk-1");
+    settle_frames(&mut rt, 3);
+    rt.update(|s, tx| {
+        s.push_master_sheet_pr("env-home".to_owned(), Some("t-stk-1".to_owned()), sample_pr);
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-stk-1")));
+    assert!(!rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 3c. Recap sheet pops on 1st Esc.
+    rt.update(|s, tx| {
+        s.master_peek_recap();
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 3d. CustomEvent sheet pops on 1st Esc.
+    rt.update(|s, tx| {
+        s.master_peek_custom_event(&custom_id);
+        s.focus_active_master_composer_in_window(tx);
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_sheet_esc_dismisses_trigger_menus_popovers_and_dictation_before_blurring() {
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t1 = test_thread("t-inner-1", "proj-t3code", "Inner dismissals thread");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.timelines.insert("t-inner-1".to_owned(), Vec::new());
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-inner-1".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-inner-1".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-inner-1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: 1_798_607_500_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.switch_tab(WorkspaceTab::Master);
+
+    // Narrow enough that Thread Details opens as a popover (`!thread_card_fits`).
+    let mut rt = sized(state, 900.0, 800.0);
+    rt.click("master-row-peek/env-home/t-inner-1");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-inner-1")));
+    assert!(rt.state.composer.focused);
+
+    // 1. `/` slash trigger menu dismisses on 1st Esc while keeping composer focused & sheet open.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("/".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.detect_composer_trigger().is_some());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.detect_composer_trigger().is_none());
+    assert!(rt.state.composer.focused, "dismissing `/` menu must keep composer focused");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+
+    // 2. `@` trigger menu dismisses on 1st Esc while keeping composer focused.
+    rt.update(|s, _| {
+        s.composer = crate::composer_md::new_edit("");
+        s.composer.focused = true;
+        s.composer_menu_dismissed_text = None;
+    });
+    settle_frames(&mut rt, 1);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("@".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.detect_composer_trigger().is_some());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.detect_composer_trigger().is_none());
+    assert!(rt.state.composer.focused, "dismissing `@` menu must keep composer focused");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+
+    // 3. Thread card popover dismisses before blurring composer.
+    rt.update(|s, _| {
+        s.thread_card_fits.set(false);
+        s.thread_card_popover = true;
+    });
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.thread_card_popover);
+    assert!(rt.state.composer.focused, "closing thread card popover must keep composer focused");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+
+    // 4. Active composer dictation stops before blurring composer.
+    rt.update(|s, _| {
+        s.begin_dictation(1);
+    });
+    assert!(rt.state.speech_listening && !rt.state.dictating_master());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.speech_listening);
+    assert!(rt.state.composer.focused, "stopping dictation must keep composer focused");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+
+    // 5. Active IME preedit is reserved for the input method: Escape must NOT blur or close sheet.
+    rt.ime(rune::Ime::Preedit("に".into(), None, vec![]));
+    settle_frames(&mut rt, 1);
+    assert!(rt.state.composer.preedit().is_some());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.composer.preedit().is_some());
+    assert!(
+        rt.state.composer.focused,
+        "Escape during active IME preedit must keep composer focused"
+    );
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    rt.ime(rune::Ime::Preedit(String::new(), None, vec![]));
+    settle_frames(&mut rt, 1);
+    assert!(rt.state.composer.preedit().is_none());
+
+    // 6. Now next Esc blurs composer (stays in sheet), and final Esc closes sheet.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.composer.focused);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-inner-1".to_owned()))
+    );
     assert!(rt.duplicate_keys().is_empty());
 }

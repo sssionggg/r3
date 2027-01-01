@@ -5596,6 +5596,50 @@ impl AppState {
             })
     }
 
+    /// Whether a text input owned by the topmost Hub Slide-Over Sheet currently has focus
+    /// (native focused-server `"composer-input"` or remote-server `"master-sheet-reply-input"`).
+    pub fn is_master_sheet_input_focused(&self) -> bool {
+        if !self.is_master_page_active() || self.master_feed.sheet_stack.is_empty() {
+            return false;
+        }
+        if self.is_master_focused_thread_chat_sheet_open() {
+            self.composer.focused
+        } else {
+            self.master_feed.is_sheet_reply_focused()
+        }
+    }
+
+    /// Clears focus and any pending auto-focus flags across Hub's composer and Slide-Over Sheet
+    /// composers so keyboard triage (`j`/`k`/`[`/`]`/`e`/`s`/`r`/`Esc`) stays active without
+    /// getting re-trapped in a text input.
+    pub(crate) fn blur_master_composers(&mut self) {
+        self.master.input.focused = false;
+        self.composer.focused = false;
+        self.pending_focus_composer = false;
+        self.pending_focus_composer_passes = 0;
+        for layer in &mut self.master_feed.sheet_stack {
+            layer.reply_input.focused = false;
+        }
+        if self.active_modal == ActiveModal::None
+            || matches!(
+                self.pending_focus_key.as_deref(),
+                Some(super::MASTER_INPUT_KEY | "composer-input" | "master-sheet-reply-input")
+            )
+        {
+            self.pending_focus_key = None;
+        }
+        // Sync `was_chat_composer_visible` so `apply_pending_layout_effects` never treats a
+        // remote/diff/custom -> local thread transition as a freshly mounted composer to focus.
+        self.resume_workspace_focus();
+    }
+
+    /// Blurs Hub and Slide-Over Sheet composers both in state and in the active Rune window.
+    pub(crate) fn blur_master_composers_in_window(&mut self, tx: &mut rune::Tx) {
+        self.blur_master_composers();
+        tx.blur();
+        self.apply_pending_layout_effects(tx);
+    }
+
     /// Focuses the active composer chatbox for the current HQ surface:
     /// - Focused-server thread Slide-Over Sheet (Chat view): native `"composer-input"`.
     /// - Remote-server thread Slide-Over Sheet (Chat view): `"master-sheet-reply-input"`.
@@ -5661,7 +5705,7 @@ impl AppState {
                     }
                     if matches!(
                         self.pending_focus_key.as_deref(),
-                        Some(super::MASTER_INPUT_KEY | "master-sheet-reply-input")
+                        Some(super::MASTER_INPUT_KEY | "composer-input" | "master-sheet-reply-input")
                     ) {
                         self.pending_focus_key = None;
                     }
@@ -5676,7 +5720,10 @@ impl AppState {
                     // composer unfocused so subsequent `j`/`k`/`Enter`/`e`/`r` keys continue
                     // driving triage instead of typing into the input box.
                     self.master.input.focused = false;
-                    if self.pending_focus_key.as_deref() == Some(super::MASTER_INPUT_KEY) {
+                    if matches!(
+                        self.pending_focus_key.as_deref(),
+                        Some(super::MASTER_INPUT_KEY | "composer-input" | "master-sheet-reply-input")
+                    ) {
                         self.pending_focus_key = None;
                     }
                 } else {
@@ -5760,7 +5807,13 @@ impl AppState {
         }
     }
 
-    fn hydrate_master_sheet_target(&mut self, env: &str, thread_id: &str, show_diff: bool) {
+    fn hydrate_master_sheet_target(
+        &mut self,
+        env: &str,
+        thread_id: &str,
+        show_diff: bool,
+        focus_composer: bool,
+    ) {
         let is_focused = norm_env_id(&self.environment.environment_id) == env;
         if is_focused && self.thread_by_id(thread_id).is_some() {
             // Load the real native r3 thread (`selected_thread`, `timelines`, `composer`, diffs)
@@ -5793,7 +5846,11 @@ impl AppState {
         if !is_focused && self.timeline_slice_in_env(env, thread_id).is_empty() {
             self.enqueue_master_waiting_prefetch(env, thread_id);
         }
-        self.focus_active_master_composer();
+        if focus_composer {
+            self.focus_active_master_composer();
+        } else {
+            self.blur_master_composers();
+        }
     }
 
     fn hydrate_master_sheet_pr(
@@ -5814,6 +5871,10 @@ impl AppState {
     }
 
     pub(crate) fn sync_top_master_sheet_native_thread(&mut self) {
+        self.sync_top_master_sheet_native_thread_inner(true);
+    }
+
+    fn sync_top_master_sheet_native_thread_inner(&mut self, focus_composer: bool) {
         enum TopSync {
             Thread(String, String, bool),
             PullRequest(String, Option<String>, Box<crate::protocol::ResolvedThreadPr>),
@@ -5841,13 +5902,20 @@ impl AppState {
         };
         match next {
             TopSync::Thread(env, tid, show_diff) => {
-                self.hydrate_master_sheet_target(&env, &tid, show_diff);
+                self.hydrate_master_sheet_target(&env, &tid, show_diff, focus_composer);
             }
             TopSync::PullRequest(env, thread_id, pr) => {
                 self.hydrate_master_sheet_pr(&env, thread_id, &pr);
+                if !focus_composer {
+                    self.blur_master_composers();
+                }
             }
             TopSync::Other => {
-                self.focus_active_master_composer();
+                if focus_composer {
+                    self.focus_active_master_composer();
+                } else {
+                    self.blur_master_composers();
+                }
             }
         }
     }
@@ -6016,12 +6084,24 @@ impl AppState {
 
     /// Opens a thread as the primary Slide-Over Sheet on top of Master (Layer 1).
     pub fn master_peek_thread(&mut self, env_id: String, thread_id: String) {
+        self.master_peek_thread_inner(env_id, thread_id, true);
+    }
+
+    fn master_peek_thread_inner(
+        &mut self,
+        env_id: String,
+        thread_id: String,
+        focus_composer: bool,
+    ) {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
         self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.pr_picker = None;
+        if self.master_feed.focused_row_key.is_some() {
+            self.master_feed.focused_row_key = Some((env.clone(), thread_id.clone()));
+        }
         if let Some(top) = self.master_feed.sheet_stack.last_mut()
             && top.matches_thread(&env, &thread_id)
         {
@@ -6048,7 +6128,7 @@ impl AppState {
                 false,
             ));
         }
-        self.hydrate_master_sheet_target(&env, &thread_id, false);
+        self.hydrate_master_sheet_target(&env, &thread_id, false, focus_composer);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -6087,7 +6167,7 @@ impl AppState {
                 false,
             ));
         }
-        self.hydrate_master_sheet_target(&env, &thread_id, false);
+        self.hydrate_master_sheet_target(&env, &thread_id, false, true);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -6190,6 +6270,9 @@ impl AppState {
         let env = norm_env_id(&env_id);
         self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
+        if self.master_feed.focused_row_key.is_some() {
+            self.master_feed.focused_row_key = Some((env.clone(), thread_id.clone()));
+        }
         if let Some(top) = self.master_feed.sheet_stack.last_mut()
             && top.matches_thread(&env, &thread_id)
         {
@@ -6214,7 +6297,7 @@ impl AppState {
                 true,
             ));
         }
-        self.hydrate_master_sheet_target(&env, &thread_id, true);
+        self.hydrate_master_sheet_target(&env, &thread_id, true, false);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -6253,6 +6336,10 @@ impl AppState {
         self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.pr_picker = None;
+        if self.master_feed.focused_row_key.is_some() {
+            self.master_feed.focused_row_key =
+                Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.to_owned()));
+        }
         let id = self
             .master_feed
             .sheet_stack
@@ -6438,6 +6525,16 @@ impl AppState {
 
     /// Pops the topmost Slide-Over Sheet off the stack (returns `true` if a sheet was popped).
     pub fn pop_master_sheet(&mut self) -> bool {
+        self.pop_master_sheet_inner(true)
+    }
+
+    /// Pops the topmost Slide-Over Sheet without auto-focusing the newly revealed sheet or Hub
+    /// composer (used for keyboard `Esc` and unfocused triage dismissal).
+    pub(crate) fn pop_master_sheet_unfocused(&mut self) -> bool {
+        self.pop_master_sheet_inner(false)
+    }
+
+    fn pop_master_sheet_inner(&mut self, focus_composer: bool) -> bool {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         if self.master_feed.sheet_stack.pop().is_some() {
@@ -6445,7 +6542,7 @@ impl AppState {
                 self.master_feed.hub_dock_resizing = false;
                 self.master_feed.hub_dock_drag_prev = None;
             }
-            self.sync_top_master_sheet_native_thread();
+            self.sync_top_master_sheet_native_thread_inner(focus_composer);
             self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
             true
@@ -6473,13 +6570,21 @@ impl AppState {
     /// Dismisses all stacked Slide-Over Sheets and returns cleanly to Master Control Center,
     /// re-focusing the HQ composer when staying on HQ.
     pub fn close_all_master_sheets(&mut self) {
+        self.close_all_master_sheets_inner(true);
+    }
+
+    fn close_all_master_sheets_inner(&mut self, focus_composer: bool) {
         if !self.master_feed.sheet_stack.is_empty() {
             let prev_nav = self.current_nav_entry();
             let prev_kinds = self.current_master_sheet_kinds();
             self.master_feed.sheet_stack.clear();
             self.master_feed.hub_dock_resizing = false;
             self.master_feed.hub_dock_drag_prev = None;
-            self.focus_active_master_composer();
+            if focus_composer {
+                self.focus_active_master_composer();
+            } else {
+                self.blur_master_composers();
+            }
             self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
         }
@@ -6548,6 +6653,10 @@ impl AppState {
     /// Settles the thread shown in the topmost Slide-Over Sheet and smoothly advances Layer 1 to
     /// the next stream card (or pops back to Master if no cards remain).
     pub fn settle_and_advance_master_sheet(&mut self) {
+        self.settle_and_advance_master_sheet_inner(true);
+    }
+
+    fn settle_and_advance_master_sheet_inner(&mut self, focus_composer: bool) {
         let Some((env, tid)) = self
             .master_top_sheet_thread()
             .map(|(e, t)| (e.to_owned(), t.to_owned()))
@@ -6564,17 +6673,39 @@ impl AppState {
                     .get(idx + 1)
                     .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
             })
-            .map(|(e, t, _)| (e.clone(), t.clone()));
+            .map(|(e, t, key)| (e.clone(), t.clone(), key.clone()));
         self.settle_with_folded_events(&env, &tid);
-        if self.master_feed.focused_row_key.is_some() {
-            self.master_feed.focused_row_key = next_target.clone();
-        }
         if self.master_feed.sheet_stack.len() > 1 {
-            let _ = self.pop_master_sheet();
-        } else if let Some((ne, nt)) = next_target {
-            self.master_peek_thread(ne, nt);
+            let _ = self.pop_master_sheet_inner(focus_composer);
+            if !focus_composer || self.master_feed.focused_row_key.is_some() {
+                if let Some((top_env, top_tid)) = self.master_top_sheet_thread() {
+                    self.master_feed.focused_row_key =
+                        Some((norm_env_id(top_env), top_tid.to_owned()));
+                } else if let Some(MasterSheetKind::CustomEvent { event_id }) =
+                    self.master_feed.sheet_stack.last().map(|l| &l.kind)
+                {
+                    self.master_feed.focused_row_key =
+                        Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.clone()));
+                }
+            }
+        } else if let Some((ne, nt, row_key)) = next_target {
+            if !focus_composer || self.master_feed.focused_row_key.is_some() {
+                self.master_feed.focused_row_key = Some((ne.clone(), nt.clone()));
+            }
+            if ne == CUSTOM_EVENT_ROW_ENV {
+                self.master_peek_custom_event(&nt);
+                if !focus_composer {
+                    self.blur_master_composers();
+                }
+            } else {
+                self.master_peek_thread_inner(ne, nt, focus_composer);
+            }
+            if !focus_composer {
+                self.pending_scroll_into_view.push(row_key);
+            }
         } else {
-            self.close_all_master_sheets();
+            self.master_feed.focused_row_key = None;
+            self.close_all_master_sheets_inner(focus_composer);
         }
     }
 
@@ -6586,6 +6717,17 @@ impl AppState {
         thread_id: &str,
         snoozed_until: String,
         label: &str,
+    ) -> bool {
+        self.snooze_and_advance_master_sheet_inner(env_id, thread_id, snoozed_until, label, true)
+    }
+
+    fn snooze_and_advance_master_sheet_inner(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        snoozed_until: String,
+        label: &str,
+        focus_composer: bool,
     ) -> bool {
         let env = norm_env_id(env_id);
         let top_matches = self
@@ -6605,7 +6747,7 @@ impl AppState {
                         .get(idx + 1)
                         .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
                 })
-                .map(|(e, t, _)| (e.clone(), t.clone()))
+                .map(|(e, t, key)| (e.clone(), t.clone(), key.clone()))
         } else {
             None
         };
@@ -6613,27 +6755,50 @@ impl AppState {
         if !ok || !top_matches {
             return ok;
         }
-        if self.master_feed.focused_row_key.is_some() {
-            self.master_feed.focused_row_key = next_target.clone();
-        }
         if self.master_feed.sheet_stack.len() > 1 {
-            let _ = self.pop_master_sheet();
-        } else if let Some((ne, nt)) = next_target {
-            self.master_peek_thread(ne, nt);
+            let _ = self.pop_master_sheet_inner(focus_composer);
+            if !focus_composer || self.master_feed.focused_row_key.is_some() {
+                if let Some((top_env, top_tid)) = self.master_top_sheet_thread() {
+                    self.master_feed.focused_row_key =
+                        Some((norm_env_id(top_env), top_tid.to_owned()));
+                } else if let Some(MasterSheetKind::CustomEvent { event_id }) =
+                    self.master_feed.sheet_stack.last().map(|l| &l.kind)
+                {
+                    self.master_feed.focused_row_key =
+                        Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.clone()));
+                }
+            }
+        } else if let Some((ne, nt, row_key)) = next_target {
+            if !focus_composer || self.master_feed.focused_row_key.is_some() {
+                self.master_feed.focused_row_key = Some((ne.clone(), nt.clone()));
+            }
+            if ne == CUSTOM_EVENT_ROW_ENV {
+                self.master_peek_custom_event(&nt);
+                if !focus_composer {
+                    self.blur_master_composers();
+                }
+            } else {
+                self.master_peek_thread_inner(ne, nt, focus_composer);
+            }
+            if !focus_composer {
+                self.pending_scroll_into_view.push(row_key);
+            }
         } else {
-            self.close_all_master_sheets();
+            self.master_feed.focused_row_key = None;
+            self.close_all_master_sheets_inner(focus_composer);
         }
         true
     }
 
-    pub fn snooze_preset_and_advance_master_sheet(
+    pub(crate) fn snooze_preset_and_advance_master_sheet(
         &mut self,
         env_id: &str,
         thread_id: &str,
         preset: &str,
+        focus_composer: bool,
     ) -> bool {
         let (until, label) = Self::resolve_snooze_preset(preset);
-        self.snooze_and_advance_master_sheet(env_id, thread_id, until, label)
+        self.snooze_and_advance_master_sheet_inner(env_id, thread_id, until, label, focus_composer)
     }
 
     /// Restores focus cleanly to whatever surface sits behind the `+ New work` popup (Hub page,
@@ -7845,6 +8010,10 @@ impl AppState {
     /// Steps the topmost Slide-Over Sheet to the previous (`-1`) or next (`+1`) visible stream card
     /// in exact top-to-bottom visual order, clamping cleanly at the edges without wrapping.
     pub fn step_master_peek(&mut self, delta: isize) -> Option<String> {
+        self.step_master_peek_inner(delta, true)
+    }
+
+    fn step_master_peek_inner(&mut self, delta: isize, focus_composer: bool) -> Option<String> {
         let targets = self.master_triage_targets();
         if targets.is_empty() {
             return None;
@@ -7891,13 +8060,17 @@ impl AppState {
             }
         };
         let (env, tid, row_key) = targets[next_idx].clone();
-        if self.master_feed.focused_row_key.is_some() {
+        if !focus_composer || self.master_feed.focused_row_key.is_some() {
             self.master_feed.focused_row_key = Some((env.clone(), tid.clone()));
         }
         if env == CUSTOM_EVENT_ROW_ENV {
             self.master_peek_custom_event(&tid);
         } else {
-            self.master_peek_thread(env, tid);
+            self.master_peek_thread_inner(env, tid, focus_composer);
+        }
+        if !focus_composer {
+            self.blur_master_composers();
+            self.pending_scroll_into_view.push(row_key.clone());
         }
         Some(row_key)
     }
@@ -7932,28 +8105,31 @@ impl AppState {
                 .map(|(e, t)| (e.to_owned(), t.to_owned()));
             return match ev.key {
                 rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "j" || ch == "]") => {
-                    if self.step_master_peek(1).is_some() {
-                        self.apply_pending_layout_effects(tx);
+                    if self.step_master_peek_inner(1, false).is_some() {
+                        self.blur_master_composers_in_window(tx);
                     }
                     true
                 }
                 rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "k" || ch == "[") => {
-                    if self.step_master_peek(-1).is_some() {
-                        self.apply_pending_layout_effects(tx);
+                    if self.step_master_peek_inner(-1, false).is_some() {
+                        self.blur_master_composers_in_window(tx);
                     }
                     true
                 }
                 rune::Key::Text(ref ch) if !ev.mods.shift && ch == "r" => {
-                    if top_pair.is_some() {
-                        if self.is_master_focused_thread_chat_sheet_open() {
-                            self.composer.focused = true;
-                            tx.focus_when_shown("composer-input", false);
-                        } else {
-                            if let Some(top) = self.master_feed.sheet_stack.last_mut() {
-                                top.reply_input.focused = true;
-                            }
-                            tx.focus_when_shown("master-sheet-reply-input", false);
+                    if self.is_master_focused_thread_chat_sheet_open() {
+                        self.focus_active_master_composer_in_window(tx);
+                        return true;
+                    }
+                    if top_pair.is_some() && !self.is_master_focused_thread_sheet_open() {
+                        self.composer.focused = false;
+                        self.pending_focus_composer = false;
+                        self.pending_focus_composer_passes = 0;
+                        if let Some(top) = self.master_feed.sheet_stack.last_mut() {
+                            top.reply_input.focused = true;
                         }
+                        self.pending_focus_key = Some("master-sheet-reply-input".to_owned());
+                        self.apply_pending_layout_effects(tx);
                         return true;
                     }
                     false
@@ -7977,15 +8153,34 @@ impl AppState {
                 }
                 rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
                     if top_pair.is_some() {
-                        self.settle_and_advance_master_sheet();
-                        self.apply_pending_layout_effects(tx);
+                        self.settle_and_advance_master_sheet_inner(false);
+                        self.blur_master_composers_in_window(tx);
                         return true;
                     }
                     if let Some(MasterSheetKind::CustomEvent { event_id }) =
                         self.master_feed.sheet_stack.last().map(|layer| layer.kind.clone())
                     {
+                        let targets = self.master_triage_targets();
+                        let next_focus = targets
+                            .iter()
+                            .position(|(e, t, _)| e == CUSTOM_EVENT_ROW_ENV && t == &event_id)
+                            .and_then(|idx| {
+                                targets
+                                    .get(idx + 1)
+                                    .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
+                            })
+                            .map(|(e, t, _)| (e.clone(), t.clone()));
                         self.resolve_custom_hub_event(&event_id);
-                        self.leave_custom_event_sheet(&event_id);
+                        self.master_feed.focused_row_key = next_focus;
+                        if self
+                            .master_feed
+                            .sheet_stack
+                            .last()
+                            .is_some_and(|l| l.matches_custom_event(&event_id))
+                        {
+                            let _ = self.pop_master_sheet_unfocused();
+                        }
+                        self.blur_master_composers_in_window(tx);
                         return true;
                     }
                     false
@@ -8002,6 +8197,7 @@ impl AppState {
                             tid,
                             "master-sheet-snooze".to_owned(),
                             true,
+                            false,
                             tx,
                         );
                         return true;
@@ -8156,7 +8352,7 @@ impl AppState {
                 {
                     let anchor = format!("master-row-snooze/{env}/{tid}");
                     crate::ui::native_menus::open_master_snooze_menu(
-                        self, env, tid, anchor, false, tx,
+                        self, env, tid, anchor, false, false, tx,
                     );
                     true
                 } else {

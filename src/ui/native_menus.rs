@@ -673,6 +673,7 @@ pub fn open_master_snooze_menu(
     thread_id: String,
     anchor_key: String,
     from_sheet: bool,
+    focus_composer_after: bool,
     tx: &mut Tx,
 ) {
     let env = crate::app::master_feed::norm_env_id(&env_id);
@@ -697,7 +698,11 @@ pub fn open_master_snooze_menu(
             if let Some(spec) = s.last_custom_snooze.clone() {
                 s.snooze_for(&target, &spec);
                 if from_sheet {
-                    s.focus_active_master_composer_in_window(tx);
+                    if focus_composer_after {
+                        s.focus_active_master_composer_in_window(tx);
+                    } else {
+                        s.blur_master_composers_in_window(tx);
+                    }
                 }
             }
         } else if picked == Some("snooze:custom") {
@@ -705,8 +710,17 @@ pub fn open_master_snooze_menu(
             s.apply_pending_layout_effects(tx);
         } else if let Some(preset) = picked.and_then(|id| id.strip_prefix("snooze:")) {
             if from_sheet {
-                s.snooze_preset_and_advance_master_sheet(&env, &thread_id, preset);
-                s.focus_active_master_composer_in_window(tx);
+                s.snooze_preset_and_advance_master_sheet(
+                    &env,
+                    &thread_id,
+                    preset,
+                    focus_composer_after,
+                );
+                if focus_composer_after {
+                    s.focus_active_master_composer_in_window(tx);
+                } else {
+                    s.blur_master_composers_in_window(tx);
+                }
             } else {
                 s.snooze_preset_from_master(&env, &thread_id, preset);
             }
