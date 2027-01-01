@@ -1696,7 +1696,6 @@ pub enum PaletteAction {
     StartFreshMasterThread,
     ToggleSidebar,
     ToggleBoringSidebar,
-    ToggleUsageStatusBar,
     ToggleTerminal,
     NewTerminal,
     RunScript(String),

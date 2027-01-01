@@ -789,6 +789,17 @@ fn the_top_bar_fits_in_windows_of_every_width() {
             for key in ["nav-hub", "nav-prs", "nav-automations", "nav-usage", "nav-server"] {
                 let (x, _, kw, _) = rect_of(&rt, key).unwrap_or_else(|| panic!("{key} at {w}"));
                 assert!(x >= last && x + kw <= w, "{page:?} at {w}: {key} is at {x}..{}", x + kw);
+                if key == "nav-usage"
+                    && let Some((px, _, pw, _)) = rect_of(&rt, "nav-usage-pill")
+                {
+                    assert!(
+                        px >= x + kw - 0.5 && px + pw <= w,
+                        "{page:?} at {w}: nav-usage-pill is at {px}..{}",
+                        px + pw
+                    );
+                    last = px + pw;
+                    continue;
+                }
                 last = x + kw;
             }
         }
@@ -1192,65 +1203,49 @@ fn nav_history_tracks_drafts_launches_forks_panels_right_panels_pruning_and_rese
 }
 
 #[test]
-fn usage_status_bar_shows_daily_target_popover_and_toggles_cleanly() {
+fn top_bar_usage_pill_sits_beside_usage_and_opens_popover() {
     let mut state = connected();
     state.switch_tab(WorkspaceTab::Master);
     let mut rt = sized(state, 1360.0, 860.0);
 
-    // 1. Bottom usage bar sits flush at the bottom of the window with streak, today summary,
-    // daily target progress, and quota trigger pill.
-    assert!(shows(&rt, "quota-bar"));
-    assert!(shows(&rt, "quota-streak"));
-    assert!(shows(&rt, "quota-today"));
-    assert!(shows(&rt, "quota-goal"));
-    assert!(shows(&rt, "quota-trigger"));
-    let (_, bar_y, bar_w, bar_h) = rect_of(&rt, "quota-bar").unwrap();
-    assert!((bar_w - 1360.0).abs() <= 1.0 && bar_h >= 24.0 && (bar_y + bar_h - 860.0).abs() <= 1.0);
+    // 1. No bottom status bar; instead a compact pill sits right beside Usage in the top bar.
+    assert!(!shows(&rt, "quota-bar"));
+    assert!(shows(&rt, "nav-usage"));
+    assert!(shows(&rt, "nav-usage-pill"));
+    let (ux, uy, uw, uh) = rect_of(&rt, "nav-usage").unwrap();
+    let (px, py, pw, ph) = rect_of(&rt, "nav-usage-pill").unwrap();
+    assert!(px >= ux + uw - 0.5 && px - (ux + uw) <= 12.0, "pill sits next to Usage");
+    assert!((py + ph * 0.5 - (uy + uh * 0.5)).abs() <= 2.0, "pill aligns vertically with Usage");
+    assert!(pw > 20.0 && pw < 110.0, "pill stays compact: {pw}");
     assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
 
-    // Fits cleanly at narrow and medium widths too.
-    for w in [640.0, 860.0, 1100.0] {
-        let narrow = sized(connected(), w, 700.0);
-        let (x, y, bw, bh) = rect_of(&narrow, "quota-bar").unwrap();
-        assert!(x >= 0.0 && bw <= w + 0.5 && (y + bh - 700.0).abs() <= 1.0, "at {w}");
-        let (tx, _, tw, _) = rect_of(&narrow, "quota-trigger").unwrap();
-        assert!(tx >= 0.0 && tx + tw <= w + 0.5, "trigger fits at {w}: {tx}..{}", tx + tw);
-    }
+    // Compact icon-only narrow toolbars hide the pill cleanly so nothing crowds the top bar.
+    let narrow = sized(connected(), 640.0, 700.0);
+    assert!(!shows(&narrow, "nav-usage-pill"));
+    assert!(!shows(&narrow, "quota-bar"));
 
-    // 2. Clicking the quota pill opens the breakdown popover; Escape closes it cleanly.
-    click(&mut rt, "quota-trigger");
+    // 2. Clicking the pill opens the breakdown popover below it; Escape closes it cleanly.
+    click(&mut rt, "nav-usage-pill");
     assert!(shows(&rt, "quota-popover"));
     assert!(shows(&rt, "quota-card-cost"));
     assert!(shows(&rt, "quota-card-tokens"));
     assert!(shows(&rt, "quota-win/codex/codex-5h"));
     assert!(shows(&rt, "quota-win/claude-code/claude-weekly"));
+    let (_, pop_y, _, _) = rect_of(&rt, "quota-popover").unwrap();
+    assert!(pop_y >= py + ph, "popover opens below top-bar pill: pop_y={pop_y} pill_bot={}", py + ph);
     assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
 
     press(&mut rt, Key::Escape);
     assert!(!shows(&rt, "quota-popover"));
 
     // 3. Popover's Usage button jumps to the Usage tab and closes the popover.
-    click(&mut rt, "quota-trigger");
+    click(&mut rt, "nav-usage-pill");
     assert!(shows(&rt, "quota-popover"));
     click(&mut rt, "quota-open-usage");
     assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
     assert!(!shows(&rt, "quota-popover"));
 
-    // 4. Clicking Today summary on another tab opens Usage directly.
-    rt.update(|s, _| s.switch_tab(WorkspaceTab::Automations));
-    settle(&mut rt);
-    click(&mut rt, "quota-today");
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
-
-    // 5. Palette toggle hides and restores the usage status bar.
-    rt.update(|s, _| s.run_palette_action(PaletteAction::ToggleUsageStatusBar));
-    settle(&mut rt);
-    assert!(!shows(&rt, "quota-bar"));
-    rt.update(|s, _| s.run_palette_action(PaletteAction::ToggleUsageStatusBar));
-    settle(&mut rt);
-    assert!(shows(&rt, "quota-bar"));
-
-    // 6. Background StatusBarUsageLoaded updates status bar without clobbering Usage page cache.
+    // 4. Background StatusBarUsageLoaded updates the pill summary without clobbering Usage page cache.
     let before_until = rt.state.usage_summary.until_day.clone();
     let bg = crate::protocol::UsageSummary {
         since_day: "2026-12-17".to_owned(),

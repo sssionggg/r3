@@ -47,7 +47,7 @@ fn command_icon(action: &PaletteAction) -> &'static Icon {
         ToggleVoiceDictation => &ICON_MIC,
         OpenRightPanelLinkedPrs | SwitchTab(WorkspaceTab::PullRequests) => &ICON_PR,
         SwitchTab(WorkspaceTab::Automations) => &ICON_ZAP,
-        SwitchTab(WorkspaceTab::Usage) | ToggleUsageStatusBar => &ICON_CHART,
+        SwitchTab(WorkspaceTab::Usage) => &ICON_CHART,
         SwitchTab(WorkspaceTab::Chat) => &ICON_THREADS,
         OpenRightPanelDiff => &ICON_DIFF,
         OpenRightPanelFiles => &ICON_FILE,

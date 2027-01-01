@@ -18,6 +18,7 @@ rail-shell
        nav-prs-badge
       nav-automations
       nav-usage
+      nav-usage-pill
      toolbar-leading
       toolbar-nav-div
       toolbar-proj-btn
@@ -798,13 +799,5 @@ rail-shell
           pane-open
           pane-open-main
           inspector-grip
- quota-bar
-  quota-bar-div
-  quota-streak
-  quota-today
-   quota-delta
-  quota-goal
-  quota-div
-  quota-trigger
 master-dock-pill-anchor
  master-dock-pill

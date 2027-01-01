@@ -110,11 +110,9 @@ impl<'a> PaletteCmdBuilder<'a> {
             }
             ToggleTerminal => self.app.terminal_host().is_some() || self.app.can("terminal:operate"),
             NewTerminal | RunScript(_) => self.in_chat && self.app.can_open_terminal(),
-            ToggleSidebar
-            | ToggleBoringSidebar
-            | ToggleUsageStatusBar
-            | ToggleRightPanel
-            | ToggleRightPanelMaximized => !self.app.needs_connection(),
+            ToggleSidebar | ToggleBoringSidebar | ToggleRightPanel | ToggleRightPanelMaximized => {
+                !self.app.needs_connection()
+            }
             ToggleMasterChatbox => !self.app.needs_connection(),
             StartFreshMasterThread => {
                 !self.app.needs_connection() && self.app.master_thread_id().is_some()
@@ -796,14 +794,8 @@ impl AppState {
         } else {
             "Group threads by project"
         };
-        let usage_bar_title = if self.persisted.show_usage_status_bar {
-            "Hide usage status bar"
-        } else {
-            "Show usage status bar"
-        };
         b.push_group("Settings", &[
             cmd("cmd-boring-sidebar", sidebar_title, "Switch between thread cards and project folders", None, ToggleBoringSidebar),
-            cmd("cmd-usage-status-bar", usage_bar_title, "Show or hide the bottom daily usage and quota reset bar", None, ToggleUsageStatusBar),
             cmd("cmd-connect", "Connect an environment…", "Local server, pairing link, or T3 Connect", Some("⇧⌘,"), OpenModal(ActiveModal::Connect)),
             cmd("cmd-settings", "Open settings", "Theme, providers, models, and keybindings", Some("⌘,"), OpenModal(ActiveModal::Settings)),
             cmd("cmd-theme", "Switch between light and dark", "A theme that is only one of them makes way for r3’s own", Some("⌥⇧⌘A"), ToggleTheme),
@@ -1432,7 +1424,6 @@ impl AppState {
             PaletteAction::StartFreshMasterThread => self.start_fresh_master_thread(),
             PaletteAction::ToggleSidebar => self.toggle_thread_list(),
             PaletteAction::ToggleBoringSidebar => self.toggle_boring_sidebar(),
-            PaletteAction::ToggleUsageStatusBar => self.toggle_usage_status_bar(),
             PaletteAction::ToggleTerminal => self.toggle_terminal(),
             PaletteAction::NewTerminal => self.new_terminal(),
             PaletteAction::RunScript(id) => self.run_script(&id),
@@ -2089,7 +2080,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.apply_pending_layout_effects(tx);
             return true;
         }
-        if s.shows_usage_status_bar() && s.usage_bar.popover_open {
+        if s.usage_bar.popover_open {
             s.close_usage_bar_popover();
             return true;
         }

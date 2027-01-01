@@ -441,6 +441,7 @@ mod tests {
             "nav-prs",
             "nav-automations",
             "nav-usage",
+            "nav-usage-pill",
             "nav-server",
             "rail-settings",
             "hub-band",

@@ -8,12 +8,14 @@ use rune_kit::{Kit, Placement, Popover};
 use crate::app::master_feed::norm_env_id;
 use crate::app::{ActiveModal, AppState, ConnectionState, Reach, WorkspaceTab};
 use crate::custom::spec::RailSide;
+use crate::protocol::epoch_secs_now;
 use crate::ui::custom;
 use crate::ui::theme::{
     CONTROL_H_TOOLBAR, ICON_CHART, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_GEAR, ICON_PLUS, ICON_PR,
     ICON_SPARK, ICON_ZAP, TabStop as _, h_hairline, icon_tooltip, neutral_selection_fill, num,
     status_dot,
 };
+use crate::ui::usage_bar;
 
 pub const RAIL_W: f32 = 52.0;
 const TILE: f32 = 36.0;
@@ -265,6 +267,11 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
     let waiting_prs = s.prs_waiting_on_user();
     let on_hub_ws = s.on_hub_workspace();
     let on_threads = s.on_threads_page();
+    let now_secs = epoch_secs_now().div_euclid(60) * 60;
+    let usage_pill_data = (!disconnected && has_labels)
+        .then(|| usage_bar::usage_pill_data(s, now_secs))
+        .flatten();
+    let usage_popover_open = usage_pill_data.is_some() && s.usage_bar.popover_open;
     let ver = (
         crate::ui::theme::is_dark(k),
         has_labels,
@@ -274,6 +281,8 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
         waiting_prs,
         s.custom.page.clone(),
         s.custom.looks,
+        usage_pill_data.clone(),
+        usage_popover_open,
     );
     custom::memo("nav-bar", ver, || {
         let c = &k.c;
@@ -370,6 +379,9 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
             Some("⌘4"),
             Placement::Bottom,
         );
+        let usage_pill = usage_pill_data
+            .as_ref()
+            .map(|data| usage_bar::usage_pill(data, usage_popover_open, k));
         row()
             .role("navigation")
             .label("Pages")
@@ -380,6 +392,7 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
             .child(prs)
             .child(automations)
             .child(usage)
+            .children(usage_pill)
             // The user's own pages.
             .children(custom::place::top_bar_page_buttons(s, k))
     })

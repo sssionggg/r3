@@ -334,7 +334,7 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     let taken_w = inset
         + 80.0
         + match (has_nav, nav_labels) {
-            (true, true) => 340.0,
+            (true, true) => 405.0,
             (true, false) => 142.0,
             (false, _) => 0.0,
         }
@@ -1663,8 +1663,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(c.bg_base)
         .child(shell_row)
-        .children(custom::place::status_bar(s, &k))
-        .children(usage_bar::usage_status_bar(s, win_w, &k));
+        .children(custom::place::status_bar(s, &k));
 
     let mut layer = Vec::new();
     let kit_dark = theme::is_dark(&k);
@@ -1740,7 +1739,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     master_home::mount_master_pr_picker_popover(s, &k, &mut layer);
     rail::mount_server_menu(s, &k, &mut layer);
     let solid = custom::kit::solid(&k);
-    usage_bar::mount_usage_bar_popover(s, &solid, &mut layer);
+    let now_secs = crate::protocol::epoch_secs_now().div_euclid(60) * 60;
+    let nav_labels = bar_w >= if on_threads { NAV_LABELS_THREAD_W } else { NAV_LABELS_W };
+    let show_usage_pill = !rail::is_shown(s)
+        && nav_labels
+        && usage_bar::usage_pill_data(s, now_secs).is_some();
+    usage_bar::mount_usage_bar_popover(s, show_usage_pill, &solid, &mut layer);
     master_home::mount_working_popover(s, &solid, &mut layer);
     master_new_work::mount_master_new_work_popup(s, (win_w, win_h), top_chrome_h, &solid, &mut layer);
     master_new_work::mount_master_new_work_command_popover(s, (win_w, win_h), &solid, &mut layer);
