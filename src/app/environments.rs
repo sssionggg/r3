@@ -67,6 +67,9 @@ pub struct EnvironmentSessionData {
     pub guest_shares_error: Option<String>,
     pub host_cloud_link_state: Option<HostCloudLinkState>,
     pub providers: TrackedVec<ServerProvider>,
+    pub fetched_workspace_snapshots: Vec<super::workspace_snapshots::FetchedWorkspaceSnapshot>,
+    pub workspace_snapshot_refreshes:
+        HashMap<(String, String), super::workspace_snapshots::WorkspaceSnapshotRefreshState>,
     pub default_models: DefaultModels,
     pub fast_worktree_checkout: bool,
     pub server_settings: crate::protocol::ServerRuntimeSettings,
@@ -261,6 +264,8 @@ impl Default for EnvironmentSessionData {
             guest_shares_error: None,
             host_cloud_link_state: None,
             providers: TrackedVec::default(),
+            fetched_workspace_snapshots: Vec::new(),
+            workspace_snapshot_refreshes: HashMap::new(),
             default_models: DefaultModels::default(),
             fast_worktree_checkout: false,
             server_settings: crate::protocol::ServerRuntimeSettings::default(),
@@ -964,6 +969,8 @@ impl AppState {
         live.guest_shares_error = self.guest_shares_error.take();
         live.host_cloud_link_state = self.host_cloud_link_state.take();
         live.providers = std::mem::take(&mut self.providers);
+        live.fetched_workspace_snapshots = std::mem::take(&mut self.fetched_workspace_snapshots);
+        live.workspace_snapshot_refreshes = std::mem::take(&mut self.workspace_snapshot_refreshes);
         live.default_models = std::mem::take(&mut self.default_models);
         live.fast_worktree_checkout = std::mem::take(&mut self.fast_worktree_checkout);
         live.server_settings = std::mem::take(&mut self.server_settings);
@@ -1209,6 +1216,8 @@ impl AppState {
         self.guest_shares_error = live.guest_shares_error;
         self.host_cloud_link_state = live.host_cloud_link_state;
         self.providers = live.providers;
+        self.fetched_workspace_snapshots = live.fetched_workspace_snapshots;
+        self.workspace_snapshot_refreshes = live.workspace_snapshot_refreshes;
         self.default_models = live.default_models;
         self.fast_worktree_checkout = live.fast_worktree_checkout;
         self.server_settings = live.server_settings;

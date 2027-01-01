@@ -1737,6 +1737,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let solid = custom::kit::solid(&k);
     master_home::mount_working_popover(s, &solid, &mut layer);
     master_new_work::mount_master_new_work_popup(s, (win_w, win_h), top_chrome_h, &solid, &mut layer);
+    master_new_work::mount_master_new_work_command_popover(s, (win_w, win_h), &solid, &mut layer);
     master_new_work::mount_master_new_work_model_popover(s, (win_w, win_h), &solid, &mut layer);
     master_new_work::mount_master_new_work_base_popover(s, &solid, &mut layer);
     master_new_work::mount_master_new_work_env_popover(s, &solid, &mut layer);

@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use super::master_feed::norm_env_id;
 use super::{AppState, ConnectionState};
 use crate::client::ClientCommand;
 use crate::protocol::{
@@ -89,6 +91,309 @@ pub(super) fn is_skill_reload_command(prompt: &str) -> bool {
     )
 }
 
+pub(super) fn cancel_in_flight_workspace_snapshots_map(
+    refreshes: &mut HashMap<(String, String), WorkspaceSnapshotRefreshState>,
+) {
+    for state in refreshes.values_mut() {
+        if state.in_flight {
+            state.in_flight = false;
+            state.in_flight_basis = None;
+            state.requested_at = None;
+            state.in_flight_token = state.in_flight_token.wrapping_add(1);
+        }
+    }
+}
+
+pub(super) fn apply_fetched_workspace_snapshots_inner(
+    providers: &mut [ServerProvider],
+    fetched: &mut Vec<FetchedWorkspaceSnapshot>,
+    uses_on_demand: bool,
+) {
+    if !uses_on_demand {
+        return;
+    }
+    let bases: Vec<(String, ProviderSnapshotBasis)> = providers
+        .iter()
+        .map(|p| (p.instance_id.clone(), ProviderSnapshotBasis::from_provider(p)))
+        .collect();
+
+    // Prune snapshots invalidated by a newer provider basis so stale entries cannot linger.
+    fetched.retain(|entry| match bases.iter().find(|(id, _)| id == &entry.instance_id) {
+        Some((_, current_basis)) => entry.basis.as_ref() == Some(current_basis),
+        None => true,
+    });
+
+    for (prov, (_, current_basis)) in providers.iter_mut().zip(bases.iter()) {
+        let own: Vec<ServerProviderWorkspaceSnapshot> = fetched
+            .iter()
+            .filter(|entry| {
+                entry.instance_id == prov.instance_id
+                    && entry.basis.as_ref() == Some(current_basis)
+            })
+            .map(|entry| entry.snapshot.clone())
+            .collect();
+        prov.workspace_snapshots = own;
+    }
+}
+
+fn prepare_workspace_snapshot_refresh(
+    providers: &[ServerProvider],
+    refreshes: &mut HashMap<(String, String), WorkspaceSnapshotRefreshState>,
+    instance_id: &str,
+    cwd: &str,
+    fresh: bool,
+    now: Instant,
+    now_ms: i64,
+) -> Option<u64> {
+    let prov = providers.iter().find(|p| p.instance_id == instance_id)?;
+    if !prov.is_usable() {
+        return None;
+    }
+    let basis = ProviderSnapshotBasis::from_provider(prov);
+    let snapshot = prov.workspace_snapshot_for_cwd(cwd);
+    let has_complete = snapshot.is_some_and(|s| !s.is_pending());
+    let pending = snapshot.is_some_and(ServerProviderWorkspaceSnapshot::is_pending);
+    let is_current = snapshot.is_some_and(|s| !s.is_pending() && s.is_current(now_ms));
+    let has_fallback = snapshot.is_some_and(|s| s.fallback_cwd.is_some());
+
+    let key = (instance_id.to_owned(), cwd.to_owned());
+    let entry = refreshes.entry(key).or_default();
+
+    if fresh {
+        entry.in_flight_token = entry.in_flight_token.wrapping_add(1);
+        let token = entry.in_flight_token;
+        entry.requested_at = Some(now);
+        entry.retry_not_before = None;
+        entry.failed_attempts = 0;
+        entry.had_snapshot = has_complete;
+        entry.snapshot_pending = pending;
+        entry.in_flight = true;
+        entry.in_flight_basis = Some(basis);
+        return Some(token);
+    }
+
+    if entry.in_flight {
+        entry.had_snapshot = has_complete;
+        entry.snapshot_pending = pending;
+        return None;
+    }
+
+    let ttl = Duration::from_millis(PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS as u64);
+    let lost = entry.had_snapshot && !has_complete;
+    let requested_at = if lost { None } else { entry.requested_at };
+    let retry_not_before = if lost
+        || entry
+            .retry_not_before
+            .is_some_and(|deadline| now >= deadline)
+    {
+        None
+    } else {
+        entry.retry_not_before
+    };
+    let failed_attempts = if lost
+        || requested_at.is_some_and(|req| now.saturating_duration_since(req) >= ttl)
+    {
+        0
+    } else {
+        entry.failed_attempts
+    };
+    entry.requested_at = requested_at;
+    entry.retry_not_before = retry_not_before;
+    entry.failed_attempts = failed_attempts;
+    entry.had_snapshot = has_complete;
+    entry.snapshot_pending = pending;
+
+    let fallback = has_fallback && failed_attempts < WORKSPACE_SNAPSHOT_MAX_ATTEMPTS;
+    let interval = if fallback {
+        WORKSPACE_SNAPSHOT_RETRY_COOLDOWN
+    } else {
+        ttl
+    };
+    let interval_elapsed =
+        requested_at.is_none_or(|req| now.saturating_duration_since(req) >= interval);
+    let needs_refresh =
+        interval_elapsed && (fallback || !is_current) && retry_not_before.is_none();
+
+    if !needs_refresh {
+        return None;
+    }
+
+    entry.in_flight_token = entry.in_flight_token.wrapping_add(1);
+    let token = entry.in_flight_token;
+    entry.requested_at = Some(now);
+    entry.in_flight = true;
+    entry.in_flight_basis = Some(basis);
+    Some(token)
+}
+
+#[derive(Clone, Copy)]
+struct SnapshotReplyOutcome {
+    schedule_retry_wake: bool,
+    retry_immediately: bool,
+}
+
+fn apply_workspace_snapshot_reply(
+    providers: &mut [ServerProvider],
+    fetched: &mut Vec<FetchedWorkspaceSnapshot>,
+    refreshes: &mut HashMap<(String, String), WorkspaceSnapshotRefreshState>,
+    uses_on_demand: bool,
+    reply: WorkspaceSnapshotReply,
+) -> Option<SnapshotReplyOutcome> {
+    let WorkspaceSnapshotReply {
+        instance_id,
+        cwd,
+        fresh,
+        token,
+        snapshot,
+        failed,
+        ..
+    } = reply;
+    let key = (instance_id.clone(), cwd.clone());
+    let started_basis = match refreshes.get_mut(&key) {
+        Some(entry) if entry.in_flight_token == token => {
+            entry.in_flight = false;
+            entry.in_flight_basis.take()
+        }
+        _ => return None,
+    };
+
+    if !failed {
+        if fresh {
+            fetched.retain(|entry| entry.snapshot.cwd != cwd);
+        } else {
+            fetched.retain(|entry| !(entry.instance_id == instance_id && entry.snapshot.cwd == cwd));
+        }
+        if let Some(snap) = snapshot.clone() {
+            fetched.push(FetchedWorkspaceSnapshot {
+                instance_id: instance_id.clone(),
+                snapshot: snap,
+                basis: started_basis.clone(),
+            });
+            if fetched.len() > MAX_FETCHED_WORKSPACE_SNAPSHOTS {
+                let excess = fetched.len() - MAX_FETCHED_WORKSPACE_SNAPSHOTS;
+                fetched.drain(..excess);
+            }
+        }
+        if uses_on_demand {
+            apply_fetched_workspace_snapshots_inner(providers, fetched, true);
+        } else {
+            if fresh {
+                for prov in providers.iter_mut() {
+                    if prov.instance_id != instance_id {
+                        prov.workspace_snapshots.retain(|s| s.cwd != cwd);
+                    }
+                }
+            }
+            if let Some(prov) = providers.iter_mut().find(|p| p.instance_id == instance_id) {
+                let basis_matches = started_basis
+                    .as_ref()
+                    .is_none_or(|b| *b == ProviderSnapshotBasis::from_provider(prov));
+                if basis_matches {
+                    prov.workspace_snapshots.retain(|s| s.cwd != cwd);
+                    if let Some(snap) = snapshot.clone() {
+                        prov.workspace_snapshots.push(snap);
+                        if prov.workspace_snapshots.len() > MAX_FETCHED_WORKSPACE_SNAPSHOTS {
+                            let excess = prov.workspace_snapshots.len()
+                                - MAX_FETCHED_WORKSPACE_SNAPSHOTS;
+                            prov.workspace_snapshots.drain(..excess);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let now = Instant::now();
+    let reply_complete = !failed && snapshot.as_ref().is_some_and(|s| !s.is_pending());
+    let reply_pending = !failed
+        && snapshot
+            .as_ref()
+            .is_some_and(ServerProviderWorkspaceSnapshot::is_pending);
+    let held_snap = providers
+        .iter()
+        .find(|p| p.instance_id == instance_id)
+        .and_then(|p| p.workspace_snapshot_for_cwd(&cwd));
+    let held_complete = held_snap.is_some_and(|s| !s.is_pending());
+    let held_pending = held_snap.is_some_and(ServerProviderWorkspaceSnapshot::is_pending);
+
+    let mut schedule_retry_wake = false;
+    let mut retry_immediately = false;
+
+    if let Some(entry) = refreshes.get_mut(&key) {
+        if !reply_complete {
+            entry.had_snapshot = held_complete;
+            entry.snapshot_pending = held_pending || reply_pending;
+            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+            if entry.failed_attempts < WORKSPACE_SNAPSHOT_MAX_ATTEMPTS {
+                entry.requested_at = None;
+                entry.retry_not_before = Some(now + WORKSPACE_SNAPSHOT_RETRY_COOLDOWN);
+                if entry.snapshot_pending {
+                    schedule_retry_wake = true;
+                }
+            } else {
+                entry.retry_not_before = None;
+                entry.snapshot_pending = false;
+            }
+        } else if !held_complete {
+            // Provider basis changed while the scan was in flight (e.g. SessionStart rescan).
+            entry.had_snapshot = false;
+            entry.snapshot_pending = false;
+            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+            if entry.failed_attempts < WORKSPACE_SNAPSHOT_MAX_ATTEMPTS {
+                entry.requested_at = None;
+                entry.retry_not_before = None;
+                retry_immediately = true;
+            }
+        } else {
+            entry.had_snapshot = true;
+            entry.snapshot_pending = false;
+            entry.retry_not_before = None;
+            entry.failed_attempts = 0;
+        }
+    }
+
+    if refreshes.len() > 64 {
+        let live_keys: HashSet<(String, String)> = fetched
+            .iter()
+            .map(|e| (e.instance_id.clone(), e.snapshot.cwd.clone()))
+            .chain(providers.iter().flat_map(|p| {
+                p.workspace_snapshots
+                    .iter()
+                    .map(|s| (p.instance_id.clone(), s.cwd.clone()))
+            }))
+            .collect();
+        refreshes.retain(|k, v| k == &key || v.in_flight || live_keys.contains(k));
+    }
+
+    Some(SnapshotReplyOutcome {
+        schedule_retry_wake,
+        retry_immediately,
+    })
+}
+
+fn is_scanning_in(
+    providers: &[ServerProvider],
+    refreshes: &HashMap<(String, String), WorkspaceSnapshotRefreshState>,
+    instance_id: &str,
+    cwd: &str,
+) -> bool {
+    let Some(prov) = providers.iter().find(|p| p.instance_id == instance_id) else {
+        return false;
+    };
+    if prov
+        .workspace_snapshot_for_cwd(cwd)
+        .is_some_and(|s| !s.is_pending())
+    {
+        return false;
+    }
+    refreshes
+        .get(&(instance_id.to_owned(), cwd.to_owned()))
+        .is_some_and(|entry| {
+            (entry.in_flight || entry.snapshot_pending)
+                && entry.failed_attempts < WORKSPACE_SNAPSHOT_MAX_ATTEMPTS
+        })
+}
+
 impl AppState {
     pub(super) fn uses_on_demand_workspace_snapshots(&self) -> bool {
         self.environment
@@ -124,49 +429,19 @@ impl AppState {
     }
 
     pub(super) fn cancel_in_flight_workspace_snapshots(&mut self) {
-        for state in self.workspace_snapshot_refreshes.values_mut() {
-            if state.in_flight {
-                state.in_flight = false;
-                state.in_flight_basis = None;
-                state.requested_at = None;
-                state.in_flight_token = state.in_flight_token.wrapping_add(1);
-            }
-        }
+        cancel_in_flight_workspace_snapshots_map(&mut self.workspace_snapshot_refreshes);
     }
 
     /// Merges client-fetched workspace snapshots back into `self.providers` for servers that
     /// advertise `providerWorkspaceSnapshotsOnDemand`, dropping any snapshot whose provider basis
     /// has changed.
     pub(super) fn apply_fetched_workspace_snapshots(&mut self) {
-        if !self.uses_on_demand_workspace_snapshots() {
-            return;
-        }
-        let bases: Vec<(String, ProviderSnapshotBasis)> = self
-            .providers
-            .iter()
-            .map(|p| (p.instance_id.clone(), ProviderSnapshotBasis::from_provider(p)))
-            .collect();
-
-        // Prune snapshots invalidated by a newer provider basis so stale entries cannot linger.
-        self.fetched_workspace_snapshots.retain(|entry| {
-            match bases.iter().find(|(id, _)| id == &entry.instance_id) {
-                Some((_, current_basis)) => entry.basis.as_ref() == Some(current_basis),
-                None => true,
-            }
-        });
-
-        for (prov, (_, current_basis)) in self.providers.iter_mut().zip(bases.iter()) {
-            let own: Vec<ServerProviderWorkspaceSnapshot> = self
-                .fetched_workspace_snapshots
-                .iter()
-                .filter(|entry| {
-                    entry.instance_id == prov.instance_id
-                        && entry.basis.as_ref() == Some(current_basis)
-                })
-                .map(|entry| entry.snapshot.clone())
-                .collect();
-            prov.workspace_snapshots = own;
-        }
+        let on_demand = self.uses_on_demand_workspace_snapshots();
+        apply_fetched_workspace_snapshots_inner(
+            &mut self.providers,
+            &mut self.fetched_workspace_snapshots,
+            on_demand,
+        );
     }
 
     pub fn ensure_active_workspace_snapshot(&mut self, fresh: bool) {
@@ -189,289 +464,205 @@ impl AppState {
         self.ensure_workspace_snapshot(&instance_id, &cwd, fresh);
     }
 
-    pub(super) fn ensure_workspace_snapshot(&mut self, instance_id: &str, cwd: &str, fresh: bool) {
-        if instance_id.is_empty() || cwd.is_empty() || self.bridge.is_none() {
-            return;
-        }
-        let Some(prov) = self.providers.iter().find(|p| p.instance_id == instance_id) else {
+    pub fn ensure_master_new_work_workspace_snapshot(&mut self, fresh: bool) {
+        let env = self.master_new_work_env_id();
+        let Some(prov) = self.master_new_work_provider() else {
             return;
         };
         if !prov.is_usable() {
             return;
         }
+        let Some(cwd) = self.master_new_work_cwd() else {
+            return;
+        };
+        let instance_id = prov.instance_id.clone();
+        self.ensure_workspace_snapshot_in_env(&env, &instance_id, &cwd, fresh);
+    }
+
+    pub(super) fn ensure_workspace_snapshot(&mut self, instance_id: &str, cwd: &str, fresh: bool) {
+        let focused = norm_env_id(&self.environment.environment_id);
+        self.ensure_workspace_snapshot_in_env(&focused, instance_id, cwd, fresh);
+    }
+
+    pub(super) fn ensure_workspace_snapshot_in_env(
+        &mut self,
+        env_id: &str,
+        instance_id: &str,
+        cwd: &str,
+        fresh: bool,
+    ) {
+        if instance_id.is_empty() || cwd.is_empty() {
+            return;
+        }
+        let env = norm_env_id(env_id);
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
         let now = Instant::now();
-        let now_ms = self.adjusted_epoch_ms();
-        let basis = ProviderSnapshotBasis::from_provider(prov);
-        let snapshot = prov.workspace_snapshot_for_cwd(cwd);
-        let has_complete = snapshot.is_some_and(|s| !s.is_pending());
-        let pending = snapshot.is_some_and(ServerProviderWorkspaceSnapshot::is_pending);
-        let is_current = snapshot.is_some_and(|s| !s.is_pending() && s.is_current(now_ms));
-        let has_fallback = snapshot.is_some_and(|s| s.fallback_cwd.is_some());
+        let now_ms = self.adjusted_epoch_ms_for_env(&env);
 
-        let key = (instance_id.to_owned(), cwd.to_owned());
-        let entry = self.workspace_snapshot_refreshes.entry(key).or_default();
+        let token = if is_focused {
+            if !matches!(self.connection, ConnectionState::Connected { ws_live: true, .. })
+                || self.bridge.is_none()
+            {
+                return;
+            }
+            prepare_workspace_snapshot_refresh(
+                &self.providers,
+                &mut self.workspace_snapshot_refreshes,
+                instance_id,
+                cwd,
+                fresh,
+                now,
+                now_ms,
+            )
+        } else {
+            let Some(other) = self.other_servers.get_mut_pub(&env) else {
+                return;
+            };
+            if other.reach != super::Reach::Live || other.bridge.is_none() {
+                return;
+            }
+            prepare_workspace_snapshot_refresh(
+                &other.live.providers,
+                &mut other.live.workspace_snapshot_refreshes,
+                instance_id,
+                cwd,
+                fresh,
+                now,
+                now_ms,
+            )
+        };
 
-        if fresh {
-            entry.in_flight_token = entry.in_flight_token.wrapping_add(1);
-            let token = entry.in_flight_token;
-            entry.requested_at = Some(now);
-            entry.retry_not_before = None;
-            entry.failed_attempts = 0;
-            entry.had_snapshot = has_complete;
-            entry.snapshot_pending = pending;
-            entry.in_flight = true;
-            entry.in_flight_basis = Some(basis);
-            if let Some(bridge) = self.bridge.as_ref() {
-                bridge.send(ClientCommand::RefreshProviderWorkspaceSnapshot {
+        if let Some(token) = token {
+            let _ = self.send_to_env(
+                &env,
+                ClientCommand::RefreshProviderWorkspaceSnapshot {
                     instance_id: instance_id.to_owned(),
                     cwd: cwd.to_owned(),
-                    fresh: true,
+                    fresh,
                     token,
-                });
-            }
-            return;
-        }
-
-        if entry.in_flight {
-            entry.had_snapshot = has_complete;
-            entry.snapshot_pending = pending;
-            return;
-        }
-
-        let ttl = Duration::from_millis(PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS as u64);
-        let lost = entry.had_snapshot && !has_complete;
-        let requested_at = if lost { None } else { entry.requested_at };
-        let retry_not_before = if lost
-            || entry
-                .retry_not_before
-                .is_some_and(|deadline| now >= deadline)
-        {
-            None
-        } else {
-            entry.retry_not_before
-        };
-        let failed_attempts = if lost
-            || requested_at.is_some_and(|req| now.saturating_duration_since(req) >= ttl)
-        {
-            0
-        } else {
-            entry.failed_attempts
-        };
-        entry.requested_at = requested_at;
-        entry.retry_not_before = retry_not_before;
-        entry.failed_attempts = failed_attempts;
-        entry.had_snapshot = has_complete;
-        entry.snapshot_pending = pending;
-
-        let fallback = has_fallback && failed_attempts < WORKSPACE_SNAPSHOT_MAX_ATTEMPTS;
-        let interval = if fallback {
-            WORKSPACE_SNAPSHOT_RETRY_COOLDOWN
-        } else {
-            ttl
-        };
-        let interval_elapsed =
-            requested_at.is_none_or(|req| now.saturating_duration_since(req) >= interval);
-        let needs_refresh =
-            interval_elapsed && (fallback || !is_current) && retry_not_before.is_none();
-
-        if !needs_refresh {
-            return;
-        }
-
-        entry.in_flight_token = entry.in_flight_token.wrapping_add(1);
-        let token = entry.in_flight_token;
-        entry.requested_at = Some(now);
-        entry.in_flight = true;
-        entry.in_flight_basis = Some(basis);
-        if let Some(bridge) = self.bridge.as_ref() {
-            bridge.send(ClientCommand::RefreshProviderWorkspaceSnapshot {
-                instance_id: instance_id.to_owned(),
-                cwd: cwd.to_owned(),
-                fresh: false,
-                token,
-            });
+                },
+            );
         }
     }
 
     pub(super) fn handle_workspace_snapshot_refreshed(&mut self, reply: WorkspaceSnapshotReply) {
-        let WorkspaceSnapshotReply {
-            environment_id,
-            instance_id,
-            cwd,
-            fresh,
-            token,
-            snapshot,
-            failed,
-        } = reply;
-        if !environment_id.is_empty() && environment_id != self.environment.environment_id {
+        let focused = norm_env_id(&self.environment.environment_id);
+        if !reply.environment_id.is_empty() && norm_env_id(&reply.environment_id) != focused {
             return;
         }
-        let key = (instance_id.clone(), cwd.clone());
-        let started_basis = match self.workspace_snapshot_refreshes.get_mut(&key) {
-            Some(entry) if entry.in_flight_token == token => {
-                entry.in_flight = false;
-                entry.in_flight_basis.take()
-            }
-            _ => return,
+        self.handle_workspace_snapshot_refreshed_for_env(&focused, reply);
+    }
+
+    pub(super) fn handle_workspace_snapshot_refreshed_for_env(
+        &mut self,
+        target_env: &str,
+        reply: WorkspaceSnapshotReply,
+    ) {
+        let env = norm_env_id(target_env);
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        let outcome = if is_focused {
+            let on_demand = self.uses_on_demand_workspace_snapshots();
+            apply_workspace_snapshot_reply(
+                &mut self.providers,
+                &mut self.fetched_workspace_snapshots,
+                &mut self.workspace_snapshot_refreshes,
+                on_demand,
+                reply,
+            )
+        } else {
+            let Some(other) = self.other_servers.get_mut_pub(&env) else {
+                return;
+            };
+            let on_demand = other
+                .live
+                .environment
+                .capabilities
+                .provider_workspace_snapshots_on_demand
+                == Some(true);
+            apply_workspace_snapshot_reply(
+                &mut other.live.providers,
+                &mut other.live.fetched_workspace_snapshots,
+                &mut other.live.workspace_snapshot_refreshes,
+                on_demand,
+                reply,
+            )
         };
 
-        if !failed {
-            if fresh {
-                self.fetched_workspace_snapshots
-                    .retain(|entry| entry.snapshot.cwd != cwd);
-            } else {
-                self.fetched_workspace_snapshots
-                    .retain(|entry| !(entry.instance_id == instance_id && entry.snapshot.cwd == cwd));
-            }
-            if let Some(snap) = snapshot.clone() {
-                self.fetched_workspace_snapshots.push(FetchedWorkspaceSnapshot {
-                    instance_id: instance_id.clone(),
-                    snapshot: snap,
-                    basis: started_basis.clone(),
-                });
-                if self.fetched_workspace_snapshots.len() > MAX_FETCHED_WORKSPACE_SNAPSHOTS {
-                    let excess =
-                        self.fetched_workspace_snapshots.len() - MAX_FETCHED_WORKSPACE_SNAPSHOTS;
-                    self.fetched_workspace_snapshots.drain(..excess);
-                }
-            }
-            if self.uses_on_demand_workspace_snapshots() {
-                self.apply_fetched_workspace_snapshots();
-            } else {
-                if fresh {
-                    for prov in &mut self.providers {
-                        if prov.instance_id != instance_id {
-                            prov.workspace_snapshots.retain(|s| s.cwd != cwd);
-                        }
-                    }
-                }
-                if let Some(prov) = self
-                    .providers
-                    .iter_mut()
-                    .find(|p| p.instance_id == instance_id)
-                {
-                    let basis_matches = started_basis
-                        .as_ref()
-                        .is_none_or(|b| *b == ProviderSnapshotBasis::from_provider(prov));
-                    if basis_matches {
-                        prov.workspace_snapshots.retain(|s| s.cwd != cwd);
-                        if let Some(snap) = snapshot.clone() {
-                            prov.workspace_snapshots.push(snap);
-                            if prov.workspace_snapshots.len() > MAX_FETCHED_WORKSPACE_SNAPSHOTS {
-                                let excess = prov.workspace_snapshots.len()
-                                    - MAX_FETCHED_WORKSPACE_SNAPSHOTS;
-                                prov.workspace_snapshots.drain(..excess);
-                            }
-                        }
-                    }
-                }
-            }
+        let Some(outcome) = outcome else {
+            return;
+        };
+        if self.is_master_new_work_active() && self.master_new_work_env_id() == env {
+            self.master_feed.bump();
         }
-
-        let now = Instant::now();
-        let reply_complete = !failed && snapshot.as_ref().is_some_and(|s| !s.is_pending());
-        let reply_pending = !failed
-            && snapshot
-                .as_ref()
-                .is_some_and(ServerProviderWorkspaceSnapshot::is_pending);
-        let held_snap = self
-            .providers
-            .iter()
-            .find(|p| p.instance_id == instance_id)
-            .and_then(|p| p.workspace_snapshot_for_cwd(&cwd));
-        let held_complete = held_snap.is_some_and(|s| !s.is_pending());
-        let held_pending = held_snap.is_some_and(ServerProviderWorkspaceSnapshot::is_pending);
-
-        let mut schedule_retry_wake = false;
-        let mut retry_immediately = false;
-
-        if let Some(entry) = self.workspace_snapshot_refreshes.get_mut(&key) {
-            if !reply_complete {
-                entry.had_snapshot = held_complete;
-                entry.snapshot_pending = held_pending || reply_pending;
-                entry.failed_attempts = entry.failed_attempts.saturating_add(1);
-                if entry.failed_attempts < WORKSPACE_SNAPSHOT_MAX_ATTEMPTS {
-                    entry.requested_at = None;
-                    entry.retry_not_before = Some(now + WORKSPACE_SNAPSHOT_RETRY_COOLDOWN);
-                    if entry.snapshot_pending {
-                        schedule_retry_wake = true;
-                    }
-                } else {
-                    entry.retry_not_before = None;
-                    entry.snapshot_pending = false;
-                }
-            } else if !held_complete {
-                // Provider basis changed while the scan was in flight (e.g. SessionStart rescan).
-                entry.had_snapshot = false;
-                entry.snapshot_pending = false;
-                entry.failed_attempts = entry.failed_attempts.saturating_add(1);
-                if entry.failed_attempts < WORKSPACE_SNAPSHOT_MAX_ATTEMPTS {
-                    entry.requested_at = None;
-                    entry.retry_not_before = None;
-                    retry_immediately = true;
-                }
-            } else {
-                entry.had_snapshot = true;
-                entry.snapshot_pending = false;
-                entry.retry_not_before = None;
-                entry.failed_attempts = 0;
-            }
-        }
-
-        if self.workspace_snapshot_refreshes.len() > 64 {
-            let live_keys: std::collections::HashSet<(String, String)> = self
-                .fetched_workspace_snapshots
-                .iter()
-                .map(|e| (e.instance_id.clone(), e.snapshot.cwd.clone()))
-                .chain(self.providers.iter().flat_map(|p| {
-                    p.workspace_snapshots
-                        .iter()
-                        .map(|s| (p.instance_id.clone(), s.cwd.clone()))
-                }))
-                .collect();
-            self.workspace_snapshot_refreshes.retain(|k, v| {
-                k == &key || v.in_flight || live_keys.contains(k)
-            });
-        }
-
-        if schedule_retry_wake {
+        if outcome.schedule_retry_wake {
             self.schedule_banner_wake(WORKSPACE_SNAPSHOT_RETRY_COOLDOWN + Duration::from_millis(50));
-        } else if retry_immediately {
-            self.ensure_active_workspace_snapshot(false);
+        } else if outcome.retry_immediately {
+            if is_focused {
+                self.ensure_active_workspace_snapshot(false);
+            }
+            if self.is_master_new_work_active() && self.master_new_work_env_id() == env {
+                self.ensure_master_new_work_workspace_snapshot(false);
+            }
         }
     }
 
     pub fn poll_workspace_snapshot_refreshes(&mut self) -> bool {
-        if !matches!(self.connection, ConnectionState::Connected { ws_live: true, .. })
-            || self.bridge.is_none()
+        let mut refreshed = false;
+        if matches!(self.connection, ConnectionState::Connected { ws_live: true, .. })
+            && self.bridge.is_some()
+            && let Some((instance_id, cwd)) = self
+                .active_composer_provider()
+                .filter(|p| p.is_usable())
+                .and_then(|p| {
+                    self.active_composer_cwd()
+                        .map(|c| (p.instance_id.clone(), c.to_owned()))
+                })
         {
-            return false;
+            let due = self
+                .workspace_snapshot_refreshes
+                .get(&(instance_id.clone(), cwd.clone()))
+                .is_some_and(|entry| {
+                    !entry.in_flight
+                        && entry.snapshot_pending
+                        && entry
+                            .retry_not_before
+                            .is_some_and(|deadline| Instant::now() >= deadline)
+                });
+            if due {
+                self.ensure_workspace_snapshot(&instance_id, &cwd, false);
+                refreshed = true;
+            }
         }
-        let Some((instance_id, cwd)) = self
-            .active_composer_provider()
-            .filter(|p| p.is_usable())
-            .and_then(|p| {
-                self.active_composer_cwd()
-                    .map(|c| (p.instance_id.clone(), c.to_owned()))
-            })
-        else {
-            return false;
-        };
-        let due = self
-            .workspace_snapshot_refreshes
-            .get(&(instance_id.clone(), cwd.clone()))
-            .is_some_and(|entry| {
-                !entry.in_flight
-                    && entry.snapshot_pending
-                    && entry
-                        .retry_not_before
-                        .is_some_and(|deadline| Instant::now() >= deadline)
-            });
-        if due {
-            self.ensure_workspace_snapshot(&instance_id, &cwd, false);
-            return true;
+        if self.is_master_new_work_active()
+            && let Some(prov) = self.master_new_work_provider().filter(|p| p.is_usable())
+            && let Some(cwd) = self.master_new_work_cwd()
+        {
+            let env = self.master_new_work_env_id();
+            let instance_id = prov.instance_id.clone();
+            let is_focused = norm_env_id(&self.environment.environment_id) == env;
+            let refreshes = if is_focused {
+                Some(&self.workspace_snapshot_refreshes)
+            } else {
+                self.other_servers
+                    .get(&env)
+                    .filter(|o| o.reach == super::Reach::Live && o.bridge.is_some())
+                    .map(|o| &o.live.workspace_snapshot_refreshes)
+            };
+            let due = refreshes
+                .and_then(|map| map.get(&(instance_id.clone(), cwd.clone())))
+                .is_some_and(|entry| {
+                    !entry.in_flight
+                        && entry.snapshot_pending
+                        && entry
+                            .retry_not_before
+                            .is_some_and(|deadline| Instant::now() >= deadline)
+                });
+            if due {
+                self.ensure_workspace_snapshot_in_env(&env, &instance_id, &cwd, false);
+                refreshed = true;
+            }
         }
-        false
+        refreshed
     }
 
     /// True while the active composer's `(provider, cwd)` is scanning workspace skills/commands
@@ -483,18 +674,43 @@ impl AppState {
         let Some(cwd) = self.active_composer_cwd() else {
             return false;
         };
-        if prov
-            .workspace_snapshot_for_cwd(cwd)
-            .is_some_and(|s| !s.is_pending())
-        {
+        is_scanning_in(
+            &self.providers,
+            &self.workspace_snapshot_refreshes,
+            &prov.instance_id,
+            cwd,
+        )
+    }
+
+    /// True while the New Work popup's `(env, provider, cwd)` is scanning workspace skills/commands
+    /// and does not yet have a complete snapshot.
+    pub fn is_master_new_work_skills_scanning(&self) -> bool {
+        let env = self.master_new_work_env_id();
+        let Some(prov) = self.master_new_work_provider() else {
             return false;
+        };
+        let Some(cwd) = self.master_new_work_cwd() else {
+            return false;
+        };
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        if is_focused {
+            is_scanning_in(
+                &self.providers,
+                &self.workspace_snapshot_refreshes,
+                &prov.instance_id,
+                &cwd,
+            )
+        } else {
+            let Some(other) = self.other_servers.get(&env) else {
+                return false;
+            };
+            is_scanning_in(
+                &other.live.providers,
+                &other.live.workspace_snapshot_refreshes,
+                &prov.instance_id,
+                &cwd,
+            )
         }
-        self.workspace_snapshot_refreshes
-            .get(&(prov.instance_id.clone(), cwd.to_owned()))
-            .is_some_and(|entry| {
-                (entry.in_flight || entry.snapshot_pending)
-                    && entry.failed_attempts < WORKSPACE_SNAPSHOT_MAX_ATTEMPTS
-            })
     }
 }
 

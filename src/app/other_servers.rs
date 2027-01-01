@@ -1444,6 +1444,41 @@ impl AppState {
                 self.record_vcs_refs_for_env(id, cwd, refs);
                 return;
             }
+            ClientEvent::ProjectEntriesLoaded {
+                ref cwd,
+                directory_path: None,
+                ref entries,
+            } => {
+                self.record_new_work_file_entries_for_env(id, cwd, entries.clone());
+                return;
+            }
+            ClientEvent::ProjectIndexFailed { ref cwd } => {
+                self.handle_new_work_file_index_failed_for_env(id, cwd);
+                return;
+            }
+            ClientEvent::ProviderWorkspaceSnapshotRefreshed {
+                environment_id,
+                instance_id,
+                cwd,
+                fresh,
+                token,
+                snapshot,
+                failed,
+            } => {
+                self.handle_workspace_snapshot_refreshed_for_env(
+                    id,
+                    super::workspace_snapshots::WorkspaceSnapshotReply {
+                        environment_id,
+                        instance_id,
+                        cwd,
+                        fresh,
+                        token,
+                        snapshot: snapshot.map(|s| *s),
+                        failed,
+                    },
+                );
+                return;
+            }
             ClientEvent::ScratchProjectResolved {
                 ref request_id,
                 ref result,
@@ -1581,6 +1616,17 @@ impl AppState {
                 let cfg = *cfg;
                 if !cfg.providers.is_empty() {
                     server.live.providers = cfg.providers.into();
+                    let on_demand = server
+                        .live
+                        .environment
+                        .capabilities
+                        .provider_workspace_snapshots_on_demand
+                        == Some(true);
+                    super::workspace_snapshots::apply_fetched_workspace_snapshots_inner(
+                        &mut server.live.providers,
+                        &mut server.live.fetched_workspace_snapshots,
+                        on_demand,
+                    );
                 }
                 if !cfg.model_capability_profiles.is_empty() {
                     server.live.model_capability_profiles = cfg.model_capability_profiles.into();
@@ -1701,6 +1747,17 @@ impl AppState {
                     && !providers.is_empty()
                 {
                     server.live.providers = providers.into();
+                    let on_demand = server
+                        .live
+                        .environment
+                        .capabilities
+                        .provider_workspace_snapshots_on_demand
+                        == Some(true);
+                    super::workspace_snapshots::apply_fetched_workspace_snapshots_inner(
+                        &mut server.live.providers,
+                        &mut server.live.fetched_workspace_snapshots,
+                        on_demand,
+                    );
                 }
                 return;
             }
@@ -2950,6 +3007,16 @@ impl AppState {
             return;
         }
         if clear_prefetches {
+            if let Some(server) = self.other_servers.get_mut(id) {
+                super::workspace_snapshots::cancel_in_flight_workspace_snapshots_map(
+                    &mut server.live.workspace_snapshot_refreshes,
+                );
+            }
+            let norm_id = super::master_feed::norm_env_id(id);
+            self.master_feed
+                .new_work
+                .file_index_requested
+                .retain(|(e, _)| *e != norm_id);
             self.clear_master_prefetches_for_env(id);
             if let Some(msg) = error_banner_msg {
                 self.set_error_banner(msg);

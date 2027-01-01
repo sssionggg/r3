@@ -1873,6 +1873,10 @@ fn handle_master_new_work_popup_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
             s.master_feed.bump();
             return true;
         }
+        if s.master_new_work_menu_items().is_some() {
+            s.dismiss_master_new_work_menu();
+            return true;
+        }
         if s.speech_listening && s.dictating_master_new_work() {
             s.stop_dictation();
             return true;

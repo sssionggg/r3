@@ -6375,6 +6375,417 @@ fn hub_new_work_popup_draft_hero_controls_and_isolated_launch() {
 }
 
 #[test]
+fn hub_new_work_popup_supports_all_composer_tagging_triggers_across_envs() {
+    use super::harness::{command, shows_text};
+    use crate::protocol::{
+        EnvironmentCapabilities, ProjectEntry, ProjectEntryKind, ServerProvider,
+        ServerProviderModel, ServerProviderSkill, ServerProviderSlashCommand,
+        ServerProviderWorkspaceSnapshot, now_iso8601_utc,
+    };
+    use rune::{Key, KeyEvent};
+
+    let make_file = |path: &str| ProjectEntry {
+        path: path.to_owned(),
+        kind: ProjectEntryKind::File,
+        ignored: None,
+    };
+    let make_skill = |name: &str, desc: &str| ServerProviderSkill {
+        name: name.to_owned(),
+        description: Some(desc.to_owned()),
+        path: format!("/skills/{name}/SKILL.md"),
+        scope: Some("workspace".to_owned()),
+        enabled: true,
+        display_name: None,
+        short_description: None,
+        user_invocation_only: None,
+        user_invocable: Some(true),
+    };
+
+    let (mut state, rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.label = "Mac Studio".to_owned();
+    state.environment.capabilities = EnvironmentCapabilities {
+        provider_workspace_snapshots_on_demand: Some(true),
+        ..EnvironmentCapabilities::default()
+    };
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.projects = crate::tracked::TrackedVec::from(vec![
+        ProjectShell {
+            id: "proj-alpha".to_owned(),
+            title: "alpha-service".to_owned(),
+            workspace_root: "/work/alpha".to_owned(),
+            ..ProjectShell::default()
+        },
+        ProjectShell {
+            id: "proj-beta".to_owned(),
+            title: "beta-web".to_owned(),
+            workspace_root: "/work/beta".to_owned(),
+            ..ProjectShell::default()
+        },
+    ]);
+    // Active workspace on focused server is `proj-alpha` (`/work/alpha`), NOT `proj-beta`.
+    state.file_entries = vec![make_file("alpha_only.rs")];
+    state.file_entries_cwd = Some("/work/alpha".to_owned());
+    state.providers = crate::tracked::TrackedVec::from(vec![ServerProvider {
+        instance_id: "antigravity-default".to_owned(),
+        driver: "antigravity".to_owned(),
+        display_name: Some("Antigravity".to_owned()),
+        enabled: Some(true),
+        installed: Some(true),
+        status: Some("ready".to_owned()),
+        models: vec![ServerProviderModel {
+            slug: "gemini-4-neon".to_owned(),
+            name: "Gemini Neon".to_owned(),
+            ..ServerProviderModel::default()
+        }],
+        slash_commands: vec![ServerProviderSlashCommand {
+            name: "review".to_owned(),
+            description: Some("Review current changes".to_owned()),
+            ..ServerProviderSlashCommand::default()
+        }],
+        ..ServerProvider::default()
+    }]);
+    state.pull_requests.clear();
+    state.pull_requests.push(PullRequestEntry {
+        project_id: "proj-alpha".to_owned(),
+        repository: "acme/alpha-service".to_owned(),
+        number: 101,
+        title: "Alpha metrics".to_owned(),
+        state: "open".to_owned(),
+        url: "https://github.com/acme/alpha-service/pull/101".to_owned(),
+        ..PullRequestEntry::default()
+    });
+    state.pull_requests.push(PullRequestEntry {
+        project_id: "proj-beta".to_owned(),
+        repository: "acme/beta-web".to_owned(),
+        number: 3892,
+        title: "Refactor checkout flow".to_owned(),
+        state: "open".to_owned(),
+        url: "https://github.com/acme/beta-web/pull/3892".to_owned(),
+        ..PullRequestEntry::default()
+    });
+    state.prs_loaded_once = true;
+
+    // Register a live pooled remote server with on-demand snapshots, its own project, PRs, and files.
+    let (remote_bridge, rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Linux Box".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(remote_bridge);
+    remote.live.environment.environment_id = "env-remote".to_owned();
+    remote.live.environment.capabilities = EnvironmentCapabilities {
+        provider_workspace_snapshots_on_demand: Some(true),
+        ..EnvironmentCapabilities::default()
+    };
+    remote.projects = vec![ProjectShell {
+        id: "proj-rem".to_owned(),
+        title: "remote-api".to_owned(),
+        workspace_root: "/srv/remote-api".to_owned(),
+        ..ProjectShell::default()
+    }];
+    remote.live.providers = crate::tracked::TrackedVec::from(vec![ServerProvider {
+        instance_id: "antigravity-remote".to_owned(),
+        driver: "antigravity".to_owned(),
+        display_name: Some("Antigravity".to_owned()),
+        enabled: Some(true),
+        installed: Some(true),
+        status: Some("ready".to_owned()),
+        models: vec![ServerProviderModel {
+            slug: "gemini-4-neon".to_owned(),
+            name: "Gemini Neon".to_owned(),
+            ..ServerProviderModel::default()
+        }],
+        ..ServerProvider::default()
+    }]);
+    remote.live.pull_requests.push(PullRequestEntry {
+        project_id: "proj-rem".to_owned(),
+        repository: "acme/remote-api".to_owned(),
+        number: 77,
+        title: "Remote gRPC timeout fix".to_owned(),
+        state: "open".to_owned(),
+        url: "https://github.com/acme/remote-api/pull/77".to_owned(),
+        ..PullRequestEntry::default()
+    });
+    remote.live.prs_loaded_once = true;
+    state.other_servers.list_mut().push(remote);
+
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = mount_sized(state, 1280.0, 820.0);
+    rt.on_key = Some(crate::app::handle_key);
+    while rx_home.try_recv().is_ok() {}
+    while rx_remote.try_recv().is_ok() {}
+
+    // 1. Open popup and switch project to `proj-beta` (`/work/beta`).
+    command(&mut rt, 'n', false);
+    rt.update(|s, tx| {
+        s.set_master_new_work_project(Some("proj-beta".to_owned()));
+        s.apply_pending_layout_effects(tx);
+    });
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-popup").is_some());
+
+    // Capture on-demand workspace snapshot refresh for `(antigravity-default, /work/beta)`.
+    let mut beta_snap_token = None;
+    while let Ok(cmd) = rx_home.try_recv() {
+        if let ClientCommand::RefreshProviderWorkspaceSnapshot {
+            instance_id,
+            cwd,
+            token,
+            ..
+        } = cmd
+            && instance_id == "antigravity-default"
+            && cwd == "/work/beta"
+        {
+            beta_snap_token = Some(token);
+        }
+    }
+    let beta_token = beta_snap_token.expect("switching popup to proj-beta must request workspace snapshot");
+
+    // 2. `@` file mention on focused env for non-active project `/work/beta`.
+    for ch in ["S", "e", "e", " ", "@"] {
+        rt.key(KeyEvent::from(Key::Text(ch.to_owned())));
+        settle_frames(&mut rt, 1);
+    }
+    let list_reqs: Vec<String> = rx_home
+        .try_iter()
+        .filter_map(|cmd| match cmd {
+            ClientCommand::ListProjectEntries {
+                cwd,
+                directory_path: None,
+            } => Some(cwd),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        list_reqs,
+        vec!["/work/beta".to_owned()],
+        "typing @ in New Work popup must request file index for the popup's selected project"
+    );
+    assert!(rt.find("master-launch-command-popover").is_some());
+    assert!(shows_text(&rt, "Loading files…"));
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Deliver `/work/beta` entries (must NOT be dropped even though active workspace is `/work/alpha`).
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ProjectEntriesLoaded {
+            cwd: "/work/beta".to_owned(),
+            directory_path: None,
+            entries: vec![
+                make_file("README.md"),
+                make_file("src/checkout.rs"),
+                make_file("src/lib.rs"),
+            ],
+        });
+    });
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-cmd/path/src/checkout.rs").is_some());
+    assert!(rt.find("master-launch-cmd/path/alpha_only.rs").is_none());
+    // Down/Up moves the highlighted selection cleanly.
+    rt.key(KeyEvent::from(Key::Down));
+    settle_frames(&mut rt, 1);
+    assert_eq!(rt.state.master_feed.new_work.menu_index, 1);
+    rt.key(KeyEvent::from(Key::Up));
+    settle_frames(&mut rt, 1);
+    assert_eq!(rt.state.master_feed.new_work.menu_index, 0);
+
+    // First Escape dismisses the command menu without closing the popup; backspacing & retyping reopens it.
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.find("master-launch-command-popover").is_none());
+    rt.key(KeyEvent::from(Key::Backspace));
+    rt.key(KeyEvent::from(Key::Text("@".to_owned())));
+    rt.key(KeyEvent::from(Key::Text("c".to_owned())));
+    rt.key(KeyEvent::from(Key::Text("h".to_owned())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-cmd/path/src/checkout.rs").is_some());
+
+    // Enter accepts the highlighted file mention instead of launching the thread!
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.find("master-launch-command-popover").is_none());
+    assert_eq!(rt.state.master_feed.new_work.input.text, "See @src/checkout.rs ");
+
+    // 3. `#` PR tagging prioritizes `proj-beta`'s PR #3892 and inserts its URL on click.
+    rt.key(KeyEvent::from(Key::Text("#".to_owned())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-command-popover").is_some());
+    let (_, pr_items) = rt.state.master_new_work_menu_items().expect("# PR menu");
+    assert_eq!(pr_items[0].label, "#3892");
+    assert_eq!(pr_items[1].label, "#101");
+    rt.click("master-launch-cmd/pr/acme/beta-web/3892");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.new_work.input.text,
+        "See @src/checkout.rs https://github.com/acme/beta-web/pull/3892 "
+    );
+
+    // 4. `$` / `:` skills populated by on-demand workspace snapshot refresh.
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ProviderWorkspaceSnapshotRefreshed {
+            environment_id: "env-home".to_owned(),
+            instance_id: "antigravity-default".to_owned(),
+            cwd: "/work/beta".to_owned(),
+            fresh: false,
+            token: beta_token,
+                snapshot: Some(Box::new(ServerProviderWorkspaceSnapshot {
+                    cwd: "/work/beta".to_owned(),
+                    fallback_cwd: None,
+                    checked_at: now_iso8601_utc(),
+                    slash_commands: vec![ServerProviderSlashCommand {
+                        name: "review".to_owned(),
+                        description: Some("Review current changes".to_owned()),
+                        ..ServerProviderSlashCommand::default()
+                    }],
+                    slash_commands_pending: None,
+                    skills: vec![make_skill("beta-soak", "Run beta soak test")],
+                    models: None,
+                    models_pending: None,
+                })),
+            failed: false,
+        });
+    });
+    rt.key(KeyEvent::from(Key::Text("$".to_owned())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-cmd/skill/beta-soak").is_some());
+    rt.key(KeyEvent::from(Key::Tab));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.new_work.input.text,
+        "See @src/checkout.rs https://github.com/acme/beta-web/pull/3892 $beta-soak "
+    );
+
+    // 5. `/` commands at start of prompt: provider command + `/skill:beta-soak` + `/plan` builtin.
+    rt.update(|s, tx| {
+        s.master_feed.new_work.input = crate::composer_md::new_edit("");
+        s.master_feed.new_work.input.focused = true;
+        s.after_master_new_work_text_edit(tx);
+    });
+    rt.key(KeyEvent::from(Key::Text("/".to_owned())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-cmd/builtin/model").is_some());
+    assert!(rt.find("master-launch-cmd/prov-cmd/review").is_some());
+    assert!(rt.find("master-launch-cmd/skill/beta-soak").is_some());
+    assert!(rt.find("master-launch-cmd/builtin/plan").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Clicking `/plan` toggles Plan mode on the popup without launching a thread.
+    rt.click("master-launch-cmd/builtin/plan");
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert_eq!(rt.state.master_new_work_interaction_mode(), "plan");
+    assert!(rt.state.master_feed.new_work.input.text.is_empty());
+
+    // 6. Switch popup to remote pooled environment `env-remote` -> `@`, `#`, `$` all work remotely!
+    rt.update(|s, tx| {
+        s.set_master_new_work_env("env-remote");
+        s.apply_pending_layout_effects(tx);
+    });
+    settle_frames(&mut rt, 2);
+    let mut remote_snap_token = None;
+    while let Ok(cmd) = rx_remote.try_recv() {
+        if let ClientCommand::RefreshProviderWorkspaceSnapshot {
+            instance_id,
+            cwd,
+            token,
+            ..
+        } = cmd
+            && instance_id == "antigravity-remote"
+            && cwd == "/srv/remote-api"
+        {
+            remote_snap_token = Some(token);
+        }
+    }
+    let rem_token = remote_snap_token
+        .expect("switching popup to remote env must request remote workspace snapshot");
+
+    rt.key(KeyEvent::from(Key::Text("@".to_owned())));
+    settle_frames(&mut rt, 2);
+    let rem_list_reqs: Vec<String> = rx_remote
+        .try_iter()
+        .filter_map(|cmd| match cmd {
+            ClientCommand::ListProjectEntries {
+                cwd,
+                directory_path: None,
+            } => Some(cwd),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rem_list_reqs, vec!["/srv/remote-api".to_owned()]);
+    assert!(shows_text(&rt, "Loading files…"));
+
+    rt.update(|s, _| {
+        s.hear_other_server(
+            "env-remote",
+            ClientEvent::ProjectEntriesLoaded {
+                cwd: "/srv/remote-api".to_owned(),
+                directory_path: None,
+                entries: vec![make_file("api/handler.rs"), make_file("Cargo.toml")],
+            },
+        );
+        s.hear_other_server(
+            "env-remote",
+            ClientEvent::ProviderWorkspaceSnapshotRefreshed {
+                environment_id: "env-remote".to_owned(),
+                instance_id: "antigravity-remote".to_owned(),
+                cwd: "/srv/remote-api".to_owned(),
+                fresh: false,
+                token: rem_token,
+                snapshot: Some(Box::new(ServerProviderWorkspaceSnapshot {
+                    cwd: "/srv/remote-api".to_owned(),
+                    fallback_cwd: None,
+                    checked_at: now_iso8601_utc(),
+                    slash_commands: Vec::new(),
+                    slash_commands_pending: None,
+                    skills: vec![make_skill("remote-deploy", "Deploy remote API")],
+                    models: None,
+                    models_pending: None,
+                })),
+                failed: false,
+            },
+        );
+    });
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-cmd/path/api/handler.rs").is_some());
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 2);
+
+    rt.key(KeyEvent::from(Key::Text("#".to_owned())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-cmd/pr/acme/remote-api/77").is_some());
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 2);
+
+    rt.key(KeyEvent::from(Key::Text("$".to_owned())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-cmd/skill/remote-deploy").is_some());
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 2);
+
+    assert_eq!(
+        rt.state.master_feed.new_work.input.text,
+        "@api/handler.rs https://github.com/acme/remote-api/pull/77 $remote-deploy "
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Final Enter launches on `env-remote` with all accepted tags intact.
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 3);
+    assert!(rt.find("master-launch-popup").is_none());
+    let mut remote_launch = None;
+    while let Ok(cmd) = rx_remote.try_recv() {
+        if let ClientCommand::LaunchThread(req) = cmd {
+            remote_launch = Some(*req);
+        }
+    }
+    let req = remote_launch.expect("final Enter must launch remote thread");
+    assert_eq!(
+        req.initial_prompt.as_deref(),
+        Some("@api/handler.rs https://github.com/acme/remote-api/pull/77 $remote-deploy")
+    );
+}
+
+#[test]
 fn hub_new_work_remembers_last_project_per_env_and_skips_scratch() {
     use super::harness::command;
     use rune::{Key, KeyEvent};

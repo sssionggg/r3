@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::attention::{AttentionItem, AttentionKind};
+use super::types::{
+    ComposerMenuAction, ComposerMenuItem, ComposerTrigger, ComposerTriggerKind,
+};
 use super::work_news::{EnvThreadKey, Why};
 use super::{
     ActiveModal, AppState, ComposerAttachment, ComposerAttachmentStatus, Reach, WorkspaceTab,
@@ -24,8 +27,9 @@ use crate::hub_events::{
     default_inbox_dir, find_hub_event_blocks, mentions_hub_event, source_of, validate_http_url,
 };
 use crate::protocol::{
-    ChatAttachmentSummary, ModelSelection, ProjectShell, PullRequestEntry, ThreadShell,
-    TimelineItem, VcsRef, is_runtime_request_pending, parse_iso8601_utc_ms, single_line_title,
+    ChatAttachmentSummary, ModelSelection, ProjectEntry, ProjectShell, PullRequestEntry,
+    ServerProvider, ThreadShell, TimelineItem, VcsRef, is_runtime_request_pending,
+    parse_iso8601_utc_ms, single_line_title,
 };
 use crate::storage::{app_file_path, load_json_from, write_private_atomic};
 use crate::tracked::TrackedVec;
@@ -577,6 +581,11 @@ pub struct MasterNewWorkPopupState {
     pub env_menu_open: bool,
     pub pending_scratch_req: Option<(String, String)>,
     pub vcs_refs: HashMap<(String, String), Vec<VcsRef>>,
+    pub menu_index: usize,
+    pub menu_dismissed_text: Option<String>,
+    pub picked_command: Option<(String, bool)>,
+    pub file_entries: HashMap<(String, String), Vec<ProjectEntry>>,
+    pub file_index_requested: HashSet<(String, String)>,
 }
 
 impl Default for MasterNewWorkPopupState {
@@ -592,6 +601,11 @@ impl Default for MasterNewWorkPopupState {
             env_menu_open: false,
             pending_scratch_req: None,
             vcs_refs: HashMap::new(),
+            menu_index: 0,
+            menu_dismissed_text: None,
+            picked_command: None,
+            file_entries: HashMap::new(),
+            file_index_requested: HashSet::new(),
         }
     }
 }
@@ -607,6 +621,12 @@ impl MasterNewWorkPopupState {
 
     pub fn has_open_submenu(&self) -> bool {
         self.project_menu_open || self.base_menu_open || self.env_menu_open
+    }
+
+    pub fn reset_menu_state(&mut self) {
+        self.menu_index = 0;
+        self.menu_dismissed_text = None;
+        self.picked_command = None;
     }
 }
 
@@ -6980,9 +7000,17 @@ impl AppState {
         };
         self.master_feed.composer_mode = MasterComposerMode::NewWork(draft);
         self.master_feed.new_work.input.focused = true;
+        self.master_feed.new_work.reset_menu_state();
         self.resume_workspace_focus();
         self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
         self.ensure_master_new_work_vcs_refs();
+        self.ensure_master_new_work_workspace_snapshot(false);
+        if self
+            .detect_master_new_work_trigger()
+            .is_some_and(|t| t.kind == ComposerTriggerKind::Path)
+        {
+            self.ensure_master_new_work_file_index();
+        }
         self.master_feed.bump();
     }
 
@@ -7580,8 +7608,16 @@ impl AppState {
             d.model_selection = Some(next_model);
         }
         self.master_feed.new_work.pending_scratch_req = None;
+        self.master_feed.new_work.reset_menu_state();
         self.reupload_master_new_work_attachments_to_env(&target);
         self.ensure_master_new_work_vcs_refs();
+        self.ensure_master_new_work_workspace_snapshot(false);
+        if self
+            .detect_master_new_work_trigger()
+            .is_some_and(|t| t.kind == ComposerTriggerKind::Path)
+        {
+            self.ensure_master_new_work_file_index();
+        }
         self.request_focus_master_new_work_input();
         self.master_feed.bump();
     }
@@ -7747,6 +7783,14 @@ impl AppState {
                 self.ensure_master_new_work_vcs_refs();
             }
         }
+        self.master_feed.new_work.reset_menu_state();
+        self.ensure_master_new_work_workspace_snapshot(false);
+        if self
+            .detect_master_new_work_trigger()
+            .is_some_and(|t| t.kind == ComposerTriggerKind::Path)
+        {
+            self.ensure_master_new_work_file_index();
+        }
         self.request_focus_master_new_work_input();
         self.master_feed.bump();
     }
@@ -7879,6 +7923,526 @@ impl AppState {
         self.master_feed.bump();
     }
 
+    pub fn master_new_work_cwd(&self) -> Option<String> {
+        if let Some(proj) = self.master_new_work_project() {
+            let root = proj.workspace_root.trim();
+            if !root.is_empty() {
+                return Some(root.to_owned());
+            }
+        }
+        if self.master_new_work_is_no_project() {
+            let env = self.master_new_work_env_id();
+            if let Some(root) = self.scratch_workspace_root_in_env(&env) {
+                let root = root.trim();
+                if !root.is_empty() {
+                    return Some(root.to_owned());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn master_new_work_provider(&self) -> Option<&ServerProvider> {
+        let env = self.master_new_work_env_id();
+        let sel = self.master_new_work_model_selection();
+        let providers = self.providers_for_env(&env);
+        let label = sel.provider_label();
+        providers
+            .iter()
+            .find(|p| p.instance_id == label)
+            .or_else(|| providers.iter().find(|p| p.driver == label))
+            .or_else(|| providers.iter().find(|p| p.is_usable()))
+    }
+
+    pub fn master_new_work_file_entries(&self) -> Option<&[ProjectEntry]> {
+        let env = self.master_new_work_env_id();
+        let cwd = self.master_new_work_cwd()?;
+        if let Some(cached) = self.master_feed.new_work.file_entries.get(&(env.clone(), cwd.clone()))
+        {
+            return Some(cached.as_slice());
+        }
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        if is_focused
+            && (self.bridge.is_none() || self.file_entries_cwd.as_deref() == Some(cwd.as_str()))
+        {
+            return Some(self.file_entries.as_slice());
+        }
+        None
+    }
+
+    pub fn has_master_new_work_file_index(&self) -> bool {
+        self.master_new_work_file_entries().is_some()
+    }
+
+    pub fn is_master_new_work_file_index_loading(&self) -> bool {
+        let env = self.master_new_work_env_id();
+        let Some(cwd) = self.master_new_work_cwd() else {
+            return false;
+        };
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        self.master_feed
+            .new_work
+            .file_index_requested
+            .contains(&(env, cwd.clone()))
+            || (is_focused && self.file_index_requested.as_deref() == Some(cwd.as_str()))
+    }
+
+    pub fn ensure_master_new_work_file_index(&mut self) {
+        if self.has_master_new_work_file_index() || self.is_master_new_work_file_index_loading() {
+            return;
+        }
+        let env = self.master_new_work_env_id();
+        let Some(cwd) = self.master_new_work_cwd() else {
+            return;
+        };
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        let live = if is_focused {
+            self.connection.is_live() && self.bridge.is_some()
+        } else {
+            self.other_servers
+                .get(&env)
+                .is_some_and(|o| o.reach == Reach::Live && o.bridge.is_some())
+        };
+        if !live {
+            return;
+        }
+        if self.send_to_env(
+            &env,
+            ClientCommand::ListProjectEntries {
+                cwd: cwd.clone(),
+                directory_path: None,
+            },
+        ) {
+            self.master_feed
+                .new_work
+                .file_index_requested
+                .insert((env, cwd));
+            self.master_feed.bump();
+        }
+    }
+
+    pub fn record_new_work_file_entries_for_env(
+        &mut self,
+        env_id: &str,
+        cwd: &str,
+        entries: Vec<ProjectEntry>,
+    ) {
+        let env = norm_env_id(env_id);
+        let cwd_clean = cwd.trim();
+        if cwd_clean.is_empty() {
+            return;
+        }
+        let key = (env.clone(), cwd_clean.to_owned());
+        let was_requested = self.master_feed.new_work.file_index_requested.remove(&key);
+        let is_active_target = self.is_master_new_work_active()
+            && self.master_new_work_env_id() == env
+            && self.master_new_work_cwd().as_deref() == Some(cwd_clean);
+        if !was_requested && !is_active_target {
+            return;
+        }
+        const MAX_NEW_WORK_FILE_INDEX_CACHES: usize = 8;
+        if self.master_feed.new_work.file_entries.len() >= MAX_NEW_WORK_FILE_INDEX_CACHES
+            && !self.master_feed.new_work.file_entries.contains_key(&key)
+        {
+            self.master_feed.new_work.file_entries.clear();
+        }
+        self.master_feed.new_work.file_entries.insert(key, entries);
+        self.master_feed.bump();
+    }
+
+    pub fn handle_new_work_file_index_failed_for_env(&mut self, env_id: &str, cwd: &str) {
+        let key = (norm_env_id(env_id), cwd.trim().to_owned());
+        if self.master_feed.new_work.file_index_requested.remove(&key)
+            && self.is_master_new_work_active()
+        {
+            self.master_feed.bump();
+        }
+    }
+
+    /// Detects an active composer trigger token (`/`, `$`, `:`, `#`, `@`) at the current caret
+    /// position in the New Work popup composer.
+    pub fn detect_master_new_work_trigger(&self) -> Option<ComposerTrigger> {
+        super::composer_state::detect_trigger_in_edit(
+            &self.master_feed.new_work.input,
+            self.master_feed.new_work.menu_dismissed_text.as_deref(),
+        )
+    }
+
+    pub fn dismiss_master_new_work_menu(&mut self) {
+        self.master_feed.new_work.menu_dismissed_text =
+            Some(self.master_feed.new_work.input.text.clone());
+        self.master_feed.bump();
+    }
+
+    pub fn after_master_new_work_text_edit(&mut self, tx: &mut rune::Tx) {
+        if self.master_feed.new_work.menu_dismissed_text.as_deref()
+            != Some(self.master_feed.new_work.input.text.as_str())
+        {
+            self.master_feed.new_work.menu_dismissed_text = None;
+        }
+        self.master_feed.new_work.menu_index = 0;
+        self.ensure_master_new_work_workspace_snapshot(false);
+        if let Some(trigger) = self.detect_master_new_work_trigger() {
+            tx.scroll_to_y(super::MASTER_NEW_WORK_COMMAND_LIST_KEY, 0.0);
+            match trigger.kind {
+                ComposerTriggerKind::Path => {
+                    self.ensure_master_new_work_file_index();
+                }
+                ComposerTriggerKind::PullRequest => {
+                    let env = self.master_new_work_env_id();
+                    let is_focused = norm_env_id(&self.environment.environment_id) == env;
+                    let prs_loaded = if is_focused {
+                        self.prs_loaded_once
+                    } else {
+                        self.other_servers
+                            .get(&env)
+                            .is_some_and(|o| o.live.prs_loaded_once)
+                    };
+                    if !prs_loaded {
+                        self.refresh_open_pull_requests_for_env(Some(&env));
+                    }
+                }
+                ComposerTriggerKind::SlashCommand | ComposerTriggerKind::Skill => {}
+            }
+        }
+        self.master_feed.bump();
+    }
+
+    pub fn master_new_work_menu_items(&self) -> Option<(ComposerTrigger, Vec<ComposerMenuItem>)> {
+        let trigger = self.detect_master_new_work_trigger()?;
+        let q = trigger.query.trim().to_ascii_lowercase();
+        let env = self.master_new_work_env_id();
+        let active_provider = self.master_new_work_provider();
+        let active_cwd = self.master_new_work_cwd().unwrap_or_default();
+
+        let mut items: Vec<ComposerMenuItem> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        match trigger.kind {
+            ComposerTriggerKind::SlashCommand => {
+                let core_builtins: &[(&str, &str)] =
+                    &[("model", "Switch response model for this thread")];
+                for &(name, desc) in core_builtins {
+                    if q.is_empty()
+                        || name.contains(&q)
+                        || desc.to_ascii_lowercase().contains(&q)
+                    {
+                        items.push(ComposerMenuItem {
+                            id: format!("builtin/{name}"),
+                            label: format!("/{name}"),
+                            description: desc.to_owned(),
+                            badge: None,
+                            action: ComposerMenuAction::Builtin(name.to_owned()),
+                        });
+                    }
+                }
+
+                if let Some(prov) = active_provider {
+                    let prov_label = prov.label().to_owned();
+                    for cmd in prov.slash_commands_for_cwd(&active_cwd) {
+                        let clean = cmd.name.trim().trim_start_matches('/');
+                        if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        let desc = cmd
+                            .description
+                            .clone()
+                            .filter(|d| !d.trim().is_empty())
+                            .or_else(|| {
+                                cmd.input
+                                    .as_ref()
+                                    .filter(|i| !i.hint.trim().is_empty())
+                                    .map(|i| format!("Args: {}", i.hint))
+                            })
+                            .unwrap_or_else(|| format!("Run /{clean}"));
+                        if q.is_empty()
+                            || clean.to_ascii_lowercase().contains(&q)
+                            || desc.to_ascii_lowercase().contains(&q)
+                        {
+                            items.push(ComposerMenuItem {
+                                id: format!("prov-cmd/{clean}"),
+                                label: format!("/{clean}"),
+                                description: desc,
+                                badge: Some(prov_label.clone()),
+                                action: ComposerMenuAction::InsertText(format!("/{clean} ")),
+                            });
+                        }
+                    }
+
+                    super::composer_state::push_matching_skill_items(
+                        prov.skills_for_cwd(&active_cwd),
+                        &q,
+                        true,
+                        &mut seen,
+                        &mut items,
+                    );
+                }
+
+                let app_shortcuts: &[(&str, &str)] = &[
+                    ("plan", "Switch new thread to Plan mode"),
+                    ("build", "Switch new thread to Build mode"),
+                ];
+                for &(name, desc) in app_shortcuts {
+                    if !seen.insert(name.to_owned()) {
+                        continue;
+                    }
+                    if q.is_empty()
+                        || name.contains(&q)
+                        || desc.to_ascii_lowercase().contains(&q)
+                    {
+                        items.push(ComposerMenuItem {
+                            id: format!("builtin/{name}"),
+                            label: format!("/{name}"),
+                            description: desc.to_owned(),
+                            badge: Some("App".to_owned()),
+                            action: ComposerMenuAction::Builtin(name.to_owned()),
+                        });
+                    }
+                }
+            }
+            ComposerTriggerKind::Skill => {
+                if let Some(prov) = active_provider {
+                    super::composer_state::push_matching_skill_items(
+                        prov.skills_for_cwd(&active_cwd),
+                        &q,
+                        false,
+                        &mut seen,
+                        &mut items,
+                    );
+                } else {
+                    for prov in self.providers_for_env(&env) {
+                        super::composer_state::push_matching_skill_items(
+                            prov.skills_for_cwd(&active_cwd),
+                            &q,
+                            false,
+                            &mut seen,
+                            &mut items,
+                        );
+                    }
+                }
+            }
+            ComposerTriggerKind::PullRequest => {
+                let is_focused = norm_env_id(&self.environment.environment_id) == env;
+                let selected_pid = self.master_new_work_project().map(|p| p.id);
+                let prs: &[PullRequestEntry] = if is_focused {
+                    self.pull_requests.as_slice()
+                } else {
+                    self.other_servers
+                        .get(&env)
+                        .map(|o| o.live.pull_requests.as_slice())
+                        .unwrap_or(&[])
+                };
+                let threads: &[ThreadShell] = if is_focused {
+                    self.threads.as_slice()
+                } else {
+                    self.other_servers
+                        .get(&env)
+                        .map(|o| o.threads.as_slice())
+                        .unwrap_or(&[])
+                };
+
+                let push_entry = |entry: &PullRequestEntry,
+                                  seen: &mut HashSet<String>,
+                                  items: &mut Vec<ComposerMenuItem>| {
+                    let key = format!("{}#{}", entry.repository, entry.number);
+                    if !seen.insert(key) {
+                        return;
+                    }
+                    let num_str = entry.number.to_string();
+                    if q.is_empty()
+                        || num_str.contains(&q)
+                        || entry.title.to_ascii_lowercase().contains(&q)
+                    {
+                        let resolved = crate::ui::prs_issues_view::make_resolved_pr_link(entry);
+                        let id = if entry.repository.is_empty() {
+                            format!("pr/{}", entry.number)
+                        } else {
+                            format!("pr/{}/{}", entry.repository, entry.number)
+                        };
+                        items.push(ComposerMenuItem {
+                            id,
+                            label: format!("#{}", entry.number),
+                            description: entry.title.clone(),
+                            badge: Some(entry.state.clone()),
+                            action: ComposerMenuAction::InsertPr(Box::new(resolved)),
+                        });
+                    }
+                };
+
+                if let Some(pid) = selected_pid.as_deref() {
+                    for entry in prs.iter().filter(|e| e.project_id == pid) {
+                        push_entry(entry, &mut seen, &mut items);
+                    }
+                    for thr in threads.iter().filter(|t| t.project_id == pid) {
+                        for pr in thr.active_pull_requests() {
+                            let key = format!("{}#{}", pr.repository, pr.number);
+                            if !seen.insert(key) {
+                                continue;
+                            }
+                            let title = pr
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| format!("Pull Request #{}", pr.number));
+                            let num_str = pr.number.to_string();
+                            if q.is_empty()
+                                || num_str.contains(&q)
+                                || title.to_ascii_lowercase().contains(&q)
+                            {
+                                let id = if pr.repository.is_empty() {
+                                    format!("pr/{}", pr.number)
+                                } else {
+                                    format!("pr/{}/{}", pr.repository, pr.number)
+                                };
+                                items.push(ComposerMenuItem {
+                                    id,
+                                    label: format!("#{}", pr.number),
+                                    description: title,
+                                    badge: pr.state.clone(),
+                                    action: ComposerMenuAction::InsertPr(Box::new(pr)),
+                                });
+                            }
+                        }
+                    }
+                }
+                for entry in prs {
+                    push_entry(entry, &mut seen, &mut items);
+                }
+            }
+            ComposerTriggerKind::Path => {
+                let entries: &[ProjectEntry] = self.master_new_work_file_entries().unwrap_or(&[]);
+                for entry in super::composer_state::matching_paths(entries, &q) {
+                    items.push(ComposerMenuItem {
+                        id: format!("path/{}", entry.path),
+                        label: format!("@{}", entry.path),
+                        description: if entry.kind == "directory" {
+                            "Folder".to_owned()
+                        } else {
+                            "File".to_owned()
+                        },
+                        badge: None,
+                        action: ComposerMenuAction::InsertText(format!("@{} ", entry.path)),
+                    });
+                }
+            }
+        }
+
+        if !q.is_empty() && trigger.kind != ComposerTriggerKind::Path {
+            let match_rank = |item: &ComposerMenuItem| -> u8 {
+                let lbl = item.label.to_ascii_lowercase();
+                let bare = lbl.trim_start_matches(['/', '$', ':', '#', '@']);
+                if bare == q {
+                    0
+                } else if bare.starts_with(&q) {
+                    1
+                } else if bare.contains(&q) {
+                    2
+                } else {
+                    3
+                }
+            };
+            items.sort_by_key(|it| match_rank(it));
+        }
+
+        if items.len() > 48 {
+            items.truncate(48);
+        }
+        Some((trigger, items))
+    }
+
+    fn master_new_work_provider_offers_command(&self, name: &str) -> bool {
+        let Some(provider) = self.master_new_work_provider() else {
+            return false;
+        };
+        let cwd = self.master_new_work_cwd().unwrap_or_default();
+        provider
+            .slash_commands_for_cwd(&cwd)
+            .iter()
+            .any(|c| c.name.trim().trim_start_matches('/').eq_ignore_ascii_case(name))
+    }
+
+    fn is_master_new_work_app_command(&self, name: &str) -> bool {
+        if name == "model" {
+            return true;
+        }
+        match &self.master_feed.new_work.picked_command {
+            Some((picked, from_app)) if picked == name => *from_app,
+            _ => !self.master_new_work_provider_offers_command(name),
+        }
+    }
+
+    fn execute_master_new_work_builtin(&mut self, name: &str, tx: &mut rune::Tx) -> bool {
+        match name {
+            "model" => {
+                self.toggle_master_new_work_model_picker();
+                self.apply_pending_layout_effects(tx);
+                self.master_feed.bump();
+                return true;
+            }
+            "plan" => {
+                self.set_thread_interaction_mode(super::MASTER_NEW_WORK_MODEL_TARGET, "plan");
+            }
+            "build" => {
+                self.set_thread_interaction_mode(super::MASTER_NEW_WORK_MODEL_TARGET, "default");
+            }
+            _ => return false,
+        }
+        self.master_feed.new_work.reset_menu_state();
+        self.request_focus_master_new_work_input();
+        self.apply_pending_layout_effects(tx);
+        self.master_feed.bump();
+        true
+    }
+
+    fn replace_master_new_work_trigger(&mut self, trigger: &ComposerTrigger, replacement: &str) {
+        self.master_feed
+            .new_work
+            .input
+            .set_selection(trigger.range_start, trigger.range_end);
+        self.master_feed.new_work.input.insert(replacement);
+        self.master_feed.new_work.input.focused = true;
+        self.master_feed.new_work.menu_index = 0;
+        self.master_feed.new_work.menu_dismissed_text = None;
+    }
+
+    pub fn master_new_work_menu_accept(&mut self, idx: usize, tx: &mut rune::Tx) -> bool {
+        let Some((trigger, items)) = self.master_new_work_menu_items() else {
+            return false;
+        };
+        if items.is_empty() {
+            return false;
+        }
+        let item = &items[idx.min(items.len() - 1)];
+        match &item.action {
+            ComposerMenuAction::Builtin(name) => {
+                let name = name.clone();
+                self.replace_master_new_work_trigger(&trigger, "");
+                self.execute_master_new_work_builtin(&name, tx)
+            }
+            ComposerMenuAction::InsertText(replacement) => {
+                if trigger.kind == ComposerTriggerKind::SlashCommand {
+                    let name = replacement.trim().trim_start_matches('/').to_ascii_lowercase();
+                    self.master_feed.new_work.picked_command =
+                        Some((name, item.id.starts_with("builtin/")));
+                }
+                self.replace_master_new_work_trigger(&trigger, replacement);
+                tx.focus(super::MASTER_NEW_WORK_INPUT_KEY, false);
+                self.master_feed.bump();
+                true
+            }
+            ComposerMenuAction::InsertPr(pr) => {
+                let replacement = if !pr.url.is_empty() {
+                    format!("{} ", pr.url)
+                } else {
+                    format!("#{} ", pr.number)
+                };
+                self.replace_master_new_work_trigger(&trigger, &replacement);
+                tx.focus(super::MASTER_NEW_WORK_INPUT_KEY, false);
+                self.master_feed.bump();
+                true
+            }
+        }
+    }
+
     pub fn toggle_master_new_work_model_picker(&mut self) {
         self.master_feed.new_work.close_submenus();
         self.toggle_side_chat_model_picker(super::MASTER_NEW_WORK_MODEL_TARGET);
@@ -7963,6 +8527,19 @@ impl AppState {
         let prompt = crate::composer_md::to_markdown(&self.master_feed.new_work.input)
             .trim()
             .to_owned();
+        if let Some(cmd) = prompt.strip_prefix('/').map(str::to_ascii_lowercase)
+            && !cmd.contains(char::is_whitespace)
+            && self.is_master_new_work_app_command(&cmd)
+        {
+            let typed = std::mem::replace(
+                &mut self.master_feed.new_work.input,
+                crate::composer_md::new_edit(""),
+            );
+            if self.execute_master_new_work_builtin(&cmd, tx) {
+                return false;
+            }
+            self.master_feed.new_work.input = typed;
+        }
         let ready_attachments: Vec<ChatAttachmentSummary> = self
             .master_feed
             .new_work
@@ -7988,6 +8565,9 @@ impl AppState {
             self.master_feed.new_work.input = crate::composer_md::new_edit("");
             self.master_feed.new_work.input.focused = false;
             self.master_feed.new_work.close_submenus();
+            self.master_feed.new_work.reset_menu_state();
+            self.master_feed.new_work.file_entries.clear();
+            self.master_feed.new_work.file_index_requested.clear();
             self.master_feed.new_work.pending_scratch_req = None;
             if self.is_master_new_work_model_picker_open() {
                 self.side_chat_model_picker_thread = None;
@@ -8427,6 +9007,9 @@ impl AppState {
                     self.stop_dictation();
                 }
                 self.master_feed.new_work.close_submenus();
+                self.master_feed.new_work.reset_menu_state();
+                self.master_feed.new_work.file_entries.clear();
+                self.master_feed.new_work.file_index_requested.clear();
                 self.master_feed.new_work.input.focused = false;
                 self.master_feed.new_work.drop_hover = false;
                 self.master_feed.new_work.pending_scratch_req = None;

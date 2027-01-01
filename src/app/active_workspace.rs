@@ -308,6 +308,11 @@ impl AppState {
     /// The socket closed, so whatever it carried has no answer coming.
     pub(super) fn forget_requests_in_flight(&mut self) {
         self.file_index_requested = None;
+        let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
+        self.master_feed
+            .new_work
+            .file_index_requested
+            .retain(|(e, _)| *e != focused_env);
         self.file_names = FileNameSearch::default();
         self.browser.forget_opening();
         if matches!(self.diff_load, DiffLoad::Loading { .. }) {
