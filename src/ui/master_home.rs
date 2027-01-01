@@ -136,6 +136,8 @@ enum MasterVirtualRow {
         is_open: bool,
         /// Render as a single compact line (plain read rows when 1-line read mode is enabled).
         compact: bool,
+        /// Whether its folded custom-event sub-row(s) are currently visible.
+        show_folds: bool,
     },
     CustomEventRow {
         row: HqCustomEventRow,
@@ -442,6 +444,20 @@ fn is_peeked_thread_row(s: &AppState, row_data: &HqThreadRow) -> bool {
         && row_data.folded[1..]
             .iter()
             .any(|ev| is_peeked_custom_event(s, ev))
+}
+
+/// Whether `row_data` backs an open Hub sheet (directly, via a stacked sheet beneath a PR/detail
+/// layer, or via one of its folded custom events), so `Hide read` keeps it visible while open.
+fn is_sheet_pinned_thread_row(s: &AppState, row_data: &HqThreadRow) -> bool {
+    is_peeked_thread_row(s, row_data)
+        || row_data
+            .folded
+            .iter()
+            .any(|ev| is_peeked_custom_event(s, ev))
+        || s.master_feed
+            .sheet_stack
+            .iter()
+            .any(|layer| layer.matches_thread(&row_data.env_id, &row_data.thread_id))
 }
 
 fn format_age_bucket(happened_ms: i64, now_sec: i64) -> String {
@@ -1252,14 +1268,14 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                     continue;
                 }
             }
-            if hide_read && is_clearable_read_thread(row) {
+            if hide_read && is_clearable_read_thread(row) && !is_sheet_pinned_thread_row(s, row) {
                 hidden_read_count += 1;
                 continue;
             }
             items.push(BandRowItem::Thread(row));
         }
         for ev in band.custom_events.iter().filter(|ev| shows_event_for(&from, ev)) {
-            if hide_read && ev.level == HqRowLevel::Read {
+            if hide_read && ev.level == HqRowLevel::Read && !is_peeked_custom_event(s, ev) {
                 hidden_read_count += 1;
                 continue;
             }
@@ -1374,13 +1390,24 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                     for (idx, item) in items.into_iter().enumerate() {
                         let is_last = idx + 1 == len;
                         match item {
-                            BandRowItem::Thread(r) => rows.push(MasterVirtualRow::ThreadRow {
-                                row: r.clone(),
-                                hide_repo: true,
-                                is_last_in_group: is_last,
-                                is_open: is_open(r),
-                                compact: compact_read && is_clearable_read_thread(r),
-                            }),
+                            BandRowItem::Thread(r) => {
+                                let open = is_open(r);
+                                let compact = compact_read && is_clearable_read_thread(r);
+                                let show_folds = !compact
+                                    || open
+                                    || r.folded.iter().any(|ev| ev.level == HqRowLevel::Unread)
+                                    || r.folded
+                                        .first()
+                                        .is_some_and(|ev| is_peeked_custom_event(s, ev));
+                                rows.push(MasterVirtualRow::ThreadRow {
+                                    row: r.clone(),
+                                    hide_repo: true,
+                                    is_last_in_group: is_last,
+                                    is_open: open,
+                                    compact,
+                                    show_folds,
+                                })
+                            }
                             BandRowItem::Custom(c) => {
                                 rows.push(MasterVirtualRow::CustomEventRow {
                                     row: c.clone(),
@@ -1399,13 +1426,24 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
             for (idx, item) in plain_items.into_iter().enumerate() {
                 let is_last = idx + 1 == len;
                 match item {
-                    BandRowItem::Thread(r) => rows.push(MasterVirtualRow::ThreadRow {
-                        row: r.clone(),
-                        hide_repo: false,
-                        is_last_in_group: is_last,
-                        is_open: is_open(r),
-                        compact: compact_read && is_clearable_read_thread(r),
-                    }),
+                    BandRowItem::Thread(r) => {
+                        let open = is_open(r);
+                        let compact = compact_read && is_clearable_read_thread(r);
+                        let show_folds = !compact
+                            || open
+                            || r.folded.iter().any(|ev| ev.level == HqRowLevel::Unread)
+                            || r.folded
+                                .first()
+                                .is_some_and(|ev| is_peeked_custom_event(s, ev));
+                        rows.push(MasterVirtualRow::ThreadRow {
+                            row: r.clone(),
+                            hide_repo: false,
+                            is_last_in_group: is_last,
+                            is_open: open,
+                            compact,
+                            show_folds,
+                        })
+                    }
                     BandRowItem::Custom(c) => rows.push(MasterVirtualRow::CustomEventRow {
                         row: c.clone(),
                         hide_repo: false,
@@ -1564,11 +1602,12 @@ fn render_batch_card(
         let peeked = is_peeked_thread(s, env_id, tid);
         let p_env = env_id.to_owned();
         let p_tid = tid.clone();
+        let p_member_key = format!("master-batch-member/{band_id}/{env_id}/{tid}");
         let ctx_env = env_id.to_owned();
         let ctx_tid = tid.clone();
         member_rows = member_rows.child(
             row()
-                .key(format!("master-batch-member/{band_id}/{env_id}/{tid}"))
+                .key(p_member_key.clone())
                 .role("button")
                 .a11y_selected(peeked)
                 .label(format!("Peek {title}"))
@@ -1591,6 +1630,7 @@ fn render_batch_card(
                 })
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.master_peek_thread(p_env.clone(), p_tid.clone());
+                    s.pending_scroll_into_view.push(p_member_key.clone());
                     s.focus_active_master_composer_in_window(tx);
                 })
                 .on_secondary_press(move |s: &mut AppState, p, tx| {
@@ -2142,6 +2182,7 @@ fn render_receipt_drawer(
         if linked_thread {
             let p_env = item.env_id.clone();
             let p_tid = item.thread_id.clone();
+            let p_key = format!("master-receipt-peek/{band_id}/{}", item.entry_id);
             left_hit = left_hit
                 .role("button")
                 .tab_stop(k)
@@ -2150,6 +2191,7 @@ fn render_receipt_drawer(
                 .hover_fill(hover_bg)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.master_peek_thread(p_env.clone(), p_tid.clone());
+                    s.pending_scroll_into_view.push(p_key.clone());
                     s.focus_active_master_composer_in_window(tx);
                 });
         } else if let Some((repo, num)) = &item.merged_pr {
@@ -2504,6 +2546,7 @@ fn render_thread_row(
     hide_repo: bool,
     is_last_in_group: bool,
     compact: bool,
+    show_folds: bool,
     feed_w: f32,
     k: &Kit,
 ) -> El {
@@ -3059,14 +3102,6 @@ fn render_thread_row(
             .children(line2_dock)
             .children(cta)
     });
-    let show_folds = !compact
-        || s.master_feed
-            .expanded_folds
-            .contains(&(row_data.env_id.clone(), row_data.thread_id.clone()))
-        || row_data
-            .folded
-            .iter()
-            .any(|ev| ev.level == HqRowLevel::Unread);
     let folds = if show_folds {
         render_folded_events(s, row_data, k)
     } else {
@@ -3197,6 +3232,7 @@ fn render_folded_events(s: &AppState, row_data: &HqThreadRow, k: &Kit) -> Option
             })
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.master_peek_custom_event(&id);
+                s.pending_scroll_into_view.push(format!("hub-folded/{id}"));
                 s.focus_active_master_composer_in_window(tx);
             })
             .on_secondary_press(move |s: &mut AppState, p, tx| {
@@ -3983,12 +4019,10 @@ fn estimate_master_virtual_row_height(row: &MasterVirtualRow) -> f32 {
             is_last_in_group,
             is_open,
             compact,
+            show_folds,
             ..
         } => {
-            let show_folds = !*compact
-                || *is_open
-                || row.folded.iter().any(|ev| ev.level == HqRowLevel::Unread);
-            let folds = if show_folds {
+            let folds = if *show_folds {
                 fold_line_count(row.folded.len(), *is_open)
             } else {
                 0
@@ -4257,6 +4291,7 @@ fn master_virtual_stream(
                         hide_repo,
                         is_last_in_group,
                         compact,
+                        show_folds,
                         ..
                     } => render_thread_row(
                         st,
@@ -4264,6 +4299,7 @@ fn master_virtual_stream(
                         *hide_repo,
                         *is_last_in_group,
                         *compact,
+                        *show_folds,
                         feed_w,
                         &k_rc,
                     ),

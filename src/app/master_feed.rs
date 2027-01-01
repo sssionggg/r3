@@ -1125,20 +1125,18 @@ impl HqThreadRow {
 
     /// Takes in what a custom event says about it.
     fn fold(&mut self, event: HqCustomEventRow) {
-        if event.level == HqRowLevel::Unread {
-            if self.level == HqRowLevel::Read {
-                self.level = if self.decide_reason.is_some() {
-                    HqRowLevel::Decide
-                } else {
-                    HqRowLevel::Unread
-                };
-            }
-            if event.sort_ms > self.sort_ms {
-                self.sort_ms = event.sort_ms;
-                // It goes where the news belongs, not where the thread was last.
-                self.anchor.clone_from(&event.anchor);
-                self.is_seeded = false;
-            }
+        if event.level == HqRowLevel::Unread && self.level == HqRowLevel::Read {
+            self.level = if self.decide_reason.is_some() {
+                HqRowLevel::Decide
+            } else {
+                HqRowLevel::Unread
+            };
+        }
+        if event.sort_ms > self.sort_ms {
+            self.sort_ms = event.sort_ms;
+            // It goes where the news belongs, not where the thread was last.
+            self.anchor.clone_from(&event.anchor);
+            self.is_seeded = false;
         }
         // Hiding the row hides them too, or each would come back as a row of its own.
         self.entry_ids.push(format!("custom:{}", event.id));
@@ -2304,18 +2302,22 @@ impl AppState {
             return;
         }
         if self.master_feed.entries.iter().any(|e| {
-            e.env_id == env
+            norm_env_id(&e.env_id) == env
                 && e.thread_id == thread_id
                 && (matches!(e.kind, MasterFeedKind::Woke { woke_at_ms: w } if w == woke_at_ms)
-                    || (e.dismissed && e.happened_ms >= woke_at_ms))
+                    || (e.dismissed && e.happened_ms >= woke_at_ms)
+                    || (e.is_active()
+                        && !matches!(e.kind, MasterFeedKind::PrChanged { .. })
+                        && e.happened_ms > woke_at_ms))
         }) {
             return;
         }
         for e in self.master_feed.entries.iter_mut() {
-            if e.env_id == env
+            if norm_env_id(&e.env_id) == env
                 && e.thread_id == thread_id
                 && e.is_active()
                 && !matches!(e.kind, MasterFeedKind::PrChanged { .. })
+                && e.happened_ms <= woke_at_ms
             {
                 e.superseded = true;
             }
@@ -3941,6 +3943,86 @@ impl AppState {
         }
     }
 
+    /// Clears non-merged dismissed tombstones for `(env_id, thread_id)` so a thread that
+    /// resurfaced via Mark Unread or an active Hub entry stays visible after it is opened/viewed
+    /// instead of dropping back into an older `Clear N read` / `Hide from Hub` tombstone.
+    pub(crate) fn revive_dismissed_hub_thread(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        let mut removed_ids: HashSet<String> = HashSet::new();
+        self.master_feed.entries.retain(|e| {
+            let is_dismissed_tombstone = e.dismissed
+                && norm_env_id(&e.env_id) == env
+                && e.thread_id == thread_id
+                && !matches!(
+                    e.kind,
+                    MasterFeedKind::PrChanged {
+                        change: PrFlipKind::Merged,
+                        ..
+                    }
+                );
+            if is_dismissed_tombstone {
+                removed_ids.insert(e.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_ids.is_empty() {
+            self.master_feed
+                .last_cleared_read_ids
+                .retain(|id| !removed_ids.contains(id));
+            self.master_feed.frozen_visible_refs = None;
+            self.master_feed.mark_dirty();
+        }
+    }
+
+    /// Preserves a thread's Hub feed presence right before its visit timestamp advances:
+    /// - If the thread woke from snooze and hasn't been visited since, persists a `Woke` entry so
+    ///   clearing the unseen wake keeps it in place as `Read` instead of vanishing or jumping back.
+    /// - If the thread was explicitly marked unread (including remotely on another client), clears
+    ///   older dismissed tombstones so clearing the unread mark doesn't drop it from Hub.
+    pub(crate) fn preserve_hub_thread_before_visit(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        let (woke_ms, marked_unread) = {
+            let Some(thr) = self.thread_in_env(&env, thread_id) else {
+                return;
+            };
+            (
+                self.unseen_snooze_wake_ms_in_env(&env, thr),
+                super::read_state::is_marked_unread(thr),
+            )
+        };
+        if let Some(wms) = woke_ms {
+            self.record_master_snooze_wake(&env, thread_id, wms);
+        }
+        if marked_unread {
+            self.revive_dismissed_hub_thread(&env, thread_id);
+        }
+    }
+
+    /// Returns whether `(env_id, thread_id)` currently has an active non-merged Hub stream entry.
+    fn has_active_hub_thread_entry(&self, env_id: &str, thread_id: &str) -> bool {
+        let env = norm_env_id(env_id);
+        self.master_feed.entries.iter().any(|e| {
+            e.is_active()
+                && norm_env_id(&e.env_id) == env
+                && e.thread_id == thread_id
+                && !matches!(
+                    e.kind,
+                    MasterFeedKind::PrChanged {
+                        change: PrFlipKind::Merged,
+                        ..
+                    }
+                )
+        })
+    }
+
+    fn queue_scroll_into_view(&mut self, key: String) {
+        if !self.pending_scroll_into_view.contains(&key) {
+            self.pending_scroll_into_view.push(key);
+        }
+    }
+
     /// Restores rows dismissed by the most recent `Clear N read` action.
     pub fn undo_clear_read_master_entries(&mut self) -> bool {
         let ids = std::mem::take(&mut self.master_feed.last_cleared_read_ids);
@@ -4996,6 +5078,7 @@ impl AppState {
             finish_count: u32,
             sort_ms: i64,
             woke_at_ms: Option<i64>,
+            has_woke_entry: bool,
             has_meaningful_ts: bool,
             anchor: Option<String>,
             is_seeded: bool,
@@ -5087,6 +5170,7 @@ impl AppState {
                 finish_count: 0,
                 sort_ms: e.happened_ms,
                 woke_at_ms: None,
+                has_woke_entry: false,
                 has_meaningful_ts: !is_ready_only,
                 anchor: e.after_master_msg_id.clone(),
                 is_seeded: is_seed,
@@ -5154,7 +5238,9 @@ impl AppState {
                     }
                     acc.pr_flips.push((repository.clone(), *number, *change));
                 }
-                MasterFeedKind::Woke { .. } => {}
+                MasterFeedKind::Woke { .. } => {
+                    acc.has_woke_entry = true;
+                }
             }
         }
 
@@ -5268,6 +5354,7 @@ impl AppState {
                                 finish_count: 0,
                                 sort_ms: wms,
                                 woke_at_ms: Some(wms),
+                                has_woke_entry: true,
                                 has_meaningful_ts: true,
                                 anchor: None,
                                 is_seeded: false,
@@ -5299,6 +5386,7 @@ impl AppState {
                             finish_count: 0,
                             sort_ms: started_ms,
                             woke_at_ms: None,
+                            has_woke_entry: false,
                             has_meaningful_ts: true,
                             anchor: None,
                             is_seeded: false,
@@ -5353,6 +5441,7 @@ impl AppState {
                         finish_count: 1,
                         sort_ms: completed_ms,
                         woke_at_ms: None,
+                        has_woke_entry: false,
                         has_meaningful_ts: true,
                         anchor: None,
                         is_seeded: true,
@@ -5426,9 +5515,16 @@ impl AppState {
                 HqRowLevel::Read
             };
             let is_running = running_set.contains(&(acc.env_id.clone(), acc.thread_id.clone()));
+            let is_peeked = self
+                .master_feed
+                .sheet_stack
+                .iter()
+                .any(|layer| layer.matches_thread(&acc.env_id, &acc.thread_id));
             let is_suppressed = !is_running
+                && !is_peeked
                 && decide_reason.is_none()
                 && acc.woke_at_ms.is_none()
+                && !acc.has_woke_entry
                 && prs.is_empty()
                 && acc.batch_group_id.is_none()
                 && self.master_feed.is_thread_run_suppressed(
@@ -6080,6 +6176,14 @@ impl AppState {
         show_diff: bool,
         focus_composer: bool,
     ) {
+        if self.has_active_hub_thread_entry(env, thread_id)
+            && self
+                .thread_in_env(env, thread_id)
+                .is_some_and(|t| !t.is_settled() && !t.is_archived())
+        {
+            self.revive_dismissed_hub_thread(env, thread_id);
+        }
+        self.preserve_hub_thread_before_visit(env, thread_id);
         let is_focused = norm_env_id(&self.environment.environment_id) == env;
         if is_focused && self.thread_by_id(thread_id).is_some() {
             // Load the real native r3 thread (`selected_thread`, `timelines`, `composer`, diffs)
@@ -6129,6 +6233,14 @@ impl AppState {
         if let Some(ref tid) = thread_id
             && self.thread_in_env(&env, tid).is_some()
         {
+            if self.has_active_hub_thread_entry(&env, tid)
+                && self
+                    .thread_in_env(&env, tid)
+                    .is_some_and(|t| !t.is_settled() && !t.is_archived())
+            {
+                self.revive_dismissed_hub_thread(&env, tid);
+            }
+            self.preserve_hub_thread_before_visit(&env, tid);
             self.mark_hub_thread_viewed(&env, tid);
         }
         let target_env = (norm_env_id(&self.environment.environment_id) != env).then_some(env);
@@ -6395,6 +6507,7 @@ impl AppState {
             ));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, false, focus_composer);
+        self.queue_scroll_into_view(format!("master-row/{env}/{thread_id}"));
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -6434,6 +6547,7 @@ impl AppState {
             ));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, false, true);
+        self.queue_scroll_into_view(format!("master-row/{env}/{thread_id}"));
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -6524,7 +6638,13 @@ impl AppState {
                     source_event_id.clone(),
                 ));
         }
-        self.hydrate_master_sheet_pr(&env, thread_id, &pr);
+        self.hydrate_master_sheet_pr(&env, thread_id.clone(), &pr);
+        if let Some(ref ev_id) = source_event_id {
+            self.queue_scroll_into_view(format!("master-custom-row/{ev_id}"));
+        }
+        if let Some(ref tid) = thread_id {
+            self.queue_scroll_into_view(format!("master-row/{env}/{tid}"));
+        }
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -6564,6 +6684,7 @@ impl AppState {
             ));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, true, false);
+        self.queue_scroll_into_view(format!("master-row/{env}/{thread_id}"));
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
@@ -6613,6 +6734,7 @@ impl AppState {
             .map(|l| l.id)
             .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
         self.master_feed.sheet_stack = vec![MasterSheetLayer::custom_event(id, event_id.to_owned())];
+        self.queue_scroll_into_view(format!("master-custom-row/{event_id}"));
         self.focus_active_master_composer();
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
@@ -8898,8 +9020,8 @@ impl AppState {
         }
         if !focus_composer {
             self.blur_master_composers();
-            self.pending_scroll_into_view.push(row_key.clone());
         }
+        self.queue_scroll_into_view(row_key.clone());
         Some(row_key)
     }
 
