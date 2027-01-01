@@ -1841,6 +1841,9 @@ impl AppState {
             && self.same_view_env(cached.environment_id.as_deref(), target_env.as_deref())
         {
             cached.prefetched_only = false;
+            if cached.message_input.text.is_empty() {
+                cached.message_new_thread = false;
+            }
             self.active_pr_view = Some(cached);
             return false;
         }

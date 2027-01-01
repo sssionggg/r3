@@ -327,6 +327,9 @@ rail-shell
              pr-page-tab/*
              pr-page-scroll/*
              pr-thread-bar
+              pr-thread-new
+               icon
+               label
               pr-thread-open
                label
               pr-thread-input
@@ -782,6 +785,9 @@ rail-shell
                  pr-comment/*
                   b0
                 pr-thread-bar
+                 pr-thread-new
+                  icon
+                  label
                  pr-thread-open
                   label
                  pr-thread-input

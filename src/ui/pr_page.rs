@@ -28,7 +28,7 @@ use crate::ui::prs_issues_view::{
 use crate::ui::sidebar::{format_elapsed_since, project_monogram_badge};
 use crate::ui::theme::{
     Button, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CIRCLE_DOT_DASHED,
-    ICON_CLOCK_HISTORY, ICON_CLOSE, ICON_PR_MERGED, TabStop as _, centered_status,
+    ICON_CLOCK_HISTORY, ICON_CLOSE, ICON_PLUS, ICON_PR_MERGED, TabStop as _, centered_status,
     count_label, diff_kit, diff_stat, h_hairline, h_rule, icon_tooltip, is_dark, loading_spinner,
     meta_font, meta_medium_font, num, pr_look, pressable, provider_badge_mark, small_button,
     status_dot,
@@ -1403,6 +1403,26 @@ pub(super) fn open_thread_button(
     })
 }
 
+fn set_message_new_thread(
+    s: &mut AppState,
+    key: &str,
+    env: Option<&str>,
+    new_thread: bool,
+    tx: &mut Tx,
+) {
+    if !s
+        .active_pr_view
+        .as_ref()
+        .is_some_and(|v| v.key == key && s.same_view_env(v.environment_id.as_deref(), env))
+    {
+        return;
+    }
+    if let Some(view) = s.active_pr_view.as_mut() {
+        view.message_new_thread = new_thread;
+    }
+    tx.focus("pr-thread-input", false);
+}
+
 fn send_message(s: &mut AppState, key: &str, env: Option<&str>, target: Option<&str>) {
     let Some(view) = s
         .active_pr_view
@@ -1416,7 +1436,12 @@ fn send_message(s: &mut AppState, key: &str, env: Option<&str>, target: Option<&
         return;
     }
     let pr = view_entry(s, view);
-    if message_thread(s, view, &pr).map(|t| t.id.as_str()) != target {
+    let live_target = if view.message_new_thread {
+        None
+    } else {
+        message_thread(s, view, &pr).map(|t| t.id.as_str())
+    };
+    if live_target != target {
         s.set_notice_banner("The linked thread changed. Check the destination and send again.");
         return;
     }
@@ -1441,6 +1466,7 @@ fn send_message(s: &mut AppState, key: &str, env: Option<&str>, target: Option<&
         && let Some(view) = s.active_pr_view.as_mut()
     {
         view.message_input = crate::composer_md::new_edit("");
+        view.message_new_thread = false;
     }
 }
 
@@ -1453,6 +1479,10 @@ pub(crate) fn thread_bar(
     k: &Kit,
 ) -> El {
     let c = &k.c;
+    let key = view.key.clone();
+    let env = view.environment_id.clone();
+    let can_operate = s.env_can(env.as_deref(), "orchestration:operate");
+    let creating_new = thread.is_none() || view.message_new_thread;
     let mut header = row().w_full().center_y().gap(7.0);
     if let Some(t) = thread {
         let title = if t.title.trim().is_empty() {
@@ -1460,25 +1490,100 @@ pub(crate) fn thread_bar(
         } else {
             crate::protocol::single_line_title(&t.title)
         };
-        header = header
-            .child(provider_mark(t, 14.0, k))
-            .child(
-                text(title)
-                    .font(k.ty.small_medium)
-                    .color(c.text_base)
-                    .truncate()
-                    .min_w(0.0)
-                    .shrink(),
-            )
-            .child(agent_state(t, s.clock_now_secs(), k).unwrap_or_else(|| {
-                text(if t.is_settled() { "Settled" } else { "Idle" })
+        let toggle_key = key.clone();
+        let toggle_env = env.clone();
+        if view.message_new_thread {
+            let branch_note = if pr.head_branch.trim().is_empty() {
+                text("Waiting for the head branch.")
                     .font(k.ty.small)
                     .color(c.text_muted)
-            }))
-            .child(el().grow(1.0))
-            .child(open_thread_button("pr-thread-open", view, t, k));
+                    .truncate()
+                    .min_w(0.0)
+                    .shrink()
+            } else {
+                text(format!("on {}", pr.head_branch))
+                    .font(k.ty.small.mono())
+                    .color(c.text_muted)
+                    .truncate()
+                    .min_w(0.0)
+                    .shrink()
+            };
+            header = header
+                .child(icon(&ICON_BRANCH, 13.0).color(c.text_accent).shrink_by(0.0))
+                .child(
+                    text("New thread")
+                        .font(k.ty.small_medium)
+                        .color(c.text_strong)
+                        .shrink_by(0.0),
+                )
+                .child(branch_note)
+                .child(el().grow(1.0))
+                .child(icon_tooltip(
+                    small_button("", "Use existing", ButtonVariant::Ghost)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            set_message_new_thread(
+                                s,
+                                &toggle_key,
+                                toggle_env.as_deref(),
+                                false,
+                                tx,
+                            );
+                        })
+                        .build(k)
+                        .shrink_by(0.0),
+                    "pr-thread-existing",
+                    format!("Message existing thread: {title}"),
+                    None,
+                    Placement::Top,
+                ))
+                .child(open_thread_button("pr-thread-open", view, t, k));
+        } else {
+            let new_tip = if pr.head_branch.trim().is_empty() {
+                "Start a new thread for this pull request".to_owned()
+            } else {
+                format!("Start a new thread on {}", pr.head_branch)
+            };
+            header = header
+                .child(provider_mark(t, 14.0, k))
+                .child(
+                    text(title)
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .truncate()
+                        .min_w(0.0)
+                        .shrink(),
+                )
+                .child(agent_state(t, s.clock_now_secs(), k).unwrap_or_else(|| {
+                    text(if t.is_settled() { "Settled" } else { "Idle" })
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .shrink_by(0.0)
+                }))
+                .child(el().grow(1.0))
+                .child(icon_tooltip(
+                    small_button("", "New thread", ButtonVariant::Ghost)
+                        .icon(&ICON_PLUS)
+                        .disabled(!can_operate)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            set_message_new_thread(
+                                s,
+                                &toggle_key,
+                                toggle_env.as_deref(),
+                                true,
+                                tx,
+                            );
+                        })
+                        .build(k)
+                        .shrink_by(0.0),
+                    "pr-thread-new",
+                    new_tip,
+                    None,
+                    Placement::Top,
+                ))
+                .child(open_thread_button("pr-thread-open", view, t, k));
+        }
     } else {
-        let line = if pr.head_branch.is_empty() {
+        let line = if pr.head_branch.trim().is_empty() {
             "No thread yet. Waiting for the head branch.".to_owned()
         } else {
             format!(
@@ -1495,12 +1600,10 @@ pub(crate) fn thread_bar(
                 .shrink(),
         );
     }
-    let key = view.key.clone();
-    let env = view.environment_id.clone();
-    let target = thread.map(|t| t.id.clone());
+    let target = (!creating_new).then(|| thread.map(|t| t.id.clone())).flatten();
     let disabled = view.message_input.text.trim().is_empty()
-        || !s.env_can(env.as_deref(), "orchestration:operate")
-        || (thread.is_none() && pr.head_branch.trim().is_empty());
+        || !can_operate
+        || (creating_new && pr.head_branch.trim().is_empty());
     let input_key = key.clone();
     let input_env = env.clone();
     col()
@@ -1538,8 +1641,16 @@ pub(crate) fn thread_bar(
                             TextArea::new(&view.message_input)
                                 .plain()
                                 .width(None)
-                                .label("Message the PR thread")
-                                .placeholder("Message the thread…")
+                                .label(if creating_new {
+                                    "Start a new PR thread"
+                                } else {
+                                    "Message the PR thread"
+                                })
+                                .placeholder(if creating_new {
+                                    "Start a new thread…"
+                                } else {
+                                    "Message the thread…"
+                                })
                                 .auto_grow(1, 4)
                                 .return_inserts_newline(true)
                                 .on_edit_opt(move |s: &mut AppState| {
