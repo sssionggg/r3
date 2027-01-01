@@ -1186,6 +1186,13 @@ pub enum UsageBreakdownMode {
     Time,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LimitsViewMode {
+    #[default]
+    Burndown,
+    Bars,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadCardMenu {
     Editor,
@@ -1689,6 +1696,7 @@ pub enum PaletteAction {
     StartFreshMasterThread,
     ToggleSidebar,
     ToggleBoringSidebar,
+    ToggleUsageStatusBar,
     ToggleTerminal,
     NewTerminal,
     RunScript(String),

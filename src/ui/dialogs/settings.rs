@@ -1110,6 +1110,18 @@ pub(super) fn mount_settings(
                         ),
                         k,
                     ),
+                    settings_row(
+                        "Usage status bar",
+                        "Show today’s spend and tokens vs. yesterday, plus daily quota reset targets along the bottom.",
+                        toggle(
+                            "toggle-usage-status-bar",
+                            "Usage status bar",
+                            s.persisted.show_usage_status_bar,
+                            AppState::toggle_usage_status_bar,
+                            k,
+                        ),
+                        k,
+                    ),
                 ],
                 k,
             );

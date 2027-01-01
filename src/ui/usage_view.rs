@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod activity;
+mod burndown;
 mod chart;
 pub(super) mod recaps;
 
@@ -17,7 +18,8 @@ use rune_kit::{ButtonVariant, Divider, Kit};
 
 use chart::{BarChart, BarLayout, ChartSeries, PLOT_H, ReadoutStyle, XAxisMode, render_bar_chart};
 use crate::app::{
-    AppState, RefreshTarget, UsageBreakdownMode, UsageLoad, UsageMetric, UsageWindow,
+    AppState, LimitsViewMode, RefreshTarget, UsageBreakdownMode, UsageLoad, UsageMetric,
+    UsageWindow,
 };
 use crate::protocol::{
     ServerProvider, ServerProviderUsageWindow, UsageBucket, UsageSummary, UsageTokenTotals,
@@ -120,7 +122,7 @@ fn format_ratio(value: f64) -> String {
     }
 }
 
-fn format_tokens(n: u64) -> String {
+pub(crate) fn format_tokens(n: u64) -> String {
     if n < 1_000 {
         return group_digits(n);
     }
@@ -147,7 +149,7 @@ fn format_tokens_f64(v: f64) -> String {
     format_tokens(v.round() as u64)
 }
 
-fn format_usd(v: f64) -> String {
+pub(crate) fn format_usd(v: f64) -> String {
     if !v.is_finite() || v <= 0.0 {
         return "$0.00".to_owned();
     }
@@ -906,13 +908,37 @@ fn render_limits_section(s: &AppState, dark: bool, k: &Kit) -> El {
         .py(56.0);
     }
 
-    let now_secs = epoch_secs_now();
+    let now_secs = epoch_secs_now().div_euclid(60) * 60;
     let mut list = col().key("usage-limits-list").w_full().gap(20.0);
     if let Some(error) = s.limits_error.as_deref() {
         list = list.child(refresh_failed(error, k));
     }
 
-    for prov in providers_with_limits {
+    if s.limits_view_mode == LimitsViewMode::Burndown {
+        for (idx, prov) in providers_with_limits.iter().enumerate() {
+            let Some(limits) = prov.usage_limits.as_ref() else {
+                continue;
+            };
+            list = list.child(burndown::render_burndown_card(
+                s,
+                prov,
+                &limits.windows,
+                now_secs,
+                idx == 0,
+                dark,
+                k,
+            ));
+        }
+        return list.child(
+            meta_text(
+                "The dashed line is even pace from 100% down to reset. Staying above it means reserve left to use before reset; dipping below projects running out early.",
+                k,
+            )
+            .wrap(),
+        );
+    }
+
+    for (idx, prov) in providers_with_limits.iter().enumerate() {
         let Some(limits) = prov.usage_limits.as_ref() else {
             continue;
         };
@@ -929,6 +955,17 @@ fn render_limits_section(s: &AppState, dark: bool, k: &Kit) -> El {
             .unwrap_or_else(|| provider_display_name(driver_key))
             .to_owned();
 
+        let mut hdr = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(provider_badge_mark(driver_key, 18.0, dark, k))
+            .child(text(label).font(k.ty.body_medium).color(c.text_base))
+            .child(el().grow(1.0));
+        if idx == 0 {
+            hdr = hdr.child(burndown::render_limits_mode_toggle(s.limits_view_mode, k));
+        }
+
         let mut card = col()
             .key(format!("limit-provider/{}", prov.instance_id))
             .w_full()
@@ -938,14 +975,7 @@ fn render_limits_section(s: &AppState, dark: bool, k: &Kit) -> El {
             .radius(12.0)
             .fill(c.layer_01)
             .border(1.0, c.border_weak)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(provider_badge_mark(driver_key, 18.0, dark, k))
-                    .child(text(label).font(k.ty.body_medium).color(c.text_base)),
-            );
+            .child(hdr);
 
         for win in &limits.windows {
             card = card.child(render_limit_window_row(win, color, now_secs, k));

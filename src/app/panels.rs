@@ -5865,6 +5865,7 @@ impl AppState {
         self.usage_error = None;
         self.limits_loading = false;
         self.limits_error = None;
+        self.usage_bar.reset_for_server_change();
     }
 
     pub fn set_usage_metric(&mut self, metric: UsageMetric) {

@@ -719,6 +719,7 @@ pub(crate) fn derived_kit_rc(k: &Kit, slot: usize, build: impl FnOnce(&Kit) -> K
 fn surroundings(id: &str) -> &'static [&'static str] {
     match id.split_once('/').map_or(id, |(kind, _)| kind) {
         "nav-rail" => &["rail-shell", "rail-row"],
+        "quota-bar" => &["rail-shell"],
         "nav-bar" => &["rail-shell", "rail-row", "rail-content", "split", "toolbar"],
         "toolbar-history" | "toolbar-leading" | "toolbar-trailing" => {
             &["rail-content", "split", "toolbar"]

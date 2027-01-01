@@ -1196,6 +1196,10 @@ pub enum ClientCommand {
         await_refresh: bool,
         recap_id: Option<uuid::Uuid>,
     },
+    LoadStatusBarUsage {
+        bounds: Box<UsageWindowBounds>,
+        await_refresh: bool,
+    },
     RefreshProviderLimits,
     LoadWrappedHistory,
     OpenInEditor {
@@ -1964,6 +1968,7 @@ pub enum ClientEvent {
         bounds: Box<UsageWindowBounds>,
         error: String,
     },
+    StatusBarUsageLoaded(Option<Box<UsageSummary>>),
     ProviderLimitsRefreshed(Result<(), String>),
     RecapUsageLoaded {
         id: uuid::Uuid,

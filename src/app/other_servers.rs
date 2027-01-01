@@ -2051,6 +2051,12 @@ impl AppState {
                 server.live.usage_error = Some(error);
                 return;
             }
+            ClientEvent::StatusBarUsageLoaded(summary) => {
+                if let Some(summary) = summary {
+                    server.live.status_bar_usage = Some(std::sync::Arc::new(*summary));
+                }
+                return;
+            }
             ClientEvent::ThreadSearchResults { query, matches, threads } => {
                 if self.search.text.trim() == query.trim() {
                     server.live.thread_search_pending = false;

@@ -288,6 +288,27 @@ struct SshConnectParams<'a> {
     expected_environment_id: Option<&'a str>,
 }
 
+fn usage_summary_payload(bounds: &crate::protocol::UsageWindowBounds, await_refresh: bool) -> Value {
+    let mut payload = json!({
+        "sinceDay": bounds.since_day,
+        "untilDay": bounds.until_day,
+        "timeZone": bounds.time_zone,
+        "resolution": bounds.resolution,
+    });
+    if let Some(since) = &bounds.since_time {
+        payload["sinceTime"] = json!(since);
+    }
+    if let Some(until) = &bounds.until_time {
+        payload["untilTime"] = json!(until);
+    }
+    payload[if await_refresh {
+        "awaitRefresh"
+    } else {
+        "provisional"
+    }] = Value::Bool(true);
+    payload
+}
+
 fn connect_via_ssh_tunnel(
     ssh_manager: &mut SshTunnelManager,
     active_ssh_target: &mut Option<SshTunnelTarget>,
@@ -4790,28 +4811,22 @@ pub(super) fn worker_loop(
                     await_refresh,
                     recap_id,
                 } => {
-                    let mut payload = json!({
-                        "sinceDay": bounds.since_day,
-                        "untilDay": bounds.until_day,
-                        "timeZone": bounds.time_zone,
-                        "resolution": bounds.resolution,
-                    });
-                    if let Some(since) = &bounds.since_time {
-                        payload["sinceTime"] = json!(since);
-                    }
-                    if let Some(until) = &bounds.until_time {
-                        payload["untilTime"] = json!(until);
-                    }
-                    payload[if await_refresh {
-                        "awaitRefresh"
-                    } else {
-                        "provisional"
-                    }] = Value::Bool(true);
+                    let payload = usage_summary_payload(&bounds, await_refresh);
                     request(
                         session.as_mut(),
                         ("usage", "server.getUsageSummary"),
                         payload,
                         PendingRpc::UsageSummary { recap_id, bounds },
+                        &sink,
+                    );
+                }
+                ClientCommand::LoadStatusBarUsage { bounds, await_refresh } => {
+                    let payload = usage_summary_payload(&bounds, await_refresh);
+                    request(
+                        session.as_mut(),
+                        ("usage-sb", "server.getUsageSummary"),
+                        payload,
+                        PendingRpc::StatusBarUsage,
                         &sink,
                     );
                 }

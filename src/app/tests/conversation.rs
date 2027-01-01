@@ -1311,6 +1311,8 @@ fn earlier_history_prepend_keeps_tall_and_deep_orphan_reading_position() {
             },
         );
         let mut rt = runtime(state);
+        rt.update(|_, tx| tx.scroll_key_to("timeline-orphan-lead", 0.0));
+        settle(&mut rt);
         rt.update(|_, tx| tx.scroll_key_to("item/orphan-14", 120.0));
         settle(&mut rt);
         let y_before = rect_of(&rt, "item/orphan-14").expect("orphan-14 visible").1;

@@ -916,13 +916,16 @@ fn an_issue_of_an_unknown_project_starts_no_thread() {
 fn new_task(minutes: &str) -> (Runtime<AppState>, Receiver<ClientCommand>) {
     let (mut rt, sent) = on_tab(WorkspaceTab::Automations);
     let minutes = minutes.to_owned();
-    rt.update(move |s, _| {
+    rt.update(move |s, tx| {
         s.new_task_form_open = true;
         s.new_task.title = TextEdit::new("Nightly lint");
         s.new_task.prompt = TextEdit::new("Run the linter");
         s.new_task.minutes = TextEdit::new(minutes);
         s.new_task.project_id = Some("proj-connect".to_owned());
+        tx.scroll_into_view("sched-create-btn");
     });
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_into_view("sched-create-btn"));
     settle(&mut rt);
     forget(&sent);
     (rt, sent)
