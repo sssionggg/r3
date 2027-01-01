@@ -13728,3 +13728,397 @@ fn hub_option_b_hybrid_deck_sticky_toolbar_compact_read_and_live_steps() {
     assert!(shows_text(&rt, "Release build succeeded on latest origin/main."));
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_automations_filter_chip_exceptions_only_and_row_badges() {
+    use crate::protocol::{
+        AutomationPrompt, ScheduledTaskSummary, iso8601_utc_from_epoch_ms,
+    };
+
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.master_feed.entries.clear();
+    state.scheduled_tasks.clear();
+    state.projects = vec![
+        ProjectShell {
+            id: "proj-scratch".to_owned(),
+            title: "No project".to_owned(),
+            workspace_root: "/tmp/scratch".to_owned(),
+            ..Default::default()
+        },
+        ProjectShell {
+            id: "proj-r3".to_owned(),
+            title: "r3".to_owned(),
+            workspace_root: "/tmp/r3".to_owned(),
+            ..Default::default()
+        },
+    ]
+    .into();
+    state.scratch_workspace_root = Some("/tmp/scratch".to_owned());
+
+    let now_ms = state.adjusted_epoch_ms();
+
+    let mut t_human = test_thread("t-human", "proj-r3", "Pull main and rebuild");
+    t_human.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 600_000).into());
+    t_human.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 300_000).into());
+
+    // 1. Read bound scheduled-task thread (no project / scratch) -> hidden in Everything, shown in Automations.
+    let mut t_auto_read = test_thread("t-auto-read", "proj-scratch", "Parallel GitHub PR reviews");
+    t_auto_read.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 3_600_000).into());
+    t_auto_read.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 3_000_000).into());
+
+    // 2. Never-visited quiet scheduled check (`latest_run_quiet: true`, `last_result_at: None`)
+    //    -> must NOT be treated as unread and must stay hidden in Everything.
+    let mut t_auto_quiet =
+        test_thread("t-auto-quiet", "proj-scratch", "Parallel PR conflict auto-rebase");
+    t_auto_quiet.latest_run_completed_at =
+        Some(iso8601_utc_from_epoch_ms(now_ms - 2_900_000).into());
+    t_auto_quiet.latest_run_quiet = Some(true);
+    t_auto_quiet.last_result_at = None;
+    t_auto_quiet.last_visited_at = None;
+
+    // 3. Unread non-quiet `new_thread`-mode automation (detected from its timeline automation prompt)
+    //    -> surfaces in Everything with an Automation badge until read and sheet closed.
+    let mut t_auto_unread =
+        test_thread("t-auto-unread", "proj-scratch", "Nightly dependency audit");
+    t_auto_unread.latest_run_completed_at =
+        Some(iso8601_utc_from_epoch_ms(now_ms - 240_000).into());
+    t_auto_unread.last_visited_at = None;
+    state.timelines.insert(
+        "t-auto-unread".to_owned(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "u-auto-unread".to_owned(),
+                message_id: "u-auto-unread".to_owned(),
+                text: "Audit dependencies".to_owned(),
+                attachments: Vec::new(),
+                timestamp: iso8601_utc_from_epoch_ms(now_ms - 300_000),
+                automation: Some(Box::new(AutomationPrompt {
+                    scheduled_task_id: Some("task-audit".to_owned()),
+                })),
+            },
+            TimelineItem::AssistantMessage {
+                id: "a-auto-unread".to_owned(),
+                message_id: "a-auto-unread".to_owned(),
+                text: "Found 2 outdated crates with security advisories.".to_owned(),
+                streaming: false,
+                timestamp: iso8601_utc_from_epoch_ms(now_ms - 240_000),
+                meta: None,
+            },
+        ],
+    );
+
+    // 4. Unread failed bound automation -> surfaces in Everything's pinned Action Deck with badge.
+    let mut t_auto_failed = test_thread("t-auto-failed", "proj-r3", "Hourly staging smoke test");
+    t_auto_failed.status = "failed".to_owned();
+    t_auto_failed.last_error = Some("Health endpoint returned 503".into());
+    t_auto_failed.latest_run_completed_at =
+        Some(iso8601_utc_from_epoch_ms(now_ms - 180_000).into());
+    t_auto_failed.last_visited_at = None;
+
+    // 5. Running bound automation -> surfaces in Everything's live ticker with badge.
+    let mut t_auto_running = test_thread("t-auto-running", "proj-r3", "PR flake detector");
+    t_auto_running.status = "running".to_owned();
+    t_auto_running.latest_run_started_at =
+        Some(iso8601_utc_from_epoch_ms(now_ms - 45_000).into());
+
+    state.scheduled_tasks = vec![
+        ScheduledTaskSummary {
+            id: "task-reviews".to_owned(),
+            title: "Parallel GitHub PR reviews".to_owned(),
+            enabled: true,
+            project_id: "proj-scratch".to_owned(),
+            thread_id: Some("t-auto-read".to_owned()),
+            thread_mode: Some("continue".to_owned()),
+            ..Default::default()
+        },
+        ScheduledTaskSummary {
+            id: "task-smoke".to_owned(),
+            title: "Hourly staging smoke test".to_owned(),
+            enabled: true,
+            project_id: "proj-r3".to_owned(),
+            thread_id: Some("t-auto-failed".to_owned()),
+            thread_mode: Some("fresh_session".to_owned()),
+            ..Default::default()
+        },
+        ScheduledTaskSummary {
+            id: "task-flake".to_owned(),
+            title: "PR flake detector".to_owned(),
+            enabled: true,
+            project_id: "proj-r3".to_owned(),
+            thread_id: Some("t-auto-running".to_owned()),
+            thread_mode: Some("continue".to_owned()),
+            ..Default::default()
+        },
+    ];
+
+    state.threads.extend([
+        t_human,
+        t_auto_read,
+        t_auto_quiet,
+        t_auto_unread,
+        t_auto_failed,
+        t_auto_running,
+    ]);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Default `Everything`: shows interactive thread + automation exceptions (unread/failed/running),
+    // hides read & quiet automation threads, and renders the `Automations` chip with count 5.
+    assert!(shows(&rt, "hub-from-item/automations"));
+    assert!(shows(&rt, "master-row/env-home/t-human"));
+    assert!(
+        !shows(&rt, "master-row/env-home/t-auto-read"),
+        "idle read automation must not clutter default Everything view"
+    );
+    assert!(
+        !shows(&rt, "master-row/env-home/t-auto-quiet"),
+        "never-visited quiet scheduled check must not count as unread or clutter Everything"
+    );
+    assert!(shows(&rt, "master-row/env-home/t-auto-unread"));
+    assert!(shows(&rt, "master-row-auto/env-home/t-auto-unread"));
+    assert!(shows(&rt, "master-row/env-home/t-auto-running"));
+    assert!(shows(&rt, "master-row-auto/env-home/t-auto-running"));
+    assert!(
+        shows_text(&rt, "Hourly staging smoke test"),
+        "failed automation must remain visible in Needs you"
+    );
+    // Only `t-human` is a clearable read row in Everything (never counts hidden read automations).
+    assert!(says(&rt, "Clear 1 read"));
+
+    // Peeking `t-auto-unread` marks it read while keeping it visible/highlighted in the docked
+    // stream until the sheet closes; closing the sheet tucks it away into `Automations`.
+    rt.state.sidebar.set_open(false);
+    settle_frames(&mut rt, 4);
+    rt.click("master-row-hit/env-home/t-auto-unread");
+    settle_frames(&mut rt, 10);
+    assert!(
+        shows(&rt, "master-row/env-home/t-auto-unread"),
+        "peeked automation row must stay anchored in docked stream while its sheet is open"
+    );
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 24);
+    assert!(
+        !shows(&rt, "master-row/env-home/t-auto-unread"),
+        "once read and closed, automation row drops out of Everything"
+    );
+
+    // `Agents` filter shows only non-automation threads.
+    rt.click("hub-from-item/agents");
+    settle_frames(&mut rt, 6);
+    assert!(shows(&rt, "master-row/env-home/t-human"));
+    assert!(!shows(&rt, "master-row/env-home/t-auto-read"));
+    assert!(!shows(&rt, "master-row/env-home/t-auto-quiet"));
+    assert!(!shows(&rt, "master-row/env-home/t-auto-unread"));
+    assert!(!shows(&rt, "master-row/env-home/t-auto-running"));
+
+    // `Automations` filter shows all automation threads (read, quiet, running) and hides `t-human`,
+    // without repeating the redundant per-row Automation badge.
+    rt.click("hub-from-item/automations");
+    settle_frames(&mut rt, 6);
+    assert!(!shows(&rt, "master-row/env-home/t-human"));
+    assert!(shows(&rt, "master-row/env-home/t-auto-read"));
+    assert!(shows(&rt, "master-row/env-home/t-auto-quiet"));
+    assert!(shows(&rt, "master-row/env-home/t-auto-unread"));
+    assert!(shows(&rt, "master-row/env-home/t-auto-running"));
+    assert!(!shows(&rt, "master-row-auto/env-home/t-auto-read"));
+    assert!(!shows(&rt, "master-row-auto/env-home/t-auto-running"));
+    assert!(says(&rt, "Clear 3 read"));
+
+    // Clearing read rows in `Automations` clears only automation read rows and Undo restores them.
+    rt.click("hub-clear-read");
+    settle_frames(&mut rt, 6);
+    assert!(!shows(&rt, "master-row/env-home/t-auto-read"));
+    assert!(!shows(&rt, "master-row/env-home/t-auto-quiet"));
+    assert!(!shows(&rt, "master-row/env-home/t-auto-unread"));
+    assert!(shows(&rt, "master-undo-clear-read"));
+    rt.click("master-undo-clear-read");
+    settle_frames(&mut rt, 6);
+    assert!(shows(&rt, "master-row/env-home/t-auto-read"));
+    assert!(shows(&rt, "master-row/env-home/t-auto-quiet"));
+    assert!(shows(&rt, "master-row/env-home/t-auto-unread"));
+
+    // Launching background work while on `Automations` switches back to `Everything` so the new
+    // interactive thread is immediately visible alongside `t-human`.
+    rt.update(|s, tx| {
+        let draft = MasterLaunchDraft {
+            env_id: Some("env-home".to_owned()),
+            project_id: Some("proj-r3".to_owned()),
+            no_project: false,
+            use_worktree: false,
+            base_ref: None,
+            model_selection: Some(ModelSelection::new("codex", "gpt-5.4")),
+            runtime_mode: Some("full-access".to_owned()),
+            interaction_mode: Some("default".to_owned()),
+            batch_models: Vec::new(),
+        };
+        assert!(s.launch_work_from_master(
+            draft,
+            "Fresh interactive task".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            tx,
+        ));
+    });
+    settle_frames(&mut rt, 6);
+    assert_eq!(rt.state.hub_from(), HubFrom::Everything);
+    assert!(shows(&rt, "master-row/env-home/t-human"));
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_subscribes_scheduled_tasks_on_connect_and_reclassifies_pooled_and_evicted_automations() {
+    use crate::protocol::{
+        AutomationPrompt, ScheduledTaskListResult, ScheduledTaskSummary, iso8601_utc_from_epoch_ms,
+    };
+
+    let (mut state, sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.scheduled_tasks.clear();
+    state.scheduled_tasks_subscribed = false;
+    state.threads.clear();
+    state.master_feed.entries.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = state.adjusted_epoch_ms();
+    let mut home_bound = test_thread("t-home-cron", "proj-1", "Home nightly check");
+    home_bound.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 600_000).into());
+    home_bound.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 300_000).into());
+
+    let mut home_evicted = test_thread("t-home-newthread", "proj-1", "One-shot alert triage");
+    home_evicted.latest_run_completed_at =
+        Some(iso8601_utc_from_epoch_ms(now_ms - 500_000).into());
+    home_evicted.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 200_000).into());
+    state.threads.extend([home_bound, home_evicted]);
+
+    // Focused server `Connected` on Hub subscribes to `ScheduledTasks` immediately.
+    let descriptor = state.environment.clone();
+    let _ = super::harness::commands(&sent);
+    state.apply_event(ClientEvent::Connected {
+        base_url: "http://127.0.0.1:3773".to_owned(),
+        bearer_token: String::new(),
+        descriptor: Box::new(descriptor),
+        ws_live: true,
+        paired_over_https: false,
+        via_t3_connect: false,
+    });
+    assert!(
+        super::harness::commands(&sent)
+            .iter()
+            .any(|cmd| matches!(cmd, ClientCommand::SubscribeScheduledTasks)),
+        "focused Connected on Hub must subscribe to ScheduledTasks"
+    );
+
+    // Pooled `OtherServer` `Connected` also subscribes to `ScheduledTasks` on its own bridge.
+    let (remote_bridge, remote_rx) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Studio".to_owned());
+    remote.bridge = Some(remote_bridge);
+    let mut remote_bound = test_thread("t-remote-cron", "proj-r", "Remote PR sweeper");
+    remote_bound.latest_run_completed_at =
+        Some(iso8601_utc_from_epoch_ms(now_ms - 400_000).into());
+    remote_bound.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 100_000).into());
+    remote.threads.push(remote_bound);
+    state.other_servers.list_mut().push(remote);
+
+    let mut remote_desc = state.environment.clone();
+    remote_desc.environment_id = "env-remote".to_owned();
+    remote_desc.label = "Studio".to_owned();
+    state.hear_other_server(
+        "env-remote",
+        ClientEvent::Connected {
+            base_url: "http://127.0.0.1:4773".to_owned(),
+            bearer_token: String::new(),
+            descriptor: Box::new(remote_desc),
+            ws_live: true,
+            paired_over_https: false,
+            via_t3_connect: false,
+        },
+    );
+    assert!(
+        super::harness::commands(&remote_rx)
+            .iter()
+            .any(|cmd| matches!(cmd, ClientCommand::SubscribeScheduledTasks)),
+        "pooled OtherServer Connected must subscribe to ScheduledTasks"
+    );
+
+    let mut rt = mount_sized(state, 1440.0, 900.0);
+    // Before tasks or timelines load, all three read threads are treated as regular threads.
+    assert!(shows(&rt, "master-row/env-home/t-home-cron"));
+    assert!(shows(&rt, "master-row/env-remote/t-remote-cron"));
+    assert!(shows(&rt, "master-row/env-home/t-home-newthread"));
+
+    // Receiving `ScheduledTasksLoaded` on both servers immediately reclassifies their bound threads.
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ScheduledTasksLoaded(ScheduledTaskListResult {
+            tasks: vec![ScheduledTaskSummary {
+                id: "task-home".to_owned(),
+                title: "Home nightly check".to_owned(),
+                enabled: true,
+                project_id: "proj-1".to_owned(),
+                thread_id: Some("t-home-cron".to_owned()),
+                thread_mode: Some("continue".to_owned()),
+                ..Default::default()
+            }],
+            time_zone: None,
+        }));
+        s.hear_other_server(
+            "env-remote",
+            ClientEvent::ScheduledTasksLoaded(ScheduledTaskListResult {
+                tasks: vec![ScheduledTaskSummary {
+                    id: "task-remote".to_owned(),
+                    title: "Remote PR sweeper".to_owned(),
+                    enabled: true,
+                    project_id: "proj-r".to_owned(),
+                    thread_id: Some("t-remote-cron".to_owned()),
+                    thread_mode: Some("continue".to_owned()),
+                    ..Default::default()
+                }],
+                time_zone: None,
+            }),
+        );
+    });
+    settle_frames(&mut rt, 6);
+    assert!(!shows(&rt, "master-row/env-home/t-home-cron"));
+    assert!(!shows(&rt, "master-row/env-remote/t-remote-cron"));
+    assert!(shows(&rt, "hub-from-item/automations"));
+
+    // Hydrating a `new_thread` automation timeline and then evicting timelines still preserves
+    // automation classification via `known_automation_threads`.
+    rt.update(|s, _| {
+        s.record_thread_takeaway_from_items(
+            "env-home",
+            "t-home-newthread",
+            &[TimelineItem::UserMessage {
+                id: "u-one".to_owned(),
+                message_id: "u-one".to_owned(),
+                text: "Check alert".to_owned(),
+                attachments: Vec::new(),
+                timestamp: iso8601_utc_from_epoch_ms(now_ms - 520_000),
+                automation: Some(Box::new(AutomationPrompt {
+                    scheduled_task_id: Some("task-oneshot".to_owned()),
+                })),
+            }],
+            None,
+        );
+        s.timelines.clear();
+        s.cached_thread_pages.clear();
+    });
+    settle_frames(&mut rt, 6);
+    assert!(
+        !shows(&rt, "master-row/env-home/t-home-newthread"),
+        "evicted new_thread automation must remain classified and hidden in Everything"
+    );
+    rt.click("hub-from-item/automations");
+    settle_frames(&mut rt, 6);
+    assert!(shows(&rt, "master-row/env-home/t-home-cron"));
+    assert!(shows(&rt, "master-row/env-remote/t-remote-cron"));
+    assert!(shows(&rt, "master-row/env-home/t-home-newthread"));
+}

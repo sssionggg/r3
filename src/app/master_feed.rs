@@ -28,8 +28,8 @@ use crate::hub_events::{
 };
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, ProjectEntry, ProjectShell, PullRequestEntry,
-    ServerProvider, ThreadShell, TimelineItem, VcsRef, is_runtime_request_pending,
-    parse_iso8601_utc_ms, single_line_title,
+    ScheduledTaskSummary, ServerProvider, ThreadShell, TimelineItem, VcsRef,
+    is_runtime_request_pending, parse_iso8601_utc_ms, single_line_title,
 };
 use crate::storage::{app_file_path, load_json_from, write_private_atomic};
 use crate::tracked::TrackedVec;
@@ -43,6 +43,7 @@ const FEED_RETENTION_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const MAX_CONCURRENT_PREFETCHES: usize = 4;
 const MAX_PREVIEW_PREFETCH_BATCH: usize = 32;
 const MAX_CACHED_TAKEAWAYS: usize = 256;
+const MAX_KNOWN_AUTOMATION_THREADS: usize = 512;
 /// Sentinel stamp for takeaways captured while a thread is still running or from a stale timeline
 /// slice: keeps readable fallback text without blocking preview prefetch once the run completes.
 const INCOMPLETE_TAKEAWAY_STAMP: &str = "\0incomplete";
@@ -195,6 +196,18 @@ pub(crate) fn clean_preview_excerpt(raw: &str, max_chars: usize) -> String {
         out.truncate(last_space);
     }
     format!("{}…", out.trim_end_matches([' ', '.', ',', ';', ':', '·']))
+}
+
+/// Whether the first user message in `items` was sent by a scheduled automation rather than typed
+/// by a person.
+fn timeline_is_automation_originated(items: &[TimelineItem]) -> bool {
+    items
+        .iter()
+        .find_map(|item| match item {
+            TimelineItem::UserMessage { automation, .. } => Some(automation.is_some()),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 /// Extracts the latest clean assistant takeaway line from a timeline slice.
@@ -401,6 +414,7 @@ pub enum HubFrom {
     #[default]
     Everything,
     Agents,
+    Automations,
     /// Custom events of one source, by its name in lowercase.
     Source(String),
 }
@@ -931,6 +945,9 @@ pub struct HqThreadRow {
     /// True when this thread is currently running again (kept in place in the feed with a live
     /// indicator instead of yanking the row out and shifting the layout).
     pub is_running: bool,
+    /// True when this thread belongs to a scheduled automation (bound task thread, quiet scheduled
+    /// check, or timeline initiated by a scheduled automation prompt).
+    pub is_automation: bool,
     /// Live PR stack facts attached to this thread (sorted worst-first, deduplicated).
     pub prs: Vec<HqPrFact>,
     /// Repeat finish count (`>= 2` displays a quiet `×N` badge).
@@ -1012,6 +1029,17 @@ impl HqThreadRow {
 
     pub fn has_ready_pr(&self) -> bool {
         self.prs.iter().any(|p| p.state == HqPrState::ReadyToMerge)
+    }
+
+    /// Whether an automation thread currently warrants surfacing in the default `Everything` Hub
+    /// stream rather than staying tucked under the `Automations` filter chip.
+    pub fn is_automation_exception(&self) -> bool {
+        self.level != HqRowLevel::Read
+            || self.decide_reason.is_some()
+            || self.has_ready_pr()
+            || self.is_running
+            || self.woke_at_ms.is_some()
+            || !self.folded.is_empty()
     }
 
     pub fn worst_alert_pr(&self) -> Option<&HqPrFact> {
@@ -1102,6 +1130,7 @@ pub struct HqReceiptItem {
     pub happened_ms: i64,
     pub merged_pr: Option<(String, u64)>,
     pub custom_event: Option<HqCustomReceipt>,
+    pub is_automation: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1225,6 +1254,10 @@ pub struct MasterFeedState {
     /// warnings, and same-environment reconnects.
     takeaway_cache: HashMap<(String, String), CachedTakeaway>,
     takeaway_cache_order: VecDeque<(String, String)>,
+    /// Bounded LRU set of `(env_id, thread_id)` pairs known from loaded/prefetched timelines to
+    /// have been started by a scheduled automation prompt (survives LRU timeline eviction).
+    known_automation_threads: HashSet<(String, String)>,
+    known_automation_threads_order: VecDeque<(String, String)>,
     /// Inline expanded approvals (explicitly toggled open by the user).
     pub expanded_approvals: HashSet<String>,
     /// Inline collapsed approvals (explicitly collapsed so auto-expand doesn't fight the user).
@@ -1312,6 +1345,8 @@ impl Default for MasterFeedState {
             preview_prefetched: HashSet::new(),
             takeaway_cache: HashMap::new(),
             takeaway_cache_order: VecDeque::new(),
+            known_automation_threads: HashSet::new(),
+            known_automation_threads_order: VecDeque::new(),
             expanded_approvals: HashSet::new(),
             collapsed_approvals: HashSet::new(),
             needs_you_hover_frozen: false,
@@ -1612,6 +1647,8 @@ impl MasterFeedState {
         self.preview_prefetched.clear();
         self.takeaway_cache.clear();
         self.takeaway_cache_order.clear();
+        self.known_automation_threads.clear();
+        self.known_automation_threads_order.clear();
         self.clear_needs_you_hover_freeze();
         self.frozen_visible_refs = None;
         self.last_full_snapshot_msg_count = None;
@@ -1662,6 +1699,8 @@ impl MasterFeedState {
         self.preview_prefetched.retain(|(e, _, _)| e != &env);
         self.takeaway_cache.retain(|(e, _), _| e != &env);
         self.takeaway_cache_order.retain(|(e, _)| e != &env);
+        self.known_automation_threads.retain(|(e, _)| e != &env);
+        self.known_automation_threads_order.retain(|(e, _)| e != &env);
         self.frozen_visible_refs = None;
         if self
             .snooze_menu_target
@@ -1895,6 +1934,20 @@ impl MasterFeedState {
         let key = (norm_env_id(env_id), thread_id.to_owned());
         self.takeaway_cache_order.retain(|k| k != &key);
         self.takeaway_cache.remove(&key).is_some()
+    }
+
+    pub(crate) fn record_known_automation_thread(&mut self, env_id: &str, thread_id: &str) -> bool {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        self.known_automation_threads_order.retain(|k| k != &key);
+        self.known_automation_threads_order.push_back(key.clone());
+        let inserted = self.known_automation_threads.insert(key);
+        while self.known_automation_threads.len() > MAX_KNOWN_AUTOMATION_THREADS {
+            let Some(oldest) = self.known_automation_threads_order.pop_front() else {
+                break;
+            };
+            self.known_automation_threads.remove(&oldest);
+        }
+        inserted
     }
 
     pub(crate) fn clear_preview_prefetched_for_env(&mut self, env_id: &str) {
@@ -4077,12 +4130,19 @@ impl AppState {
         items: &[TimelineItem],
         shell_hint: Option<&ThreadShell>,
     ) {
+        let env = norm_env_id(env_id);
+        if timeline_is_automation_originated(items)
+            && self
+                .master_feed
+                .record_known_automation_thread(&env, thread_id)
+        {
+            self.master_feed.bump();
+        }
         let assistant = extract_assistant_takeaway_from_items(items);
         let plan = extract_plan_takeaway_from_items(items);
         if assistant.is_none() && plan.is_none() {
             return;
         }
-        let env = norm_env_id(env_id);
         let live_thr = self.thread_in_env(&env, thread_id);
         let thr = live_thr.or(shell_hint);
         let stamp = match thr {
@@ -4108,8 +4168,16 @@ impl AppState {
     pub(crate) fn record_thread_takeaway_from_env_slice(&mut self, env_id: &str, thread_id: &str) {
         let env = norm_env_id(env_id);
         let slice = self.timeline_slice_in_env(&env, thread_id);
+        let is_auto = timeline_is_automation_originated(slice);
         let assistant = extract_assistant_takeaway_from_items(slice);
         let plan = extract_plan_takeaway_from_items(slice);
+        if is_auto
+            && self
+                .master_feed
+                .record_known_automation_thread(&env, thread_id)
+        {
+            self.master_feed.bump();
+        }
         if assistant.is_none() && plan.is_none() {
             return;
         }
@@ -4566,6 +4634,9 @@ impl AppState {
             if self.is_thread_unread(thr) {
                 return true;
             }
+            if thr.latest_run_quiet == Some(true) && thr.last_result_at.is_none() {
+                return false;
+            }
             let has_visit = if self.server_tracks_visits() {
                 thr.last_visited_at.is_some()
                     || matches!(
@@ -4588,6 +4659,9 @@ impl AppState {
             {
                 return true;
             }
+            if thr.latest_run_quiet == Some(true) && thr.last_result_at.is_none() {
+                return false;
+            }
             let has_visit = if other.tracks_visits() {
                 thr.last_visited_at.is_some()
             } else {
@@ -4597,6 +4671,85 @@ impl AppState {
         } else {
             false
         }
+    }
+
+    /// Returns the scheduled automation task currently bound to `(env_id, thread_id)`, if any.
+    pub fn scheduled_task_for_thread_in_env(
+        &self,
+        env_id: &str,
+        thread_id: &str,
+    ) -> Option<&ScheduledTaskSummary> {
+        let env = norm_env_id(env_id);
+        let tasks = if norm_env_id(&self.environment.environment_id) == env {
+            self.scheduled_tasks.as_slice()
+        } else {
+            self.other_servers.get(&env)?.live.scheduled_tasks.as_slice()
+        };
+        tasks.iter().find(|t| t.bound_thread_id() == Some(thread_id))
+    }
+
+    /// Whether `(env_id, thr)` belongs to a scheduled automation (bound task thread, quiet
+    /// scheduled check, or a thread whose first user prompt was sent by a scheduled automation).
+    pub fn is_automation_thread_in_env(&self, env_id: &str, thr: &ThreadShell) -> bool {
+        if thr.latest_run_quiet == Some(true) {
+            return true;
+        }
+        let env = norm_env_id(env_id);
+        if self.scheduled_task_for_thread_in_env(&env, &thr.id).is_some() {
+            return true;
+        }
+        if self
+            .master_feed
+            .known_automation_threads
+            .contains(&(env.clone(), thr.id.clone()))
+        {
+            return true;
+        }
+        timeline_is_automation_originated(self.timeline_slice_in_env(&env, &thr.id))
+    }
+
+    /// Fast check for whether any non-deleted, listed, non-snoozed automation thread exists across
+    /// connected environments (used to keep `HubFrom::Automations` valid while avoiding a full
+    /// projection pass on every `hub_from()` read).
+    fn has_any_hub_automation_thread(&self) -> bool {
+        let focused = norm_env_id(&self.environment.environment_id);
+        if self.threads.iter().any(|t| {
+            t.deleted_at.is_none()
+                && t.is_listed()
+                && !t.is_snoozed()
+                && !self.is_master_on(&focused, &t.id)
+                && !self.draft_threads.contains(&t.id)
+                && self.is_automation_thread_in_env(&focused, t)
+        }) {
+            return true;
+        }
+        self.other_servers.list().iter().any(|other| {
+            if matches!(other.reach, super::Reach::Refused(_)) {
+                return false;
+            }
+            let env = norm_env_id(&other.id);
+            other.threads.iter().any(|t| {
+                t.deleted_at.is_none()
+                    && t.is_listed()
+                    && !t.is_snoozed()
+                    && !self.is_master_on(&env, &t.id)
+                    && !other.live.draft_threads.contains(&t.id)
+                    && self.is_automation_thread_in_env(&env, t)
+            })
+        })
+    }
+
+    /// Returns `(active_automation_rows, has_any_row_or_receipt)` for `proj`.
+    pub fn hub_automation_counts_in(proj: &HqProjection) -> (usize, bool) {
+        let mut active_rows = 0usize;
+        let mut has_receipt = false;
+        for band in &proj.bands {
+            active_rows += band.rows.iter().filter(|r| r.is_automation).count();
+            if !has_receipt && band.receipts.iter().any(|r| r.is_automation) {
+                has_receipt = true;
+            }
+        }
+        (active_rows, active_rows > 0 || has_receipt)
     }
 
     /// Resolves a thread's full live PR stack (worst-first: `ChecksFailed`, `Conflicting`,
@@ -4900,6 +5053,7 @@ impl AppState {
                         happened_ms: e.happened_ms,
                         merged_pr: Some((repository.clone(), *number)),
                         custom_event: None,
+                        is_automation: false,
                     },
                     e.after_master_msg_id.clone(),
                     e.id.starts_with("seed/"),
@@ -4916,6 +5070,7 @@ impl AppState {
 
             // 2. Settled / archived threads always go to band receipts.
             if thr.is_settled() || thr.is_archived() {
+                let is_automation = self.is_automation_thread_in_env(&env, thr);
                 raw_receipts.push((
                     HqReceiptItem {
                         entry_id: e.id.clone(),
@@ -4924,6 +5079,7 @@ impl AppState {
                         happened_ms: e.happened_ms,
                         merged_pr: None,
                         custom_event: None,
+                        is_automation,
                     },
                     e.after_master_msg_id.clone(),
                     e.id.starts_with("seed/"),
@@ -5290,6 +5446,7 @@ impl AppState {
                 HqRowLevel::Read
             };
             let is_running = running_set.contains(&(acc.env_id.clone(), acc.thread_id.clone()));
+            let is_automation = self.is_automation_thread_in_env(&acc.env_id, thr);
             let is_suppressed = !is_running
                 && decide_reason.is_none()
                 && acc.woke_at_ms.is_none()
@@ -5310,6 +5467,7 @@ impl AppState {
                 level,
                 decide_reason,
                 is_running,
+                is_automation,
                 prs,
                 finish_count: acc.finish_count,
                 sort_ms: acc.sort_ms,
@@ -5359,6 +5517,7 @@ impl AppState {
                             thread_id: ev.thread_id.clone(),
                             can_reopen: ev.resolved && ev.level != CustomEventLevel::Receipt,
                         }),
+                        is_automation: false,
                     },
                     ev.after_master_msg_id.clone(),
                     false,
@@ -5494,7 +5653,11 @@ impl AppState {
                     .map(|t| self.project_title_in_env(&r.env_id, &t.project_id))
                     .unwrap_or_default();
                 repos.insert(if repo.is_empty() {
-                    "General".to_owned()
+                    if r.is_automation {
+                        "Automations".to_owned()
+                    } else {
+                        "General".to_owned()
+                    }
                 } else {
                     repo
                 });
@@ -5631,10 +5794,20 @@ impl AppState {
 
     pub(crate) fn current_visible_master_refs(&self) -> Vec<MasterStreamRef> {
         let proj = self.project_hq_stream();
+        let from = self.hub_from();
         let mut flat: Vec<&HqThreadRow> = proj
             .bands
             .iter()
             .flat_map(|b| b.rows.iter())
+            .filter(|row| match &from {
+                HubFrom::Everything => !row.is_automation || row.is_automation_exception(),
+                HubFrom::Agents => !row.is_automation,
+                HubFrom::Automations => row.is_automation,
+                HubFrom::Source(source) => row
+                    .folded
+                    .iter()
+                    .any(|ev| ev.source.trim().eq_ignore_ascii_case(source)),
+            })
             .collect();
         flat.reverse();
 
@@ -6510,6 +6683,7 @@ impl AppState {
             {
                 HubFrom::Everything
             }
+            HubFrom::Automations if !self.has_any_hub_automation_thread() => HubFrom::Everything,
             from => from.clone(),
         }
     }

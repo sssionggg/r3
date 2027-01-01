@@ -1018,6 +1018,7 @@ impl AppState {
                     self.send_live(ClientCommand::FetchHostCloudLinkState);
                 }
                 match self.active_tab {
+                    WorkspaceTab::Master if ws_live => self.ensure_hub_scheduled_tasks_subscribed(),
                     WorkspaceTab::PullRequests => self.refresh_prs_and_issues(),
                     WorkspaceTab::Automations => self.refresh_automations(),
                     WorkspaceTab::Usage => self.refresh_usage_summary(),
