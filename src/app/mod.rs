@@ -19,6 +19,7 @@ mod events;
 mod file_edit;
 mod file_tree;
 pub mod github_onboarding;
+pub mod host_pressure;
 mod idle_cache;
 mod issue_detail;
 mod item_details;
@@ -76,6 +77,7 @@ pub use confirm_delete::DeleteTarget;
 pub use confirm_rollback::{PendingRollback, RollbackTarget};
 pub use file_edit::{FileEdit, UnsavedFile};
 pub use file_tree::{FileTreeNode, FolderNote, WorkspaceTree};
+pub use host_pressure::{HeavyAgentRow, HostResourcesState, StrainedHost};
 pub use idle_cache::{SeenThreadRun, threads_that_went_idle};
 pub use diff_scopes::DiffCommits;
 pub use env_catalog::{route_address_display, route_label};
@@ -174,7 +176,8 @@ use crate::demo::build_demo_workspace;
 use crate::local_server::DiscoveredLocalServer;
 use crate::protocol::{
     AuthAccessSnapshot, AuthPairingCredentialResult, AuthSessionState, CachedThreadPage,
-    DefaultModels, DiffScope, EnvironmentDescriptor, HostPressure, IssueDetail, IssueEntry,
+    DefaultModels, DiffScope, EnvironmentDescriptor, HostFreezeNotice, HostPressure, IssueDetail,
+    IssueEntry,
     LineNote, ModelSelection, PeerLinkSummary, ProjectContentMatch, ProjectEntry, ProjectShell,
     ProviderOptionDescriptor, PullRequestEntry, PullRequestPreview, ResolvedThreadPr,
     ScheduledTaskSummary, ScriptSettings, ServerProvider, ThreadSearchMatch,
@@ -786,6 +789,19 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub preferred_editor: Option<String>,
     /// Live host CPU/memory/IO/disk pressure streamed by `subscribeServerConfig`.
     pub host_pressure: Option<HostPressure>,
+    /// Live host CPU/memory/disk readings polled via `server.getHostResources`.
+    pub host_resources: HostResourcesState,
+    /// Open state for the top-bar host overload warning popover.
+    pub host_pressure_popover_open: bool,
+    /// Last minute bucket observed for timed host-pressure hide expiration.
+    pub host_pressure_last_tick_min: i64,
+    /// `(environment_id, detected_at)` pairs already announced as host-freeze toasts.
+    pub shown_event_loop_stalls: HashSet<(String, String)>,
+    /// Active warning toast describing a recent server event-loop stall (host freeze).
+    pub host_freeze_toast: Option<HostFreezeNotice>,
+    pub host_freeze_toast_expires_at: Option<Instant>,
+    /// `(environment_id, thread_id)` remote force-stop calls currently in flight.
+    pub force_stopping_elsewhere: HashSet<(String, String)>,
     /// Measured `serverTime - localTime` clock offset in milliseconds (from config/probe).
     pub server_clock_offset_ms: Option<i64>,
     /// Tracks listed threads' working/run state across shell updates to prefetch newly-idle pages.
@@ -976,6 +992,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     quit_keys: Option<std::sync::mpsc::Receiver<(QuitKey, Instant)>>,
     // Native OS integrations: focus/Dock badge, wake/network recovery, pop-out windows
     pub window_focused: bool = true,
+    pub window_visible: bool = true,
     pub main_window_hidden: bool,
     pub focused_popout_windows: HashSet<String>,
     pub last_applied_dock_badge: Option<u32>,
@@ -2279,6 +2296,8 @@ impl AppState {
         self.run_stops.clear();
         self.force_stopping.clear();
         self.host_pressure = None;
+        self.host_resources.reset();
+        self.host_pressure_popover_open = false;
         self.seen_thread_runs.clear();
         self.cached_thread_pages.clear();
         self.cached_thread_page_order.clear();
@@ -2631,6 +2650,7 @@ impl AppState {
 
     /// Releases the retained Retina damage-copy GPU texture when the window goes off screen.
     pub fn handle_visibility(&mut self, visible: bool, tx: &mut rune::Tx) {
+        self.window_visible = visible;
         if !visible {
             tx.release_damage_copy();
         }
@@ -3035,11 +3055,16 @@ impl AppState {
     }
 
     pub fn poll_banners(&mut self) -> bool {
+        let mut dirty = false;
         if self.notice_banner_expires_at.is_some_and(|dl| Instant::now() >= dl) {
             self.clear_notice_banner();
-            return true;
+            dirty = true;
         }
-        false
+        if self.host_freeze_toast_expires_at.is_some_and(|dl| Instant::now() >= dl) {
+            self.clear_host_freeze_toast();
+            dirty = true;
+        }
+        dirty
     }
 
     /// Hydrates non-secret workspace metadata from the local `0600` warm cache on cold start so

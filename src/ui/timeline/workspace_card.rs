@@ -417,6 +417,19 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     for sc in &side_chats {
         (sc.id.as_str(), sc.title.as_str(), sc.is_busy()).hash(&mut vh);
     }
+    s.connection.is_live().hash(&mut vh);
+    if let Some(res) = s.fresh_host_resources() {
+        1u8.hash(&mut vh);
+        res.hash_for_memo(&mut vh);
+    } else {
+        0u8.hash(&mut vh);
+    }
+    if let Some(hp) = s.host_pressure.as_ref() {
+        1u8.hash(&mut vh);
+        hp.hash_for_memo(&mut vh);
+    } else {
+        0u8.hash(&mut vh);
+    }
     let card_ver = vh.finish();
     Some(crate::ui::custom::memo("thread-workspace-card", card_ver, || {
         build_thread_workspace_card(s, thr, preparing_wt, false, false, k)
@@ -1061,6 +1074,12 @@ fn build_thread_workspace_card(
             sc_list,
             k,
         );
+    }
+
+    if let Some(load) = crate::ui::host_pressure::machine_load_rows(s, "card", k) {
+        card_col = card_col
+            .child(h_hairline(k).key("card-load-div"))
+            .child(col().w_full().px(14.0).py(8.0).child(load));
     }
 
     elevate_floating(card_col, k)

@@ -418,6 +418,7 @@ pub(super) enum PendingRpc {
     StatusBarUsage,
     ProviderLimits,
     WrappedHistory,
+    HostResources,
     SaveScheduledTask,
     RunScheduledTask {
         id: String,

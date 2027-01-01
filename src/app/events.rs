@@ -1132,6 +1132,7 @@ impl AppState {
                         self.connection = ConnectionState::Offline { label, detail };
                     }
                 }
+                self.host_resources.mark_disconnected();
                 self.scoped_diff_offline();
             }
             ClientEvent::ConnectHostSessionCached(sess) => {
@@ -1307,6 +1308,7 @@ impl AppState {
             ClientEvent::WsStatus(live) => {
                 if !live {
                     self.cancel_in_flight_workspace_snapshots();
+                    self.host_resources.mark_disconnected();
                     let cur_env = self.environment.environment_id.clone();
                     self.clear_master_prefetches_for_env(&cur_env);
                 }
@@ -1368,6 +1370,9 @@ impl AppState {
                     }
                     self.prefetch_open_threads_media();
                     self.ensure_active_workspace_snapshot(false);
+                    if self.shows_live_host_resources() {
+                        self.request_host_resources_if_needed(Instant::now(), true);
+                    }
                 }
             }
             ClientEvent::ServerConfigLoaded(cfg) => {
@@ -1375,15 +1380,40 @@ impl AppState {
                 self.usage_loading = false;
                 self.finish_refresh_spin(RefreshTarget::Providers);
                 self.finish_refresh_spin(RefreshTarget::Usage);
-                if let Some(on_demand) = cfg
+                if let Some(env) = cfg.environment.as_ref() {
+                    if let Some(on_demand) = env.capabilities.provider_workspace_snapshots_on_demand
+                    {
+                        self.environment
+                            .capabilities
+                            .provider_workspace_snapshots_on_demand = Some(on_demand);
+                    }
+                    if env.capabilities.host_pressure.is_some() {
+                        self.environment.capabilities.host_pressure = env.capabilities.host_pressure;
+                    }
+                    if env.capabilities.thread_force_stop.is_some() {
+                        self.environment.capabilities.thread_force_stop =
+                            env.capabilities.thread_force_stop;
+                    }
+                    if env.capabilities.thread_handoff_blocked.is_some() {
+                        self.environment.capabilities.thread_handoff_blocked =
+                            env.capabilities.thread_handoff_blocked;
+                    }
+                    if env.capabilities.host_pressure != Some(true) {
+                        self.host_pressure = None;
+                    }
+                }
+                let stall_env_id = self.environment.environment_id.clone();
+                let stall_label = cfg
                     .environment
                     .as_ref()
-                    .and_then(|e| e.capabilities.provider_workspace_snapshots_on_demand)
-                {
-                    self.environment
-                        .capabilities
-                        .provider_workspace_snapshots_on_demand = Some(on_demand);
-                }
+                    .map(|e| e.label.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| self.environment.label.clone());
+                self.observe_event_loop_stall(
+                    &stall_env_id,
+                    &stall_label,
+                    cfg.last_event_loop_stall.as_ref(),
+                );
                 self.scratch_workspace_root = cfg
                     .scratch_workspace_root
                     .filter(|root| !root.trim().is_empty());
@@ -1671,7 +1701,10 @@ impl AppState {
                 }
             }
             ClientEvent::HostPressureUpdated(pressure) => {
-                self.host_pressure = Some(pressure);
+                self.apply_host_pressure_update(*pressure);
+            }
+            ClientEvent::HostResourcesLoaded(snapshot) => {
+                self.host_resources.record_loaded(snapshot.map(|s| *s));
             }
             ClientEvent::ServerClockOffsetUpdated(offset_ms) => {
                 self.server_clock_offset_ms = Some(offset_ms);
@@ -4102,6 +4135,7 @@ impl AppState {
             },
             ClientEvent::Disconnected => {
                 let cur_env = self.environment.environment_id.clone();
+                self.host_resources.mark_disconnected();
                 self.clear_master_prefetches_for_env(&cur_env);
                 self.lose_browser_page();
                 self.panel_access.reset_server_jobs();

@@ -1549,6 +1549,9 @@ impl AppState {
             .then(|| self.home_master_thread_id().map(str::to_owned))
             .flatten();
         let mut learned_endpoints: Option<Vec<crate::protocol::ServerDirectEndpoint>> = None;
+        let mut event_loop_stall: Option<(String, crate::protocol::ServerEventLoopStall)> = None;
+        let mut remote_force_stop: Option<(String, Result<crate::protocol::ForceStopOutcome, String>)> =
+            None;
         let mut error_banner_msg: Option<String> = None;
         let mut revoked_url_to_scrub: Option<Option<String>> = None;
         let mut refresh_queued_change_err: Option<(String, Option<String>)> = None;
@@ -1614,6 +1617,34 @@ impl AppState {
             }
             ClientEvent::ServerConfigLoaded(cfg) => {
                 let cfg = *cfg;
+                if let Some(env) = cfg.environment.as_ref() {
+                    if env.capabilities.host_pressure.is_some() {
+                        server.live.environment.capabilities.host_pressure =
+                            env.capabilities.host_pressure;
+                    }
+                    if env.capabilities.thread_force_stop.is_some() {
+                        server.live.environment.capabilities.thread_force_stop =
+                            env.capabilities.thread_force_stop;
+                    }
+                    if env.capabilities.thread_handoff_blocked.is_some() {
+                        server.live.environment.capabilities.thread_handoff_blocked =
+                            env.capabilities.thread_handoff_blocked;
+                    }
+                    if env.capabilities.host_pressure != Some(true) {
+                        server.live.host_pressure = None;
+                    }
+                }
+                if let Some(stall) = cfg.last_event_loop_stall {
+                    let label = if server.label.trim().is_empty() {
+                        cfg.environment
+                            .as_ref()
+                            .map(|e| e.label.clone())
+                            .unwrap_or_default()
+                    } else {
+                        server.label.clone()
+                    };
+                    event_loop_stall = Some((label, stall));
+                }
                 if !cfg.providers.is_empty() {
                     server.live.providers = cfg.providers.into();
                     let on_demand = server
@@ -1649,8 +1680,20 @@ impl AppState {
                 None
             }
             ClientEvent::HostPressureUpdated(pressure) => {
-                server.live.host_pressure = Some(pressure);
+                if pressure.is_calm() {
+                    server.live.host_pressure = None;
+                } else {
+                    server.live.host_pressure = Some(*pressure);
+                }
                 return;
+            }
+            ClientEvent::HostResourcesLoaded(snapshot) => {
+                server.live.host_resources.record_loaded(snapshot.map(|s| *s));
+                return;
+            }
+            ClientEvent::ForceStopFinished { thread_id, result } => {
+                remote_force_stop = Some((thread_id, result));
+                None
             }
             ClientEvent::ServerClockOffsetUpdated(offset_ms) => {
                 server.live.server_clock_offset_ms = Some(offset_ms);
@@ -2729,6 +2772,7 @@ impl AppState {
                     *ws_live = live;
                 }
                 if !live {
+                    server.live.host_resources.mark_disconnected();
                     if !server.live.runtime_requests.sending.is_empty() {
                         server.live.runtime_requests.sending.clear();
                         error_banner_msg = Some(format!(
@@ -3024,7 +3068,14 @@ impl AppState {
                 .file_index_requested
                 .retain(|(e, _)| *e != norm_id);
             self.clear_master_prefetches_for_env(id);
-            if let Some(msg) = error_banner_msg {
+            if let Some((label, stall)) = event_loop_stall {
+            self.observe_event_loop_stall(id, &label, Some(&stall));
+        }
+        if let Some((thread_id, result)) = remote_force_stop {
+            self.force_stop_finished_elsewhere(id, &thread_id, result);
+            return;
+        }
+        if let Some(msg) = error_banner_msg {
                 self.set_error_banner(msg);
             }
             self.master_feed.bump();
@@ -3057,6 +3108,13 @@ impl AppState {
                 self.dock_badge_cache_key = None;
                 self.sync_dock_badge();
             }
+        }
+        if let Some((label, stall)) = event_loop_stall {
+            self.observe_event_loop_stall(id, &label, Some(&stall));
+        }
+        if let Some((thread_id, result)) = remote_force_stop {
+            self.force_stop_finished_elsewhere(id, &thread_id, result);
+            return;
         }
         if let Some(msg) = error_banner_msg {
             self.set_error_banner(msg);

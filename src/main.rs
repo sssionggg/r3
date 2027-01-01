@@ -105,6 +105,7 @@ fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     dirty |= s.poll_quit_hold(Instant::now(), webview::command_key_down(), tx);
     dirty |= s.poll_working_timers(tx);
     dirty |= s.poll_usage_summary(Instant::now(), tx);
+    dirty |= s.poll_host_pressure_and_resources(Instant::now(), tx);
     dirty |= s.poll_customizations(t, tx);
     s.sync_window_title();
     s.sync_dock_badge();

@@ -412,6 +412,10 @@ pub fn server_button(s: &AppState, has_name: bool, k: &Kit) -> El {
     let c = &k.c;
     let (status, color) = connection_status_look(&s.connection, k);
     let name = server_name(s);
+    let tip = match s.server_pressure_short_label(None, s.host_pressure_now_ms()) {
+        Some(strain) => format!("{name}: {status} · {strain}"),
+        None => format!("{name}: {status}"),
+    };
     let button = row()
         .role("button")
         .label(format!("{name}, {}. Servers and settings", status.to_lowercase()))
@@ -440,7 +444,7 @@ pub fn server_button(s: &AppState, has_name: bool, k: &Kit) -> El {
                 .shrink_by(0.0)
         }))
         .child(icon(&ICON_CHEVRON_DOWN, 10.0).color(c.icon_muted));
-    icon_tooltip(button, "nav-server", format!("{name}: {status}"), None, Placement::Bottom)
+    icon_tooltip(button, "nav-server", tip, None, Placement::Bottom)
 }
 
 /// The servers to go to, then settings, and what sets r3 up.
@@ -516,14 +520,24 @@ pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     };
     let (status, color) = connection_status_look(&s.connection, k);
     let is_live = s.connection.is_live();
+    let now_ms = s.host_pressure_now_ms();
+    let focused_strain = s.server_pressure_short_label(None, now_ms);
     let focused_name = server_name(s);
     let can_set_focused_home = show_home_controls && is_live && focused_env != home;
+    let focused_lead = if focused_strain.is_some() {
+        icon(&crate::ui::theme::ICON_ALERT_TRIANGLE, 12.0).color(c.warning.fg)
+    } else {
+        status_dot(color)
+    };
     let mut servers = col().key("nav-server-list").w_full().gap(1.0).child(
         item(
             format!("nav-server-item/{}", s.environment.environment_id),
-            status_dot(color),
+            focused_lead,
             focused_name.clone(),
-            detail(&s.environment.environment_id, (!is_live).then_some(status)),
+            detail(
+                &s.environment.environment_id,
+                if !is_live { Some(status) } else { focused_strain },
+            ),
             None,
         )
         .children(can_set_focused_home.then(|| set_home_btn(focused_env.clone(), &focused_name)))
@@ -537,14 +551,23 @@ pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     );
     for server in &choices {
         let is_live = server.reach == Some(Reach::Live);
-        let trouble = server.reach.map_or(Some("not connected"), Reach::trouble);
+        let strain = s.server_pressure_short_label(Some(&server.id), now_ms);
+        let trouble = server
+            .reach
+            .map_or(Some("not connected"), Reach::trouble)
+            .or(strain);
         let id = server.id.clone();
         let server_norm = norm_env_id(&server.id);
         let can_set_home = show_home_controls && is_live && server_norm != home;
+        let server_lead = if is_live && strain.is_some() {
+            icon(&crate::ui::theme::ICON_ALERT_TRIANGLE, 12.0).color(c.warning.fg)
+        } else {
+            status_dot(if is_live { c.success.fg } else { c.text_faint })
+        };
         servers = servers.child(
             item(
                 format!("nav-server-item/{}", server.id),
-                status_dot(if is_live { c.success.fg } else { c.text_faint }),
+                server_lead,
                 server.label.clone(),
                 detail(&server.id, trouble),
                 None,

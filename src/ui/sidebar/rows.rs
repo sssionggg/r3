@@ -634,6 +634,11 @@ pub(super) fn lab_thread_card(
         .map(|b| (b.state.as_str(), b.text.as_str(), b.primary.number))
         .hash(&mut hasher);
     hash_child_ask(child_ask, &mut hasher);
+    if let Some((ref agent, ranking)) = s.thread_host_pressure_culprit(None, &thread.id) {
+        (1u8, ranking, agent.memory_bytes, agent.cpu_cores.map(f64::to_bits)).hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
     sc_expanded.hash(&mut hasher);
     sc_collapsed.hash(&mut hasher);
     side_chats.len().hash(&mut hasher);
@@ -681,7 +686,9 @@ pub(super) fn lab_thread_card(
         if show_project_name {
             top_line = top_line.child(card_monogram(thread, project_title, can_operate, hovered, k));
         }
-        top_line = top_line.child(title_el);
+        top_line = top_line
+            .child(title_el)
+            .children(crate::ui::host_pressure::thread_culprit_icon(s, None, &thread.id, k));
         let show_actions = s.can_organize_threads() && (hovered || snooze_open);
         let card_fill = sidebar_row_fill(k, selected, hovered || snooze_open || menu_open);
         let mut card = col()
@@ -1121,6 +1128,11 @@ pub(super) fn lab_slim_row(
         .map(|b| (b.state.as_str(), b.text.as_str(), b.primary.number))
         .hash(&mut hasher);
     hash_child_ask(child_ask, &mut hasher);
+    if let Some((ref agent, ranking)) = s.thread_host_pressure_culprit(None, &thread.id) {
+        (1u8, ranking, agent.memory_bytes, agent.cpu_cores.map(f64::to_bits)).hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
     let version = hasher.finish();
 
     let build_row = |with_key: bool| {
@@ -1197,6 +1209,7 @@ pub(super) fn lab_slim_row(
             }
             t
         });
+        r = r.children(crate::ui::host_pressure::thread_culprit_icon(s, None, &thread.id, k));
         if with_key {
             r = r.key(format!("thread/{}", thread.id));
         }
@@ -2156,6 +2169,10 @@ pub(super) fn boring_thread_row(
     }
     if thread.is_pinned() {
         subtitle = format!("★ {subtitle}");
+    }
+    if let Some((agent, ranking)) = s.thread_host_pressure_culprit(None, &thread.id) {
+        let usage = crate::protocol::format_agent_usage(&agent, ranking);
+        subtitle = format!("▲ {usage} · {subtitle}");
     }
     let id = thread.id.clone();
     let id_dbl = thread.id.clone();
