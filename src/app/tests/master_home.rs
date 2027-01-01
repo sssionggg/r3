@@ -11543,3 +11543,424 @@ fn hub_mark_unread_remote_server_thread_via_context_menu_sheet_and_shortcut() {
     ));
     assert_eq!(row_level(&rt.state), Some(HqRowLevel::Read));
 }
+
+#[test]
+fn hub_pr_sheets_highlight_exact_custom_event_and_thread_rows_across_navigation() {
+    use super::harness::command;
+    use crate::protocol::{LatestVisibleMessage, epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _rx) = live();
+    let now_ms = epoch_ms_now();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.master_feed.custom_events.clear();
+    state.workflows.questions.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-core".to_owned(),
+        title: "orders-core-rs".to_owned(),
+        workspace_root: "/tmp/orders-core-rs".to_owned(),
+        ..Default::default()
+    });
+    state.projects.push(ProjectShell {
+        id: "proj-billing".to_owned(),
+        title: "billing-api".to_owned(),
+        workspace_root: "/tmp/billing-api".to_owned(),
+        ..Default::default()
+    });
+
+    // Background automation thread (`GitHub -> Hub`) that emits custom PR events AND a regular
+    // work thread (`t-order`) that owns PR #463 with ChangesRequested.
+    let mut t_gh = test_thread("t-gh-hub", "proj-core", "GitHub -> Hub");
+    t_gh.updated_at = iso8601_utc_from_epoch_ms(now_ms - 120_000);
+    t_gh.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 120_000).into());
+
+    let mut t_order = test_thread("t-order", "proj-billing", "Order router reads");
+    t_order.updated_at = iso8601_utc_from_epoch_ms(now_ms - 60_000);
+    t_order.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 60_000).into());
+    t_order
+        .pull_requests
+        .push(test_pr_link("acme/billing-api", 463));
+    t_order.latest_visible_message = Some(Box::new(LatestVisibleMessage {
+        role: "assistant".to_owned(),
+        text: "Reviewed PR #463 against reviewer feedback.".to_owned(),
+        updated_at: iso8601_utc_from_epoch_ms(now_ms - 60_000),
+    }));
+
+    state.threads.push(t_gh);
+    state.threads.push(t_order);
+
+    let make_pr_entry = |repo: &str, number: u64, title: &str, review: Option<&str>| {
+        PullRequestEntry {
+            project_id: "proj-core".to_owned(),
+            host: "github.com".to_owned(),
+            repository: repo.to_owned(),
+            number,
+            title: title.to_owned(),
+            url: format!("https://github.com/{repo}/pull/{number}"),
+            state: "open".to_owned(),
+            head_branch: format!("feat/{number}"),
+            base_branch: "main".to_owned(),
+            updated_at: iso8601_utc_from_epoch_ms(now_ms - 30_000),
+            checks_state: Some("passing".to_owned()),
+            review_decision: review.map(str::to_owned),
+            mergeability: "mergeable".to_owned(),
+            additions: 18,
+            deletions: 4,
+            ..Default::default()
+        }
+    };
+    state.pull_requests.push(make_pr_entry(
+        "acme/orders-core-rs",
+        3855,
+        "Can merge #3855",
+        Some("approved"),
+    ));
+    state.pull_requests.push(make_pr_entry(
+        "acme/orders-core-rs",
+        3871,
+        "Can merge #3871",
+        Some("approved"),
+    ));
+    state.pull_requests.push(make_pr_entry(
+        "acme/billing-api",
+        463,
+        "Order router reads",
+        Some("changes-requested"),
+    ));
+
+    // Seed thread rows + three custom GitHub PR events (two distinct events on PR #3871 to verify
+    // source-event disambiguation, all referencing `t-gh-hub` as `via GitHub -> Hub`).
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-order-pr".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-order".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/billing-api".to_owned(),
+            number: 463,
+            change: PrFlipKind::ChangesRequested,
+        },
+        happened_ms: now_ms - 55_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-gh-hub-done".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-gh-hub".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: None,
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 115_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    state.push_hub_custom_events(
+        vec![
+            CustomEventInput {
+                key: Some("gh:3855".to_owned()),
+                level: CustomEventLevel::Unread,
+                source: Some("github".to_owned()),
+                title: Some("Can merge #3855".to_owned()),
+                badge: Some("Ready".to_owned()),
+                repo: Some("acme/orders-core-rs".to_owned()),
+                pr: Some(3855),
+                happened_ms: Some(now_ms - 40_000),
+                ..Default::default()
+            },
+            CustomEventInput {
+                key: Some("gh:3871-ready".to_owned()),
+                level: CustomEventLevel::Unread,
+                source: Some("github".to_owned()),
+                title: Some("Can merge #3871".to_owned()),
+                badge: Some("Ready".to_owned()),
+                repo: Some("acme/orders-core-rs".to_owned()),
+                pr: Some(3871),
+                happened_ms: Some(now_ms - 30_000),
+                ..Default::default()
+            },
+            CustomEventInput {
+                key: Some("gh:3871-review".to_owned()),
+                level: CustomEventLevel::Unread,
+                source: Some("github".to_owned()),
+                title: Some("New approval on #3871".to_owned()),
+                badge: Some("Approved".to_owned()),
+                repo: Some("acme/orders-core-rs".to_owned()),
+                pr: Some(3871),
+                happened_ms: Some(now_ms - 20_000),
+                ..Default::default()
+            },
+        ],
+        Some(crate::app::HubEventOrigin {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-gh-hub".to_owned(),
+            message_id: Some("m-gh-1".to_owned()),
+            run_id: None,
+            default_suppress_thread_row: false,
+            allow_alert: false,
+        }),
+    );
+    let ev_3855 = event_id(&state, "gh:3855");
+    let ev_3871 = event_id(&state, "gh:3871-ready");
+    let ev_3871_dup = event_id(&state, "gh:3871-review");
+
+    state.switch_tab(WorkspaceTab::Master);
+    state.sidebar.set_open(true);
+    let mut rt = sized(state, 1600.0, 900.0);
+    let sel_fill = crate::ui::theme::selection_fill(&crate::ui::theme::t3_kit(true));
+
+    let hit_3855 = format!("master-custom-hit/{ev_3855}");
+    let hit_3871 = format!("master-custom-hit/{ev_3871}");
+    let hit_3871_dup = format!("master-custom-hit/{ev_3871_dup}");
+    let hit_order = "master-row-hit/env-home/t-order";
+    let hit_gh_hub = "master-row-hit/env-home/t-gh-hub";
+
+    // At rest, no Hub row is highlighted.
+    for key in [&hit_3855, &hit_3871, &hit_3871_dup] {
+        assert_eq!(info(&rt, key).fill, rune::Color::TRANSPARENT, "{key} at rest");
+    }
+    assert_eq!(info(&rt, hit_order).fill, rune::Color::TRANSPARENT);
+    assert_eq!(info(&rt, hit_gh_hub).fill, rune::Color::TRANSPARENT);
+
+    let park_pointer = |rt: &mut Runtime<AppState>| {
+        rt.pointer_move(1400.0, 400.0);
+        settle_frames(rt, 30);
+    };
+
+    // 1. Clicking a GitHub custom PR row expands the docked PR sheet and highlights ONLY that row.
+    rt.click(&hit_3855);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert!(shows(&rt, "hub-dock-div"));
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/orders-core-rs#3855"))
+    );
+    assert_eq!(info(&rt, &hit_3855).fill, sel_fill, "active PR custom event must highlight");
+    assert_eq!(info(&rt, &hit_3871).fill, rune::Color::TRANSPARENT);
+    assert_eq!(info(&rt, &hit_3871_dup).fill, rune::Color::TRANSPARENT);
+    assert_eq!(info(&rt, hit_order).fill, rune::Color::TRANSPARENT);
+    assert_eq!(
+        info(&rt, hit_gh_hub).fill,
+        rune::Color::TRANSPARENT,
+        "background source thread row must not falsely highlight for custom event PRs"
+    );
+
+    // 2. Clicking a second GitHub PR row replaces the sheet laterally and moves the highlight.
+    rt.click(&hit_3871);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(info(&rt, &hit_3871).fill, sel_fill, "newly active PR custom event must highlight");
+    assert_eq!(info(&rt, &hit_3855).fill, rune::Color::TRANSPARENT);
+    assert_eq!(
+        info(&rt, &hit_3871_dup).fill,
+        rune::Color::TRANSPARENT,
+        "sibling custom event on the same PR #3871 must not double-highlight"
+    );
+
+    // 3. Clicking the sibling custom event's PR pill for the same PR #3871 shifts the highlight to it.
+    rt.click(&format!("master-custom-pr/{ev_3871_dup}"));
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &hit_3871_dup).fill, sel_fill);
+    assert_eq!(info(&rt, &hit_3871).fill, rune::Color::TRANSPARENT);
+
+    // 4. Cmd+[ navigation history restores the previously highlighted custom event row.
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &hit_3871).fill, sel_fill);
+    assert_eq!(info(&rt, &hit_3871_dup).fill, rune::Color::TRANSPARENT);
+
+    // 5. Clicking `Open #463` CTA on Thread row `t-order` highlights `t-order` while PR #463 is expanded.
+    rt.click("master-row-cta/env-home/t-order");
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/billing-api#463"))
+    );
+    assert_eq!(
+        info(&rt, hit_order).fill,
+        sel_fill,
+        "thread row must highlight when its PR is expanded via Open #N CTA"
+    );
+    assert_eq!(info(&rt, &hit_3871).fill, rune::Color::TRANSPARENT);
+
+    // 6. Esc pops PR #463 back to #3871 and restores highlight on `ev_3871`.
+    press(&mut rt, Key::Escape);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &hit_3871).fill, sel_fill);
+    assert_eq!(info(&rt, hit_order).fill, rune::Color::TRANSPARENT);
+
+    // 7. Clicking `#463 changes` pill directly on `t-order` after closing sheets highlights `t-order`.
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &hit_3871).fill, rune::Color::TRANSPARENT);
+    rt.click("master-row-pr/env-home/t-order/463");
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(
+        info(&rt, hit_order).fill,
+        sel_fill,
+        "thread row must highlight when its PR pill opens the PR sheet"
+    );
+
+    // 8. Peeking `t-order` as a thread sheet and stacking PR #463 on top keeps `t-order` highlighted.
+    rt.click(hit_order);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, hit_order).fill, sel_fill);
+    rt.click("master-row-pr/env-home/t-order/463");
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert_eq!(
+        info(&rt, hit_order).fill,
+        sel_fill,
+        "thread row must stay highlighted when its PR sheet stacks over its thread sheet"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_folded_events_and_receipt_rows_highlight_while_expanded() {
+    use crate::protocol::{epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    let now = epoch_ms_now();
+    state.sidebar.set_open(true);
+
+    // Add 3 folded events on `t-pr` PR #7 (newest visible, 2 earlier behind disclosure).
+    let about = |key: &str, title: &str, minutes: i64| CustomEventInput {
+        repo: Some("acme/api".to_owned()),
+        pr: Some(7),
+        happened_ms: Some(now - minutes * 60_000),
+        ..hub_event(key, title, CustomEventLevel::Unread)
+    };
+    state.push_hub_custom_events(
+        vec![
+            about("fold:1", "Earliest comment", 30),
+            about("fold:2", "Middle comment", 20),
+            about("fold:3", "Latest comment", 10),
+            CustomEventInput {
+                key: Some("rcpt:pr99".to_owned()),
+                level: CustomEventLevel::Receipt,
+                source: Some("github".to_owned()),
+                title: Some("Merged #99".to_owned()),
+                repo: Some("acme/api".to_owned()),
+                pr: Some(99),
+                happened_ms: Some(now - 5_000),
+                ..Default::default()
+            },
+        ],
+        None,
+    );
+    // Also add a merged linked-thread receipt so `Open PR` on a linked-thread receipt is verified.
+    let mut t_merged = test_thread("t-merged", "proj-api", "Shipped feature");
+    t_merged.settled_at = Some(iso8601_utc_from_epoch_ms(now - 2_000).into());
+    state.threads.push(t_merged);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-merged-88".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-merged".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/api".to_owned(),
+            number: 88,
+            change: PrFlipKind::Merged,
+        },
+        happened_ms: now - 2_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let fold_1 = event_id(&state, "fold:1");
+    let fold_3 = event_id(&state, "fold:3");
+    let rcpt_99 = event_id(&state, "rcpt:pr99");
+
+    let mut rt = sized(state, 1600.0, 900.0);
+    let sel_fill = crate::ui::theme::selection_fill(&crate::ui::theme::t3_kit(true));
+
+    let row_hit = "master-row-hit/env-home/t-pr";
+    let fold_1_key = format!("hub-folded/{fold_1}");
+    let fold_3_key = format!("hub-folded/{fold_3}");
+
+    let park_pointer = |rt: &mut Runtime<AppState>| {
+        rt.pointer_move(1400.0, 400.0);
+        settle_frames(rt, 30);
+    };
+
+    // 1. Clicking the visible folded sub-row highlights that sub-row without washing out its parent.
+    rt.click(&fold_3_key);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &fold_3_key).fill, sel_fill);
+    assert_eq!(info(&rt, row_hit).fill, rune::Color::TRANSPARENT);
+
+    // 2. Clicking `Open #7` inside the folded event sheet keeps that folded sub-row highlighted.
+    rt.click("hub-event-pr");
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_top_sheet_pr(), Some(("env-home", "acme/api#7")));
+    assert_eq!(info(&rt, &fold_3_key).fill, sel_fill);
+    assert_eq!(info(&rt, row_hit).fill, rune::Color::TRANSPARENT);
+
+    // 3. Expand earlier folded events, select `fold:1`, then collapse the fold: parent row lights up
+    //    so the hidden open folded event still has a visible indicator in the stream.
+    rt.click("master-row-fold/env-home/t-pr");
+    settle_frames(&mut rt, 20);
+    rt.click(&fold_1_key);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(info(&rt, &fold_1_key).fill, sel_fill);
+    assert_eq!(info(&rt, &fold_3_key).fill, rune::Color::TRANSPARENT);
+    assert_eq!(info(&rt, row_hit).fill, rune::Color::TRANSPARENT);
+
+    rt.click("master-row-fold/env-home/t-pr");
+    settle_frames(&mut rt, 20);
+    park_pointer(&mut rt);
+    assert!(rt.find(&fold_1_key).is_none());
+    assert_eq!(
+        info(&rt, row_hit).fill,
+        sel_fill,
+        "parent thread row must highlight when its open folded event is collapsed"
+    );
+
+    // 4. Open per-band receipts and verify both custom PR receipt and linked-thread merged PR receipt highlight.
+    rt.click("master-receipt-toggle/tail");
+    settle_frames(&mut rt, 20);
+    let rcpt_custom_key = format!("master-receipt-peek/tail/custom:{rcpt_99}");
+    let rcpt_merged_peek = "master-receipt-peek/tail/ev-merged-88";
+    let rcpt_merged_open = "master-receipt-open/tail/ev-merged-88";
+
+    rt.click(&rcpt_custom_key);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_top_sheet_pr(), Some(("env-home", "acme/api#99")));
+    assert_eq!(info(&rt, &rcpt_custom_key).fill, sel_fill);
+    assert_eq!(info(&rt, rcpt_merged_peek).fill, rune::Color::TRANSPARENT);
+
+    rt.click(rcpt_merged_open);
+    settle_frames(&mut rt, 30);
+    park_pointer(&mut rt);
+    assert_eq!(rt.state.master_top_sheet_pr(), Some(("env-home", "acme/api#88")));
+    assert_eq!(info(&rt, rcpt_merged_peek).fill, sel_fill);
+    assert_eq!(info(&rt, &rcpt_custom_key).fill, rune::Color::TRANSPARENT);
+    assert!(rt.duplicate_keys().is_empty());
+}

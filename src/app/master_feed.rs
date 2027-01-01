@@ -292,6 +292,9 @@ pub enum MasterSheetKind {
         pr_key: String,
         repository: String,
         number: u64,
+        /// Custom Hub event row that opened this PR sheet, when any, so Hub highlights that exact
+        /// event row instead of an unrelated background thread or sibling event on the same PR.
+        source_event_id: Option<String>,
     },
     Recap,
     /// What one custom Hub event says, and where events like it should land.
@@ -348,6 +351,7 @@ impl MasterSheetLayer {
         env_id: String,
         thread_id: Option<String>,
         pr: crate::protocol::ResolvedThreadPr,
+        source_event_id: Option<String>,
     ) -> Self {
         let pr_key = pr.key();
         let repository = pr.repository.clone();
@@ -360,6 +364,7 @@ impl MasterSheetLayer {
                 pr_key,
                 repository,
                 number,
+                source_event_id,
             },
             reply_input: crate::composer_md::new_edit(""),
             steer: false,
@@ -410,6 +415,20 @@ impl MasterSheetLayer {
                 pr_key: k,
                 ..
             } if norm_env_id(e) == norm_env_id(env_id) && k.eq_ignore_ascii_case(pr_key)
+        )
+    }
+
+    pub fn matches_pr_target(&self, env_id: &str, repository: &str, number: u64) -> bool {
+        matches!(
+            &self.kind,
+            MasterSheetKind::PullRequest {
+                env_id: e,
+                repository: repo,
+                number: num,
+                ..
+            } if norm_env_id(e) == norm_env_id(env_id)
+                && *num == number
+                && repo.trim().eq_ignore_ascii_case(repository.trim())
         )
     }
 }
@@ -5907,6 +5926,7 @@ impl AppState {
                     pr_key,
                     repository,
                     number,
+                    source_event_id,
                 } => {
                     let env = norm_env_id(env_id);
                     let existing_match = existing_layers
@@ -5934,7 +5954,13 @@ impl AppState {
                         .or_else(|| lateral_single_id.filter(|id| !used_ids.contains(id)))
                         .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
                     used_ids.push(id);
-                    MasterSheetLayer::pull_request(id, env, thread_id.clone(), pr)
+                    MasterSheetLayer::pull_request(
+                        id,
+                        env,
+                        thread_id.clone(),
+                        pr,
+                        source_event_id.clone(),
+                    )
                 }
                 MasterSheetKind::Recap => {
                     let id = existing_layers
@@ -6066,6 +6092,16 @@ impl AppState {
         thread_id: Option<String>,
         pr: crate::protocol::ResolvedThreadPr,
     ) {
+        self.push_master_sheet_pr_with_event(env_id, thread_id, pr, None);
+    }
+
+    pub fn push_master_sheet_pr_with_event(
+        &mut self,
+        env_id: String,
+        thread_id: Option<String>,
+        pr: crate::protocol::ResolvedThreadPr,
+        source_event_id: Option<String>,
+    ) {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
@@ -6086,14 +6122,26 @@ impl AppState {
             self.master_feed.sheet_stack.truncate(pos + 1);
             if let Some(top) = self.master_feed.sheet_stack.last_mut() {
                 top.pr = Some(Box::new(pr.clone()));
+                if let MasterSheetKind::PullRequest {
+                    thread_id: ref mut top_tid,
+                    source_event_id: ref mut top_ev,
+                    ..
+                } = top.kind
+                {
+                    *top_tid = thread_id.clone();
+                    *top_ev = source_event_id.clone();
+                }
             }
         } else if matches!(
             self.master_feed.sheet_stack.last().map(|l| &l.kind),
             Some(MasterSheetKind::PullRequest {
                 env_id: top_env,
                 thread_id: top_tid,
+                source_event_id: top_ev,
                 ..
-            }) if norm_env_id(top_env) == env && top_tid == &thread_id
+            }) if norm_env_id(top_env) == env
+                && ((top_tid == &thread_id && top_ev == &source_event_id)
+                    || (top_ev.is_some() && source_event_id.is_some()))
         ) {
             if let Some(top) = self.master_feed.sheet_stack.last_mut() {
                 let keep_id = top.id;
@@ -6102,6 +6150,7 @@ impl AppState {
                     env.clone(),
                     thread_id.clone(),
                     pr.clone(),
+                    source_event_id.clone(),
                 );
             }
         } else {
@@ -6109,12 +6158,15 @@ impl AppState {
                 self.master_feed.sheet_stack.remove(0);
             }
             let id = self.master_feed.alloc_sheet_id();
-            self.master_feed.sheet_stack.push(MasterSheetLayer::pull_request(
-                id,
-                env.clone(),
-                thread_id.clone(),
-                pr.clone(),
-            ));
+            self.master_feed
+                .sheet_stack
+                .push(MasterSheetLayer::pull_request(
+                    id,
+                    env.clone(),
+                    thread_id.clone(),
+                    pr.clone(),
+                    source_event_id.clone(),
+                ));
         }
         self.hydrate_master_sheet_pr(&env, thread_id, &pr);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
@@ -7671,6 +7723,20 @@ impl AppState {
             Some(MasterSheetKind::CustomEvent { event_id }) => {
                 Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.clone()))
             }
+            Some(MasterSheetKind::PullRequest {
+                env_id,
+                thread_id,
+                source_event_id,
+                ..
+            }) => {
+                if let Some(ev_id) = source_event_id {
+                    Some((CUSTOM_EVENT_ROW_ENV.to_owned(), ev_id.clone()))
+                } else {
+                    thread_id
+                        .as_ref()
+                        .map(|tid| (norm_env_id(env_id), tid.clone()))
+                }
+            }
             _ => None,
         };
         let current = shown
@@ -9001,7 +9067,7 @@ impl AppState {
                 .as_deref()
                 .map(norm_env_id)
                 .unwrap_or_else(|| self.home_master_env_id());
-            self.open_pr_from_master(&env, repo, num, ev.thread_id.as_deref(), tx);
+            self.open_pr_from_master_event(&env, repo, num, ev.thread_id.as_deref(), event_id, tx);
             return;
         }
         self.master_peek_custom_event(event_id);

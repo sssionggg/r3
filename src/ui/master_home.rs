@@ -294,8 +294,105 @@ fn hq_row_takeaway(s: &AppState, row: &HqThreadRow, thr: Option<&ThreadShell>) -
 }
 
 fn is_peeked_thread(s: &AppState, env_id: &str, thread_id: &str) -> bool {
-    s.master_top_sheet_thread()
-        .is_some_and(|(pe, pt)| norm_env_id(pe) == norm_env_id(env_id) && pt == thread_id)
+    let Some(top) = s.master_feed.sheet_stack.last() else {
+        return false;
+    };
+    match &top.kind {
+        MasterSheetKind::Thread {
+            env_id: pe,
+            thread_id: pt,
+            ..
+        } => norm_env_id(pe) == norm_env_id(env_id) && pt == thread_id,
+        MasterSheetKind::PullRequest {
+            env_id: pe,
+            thread_id: Some(pt),
+            source_event_id: None,
+            ..
+        } => norm_env_id(pe) == norm_env_id(env_id) && pt == thread_id,
+        _ => false,
+    }
+}
+
+fn is_peeked_custom_target(
+    s: &AppState,
+    event_id: &str,
+    row_env_id: Option<&str>,
+    repo: Option<&str>,
+    pr: Option<u64>,
+) -> bool {
+    let Some(top) = s.master_feed.sheet_stack.last() else {
+        return false;
+    };
+    match &top.kind {
+        MasterSheetKind::CustomEvent { event_id: top_id } => top_id == event_id,
+        MasterSheetKind::PullRequest {
+            env_id,
+            thread_id,
+            repository,
+            number,
+            source_event_id,
+            ..
+        } => {
+            if let Some(src_id) = source_event_id {
+                return src_id == event_id;
+            }
+            if thread_id.is_some() {
+                return false;
+            }
+            pr == Some(*number)
+                && repo
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .is_some_and(|r| r.eq_ignore_ascii_case(repository.trim()))
+                && {
+                    let resolved_env = row_env_id
+                        .map(norm_env_id)
+                        .unwrap_or_else(|| s.home_master_env_id());
+                    norm_env_id(env_id) == resolved_env
+                }
+        }
+        MasterSheetKind::Thread { .. } | MasterSheetKind::Recap => false,
+    }
+}
+
+fn is_peeked_custom_event(s: &AppState, row: &HqCustomEventRow) -> bool {
+    is_peeked_custom_target(
+        s,
+        &row.id,
+        row.env_id.as_deref(),
+        row.repo.as_deref(),
+        row.pr,
+    )
+}
+
+fn is_peeked_thread_row(s: &AppState, row_data: &HqThreadRow) -> bool {
+    if is_peeked_thread(s, &row_data.env_id, &row_data.thread_id) {
+        return true;
+    }
+    if let Some(MasterSheetKind::PullRequest {
+        env_id,
+        thread_id: None,
+        repository,
+        number,
+        source_event_id: None,
+        ..
+    }) = s.master_feed.sheet_stack.last().map(|layer| &layer.kind)
+        && norm_env_id(env_id) == norm_env_id(&row_data.env_id)
+        && row_data
+            .prs
+            .iter()
+            .any(|p| p.number == *number && p.repository.trim().eq_ignore_ascii_case(repository.trim()))
+    {
+        return true;
+    }
+    row_data.folded.len() > 1
+        && !s
+            .master_feed
+            .expanded_folds
+            .contains(&(row_data.env_id.clone(), row_data.thread_id.clone()))
+        && row_data.folded[1..]
+            .iter()
+            .any(|ev| is_peeked_custom_event(s, ev))
 }
 
 fn format_age_bucket(happened_ms: i64, now_sec: i64) -> String {
@@ -1351,6 +1448,7 @@ fn render_batch_card(
             row()
                 .key(format!("master-batch-member/{band_id}/{env_id}/{tid}"))
                 .role("button")
+                .a11y_selected(peeked)
                 .label(format!("Peek {title}"))
                 .w_full()
                 .px(6.0)
@@ -1360,11 +1458,15 @@ fn render_batch_card(
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .fill(if peeked {
-                    c.bg_accent.alpha(0.12)
+                    selection_fill(k)
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover_fill(c.layer_02)
+                .hover_fill(if peeked {
+                    selection_fill(k)
+                } else {
+                    c.layer_02
+                })
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.master_peek_thread(p_env.clone(), p_tid.clone());
                     s.focus_active_master_composer_in_window(tx);
@@ -1817,8 +1919,16 @@ fn render_receipt_drawer(
                 label.push_str(&format!(" · {sum}"));
             }
             let act_id = cev.id.clone();
+            let peeked = is_peeked_custom_target(
+                s,
+                &cev.id,
+                cev.env_id.as_deref(),
+                cev.repo.as_deref(),
+                cev.pr,
+            );
             let mut left_hit = row()
                 .key(format!("master-receipt-peek/{band_id}/{}", item.entry_id))
+                .a11y_selected(peeked)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -1828,6 +1938,11 @@ fn render_receipt_drawer(
                 .gap(8.0)
                 .radius(5.0)
                 .center_y()
+                .fill(if peeked {
+                    selection_fill(k)
+                } else {
+                    Color::TRANSPARENT
+                })
                 .child(row_glyph(
                     format!("master-receipt-glyph/{band_id}/{}", item.entry_id),
                     false,
@@ -1842,7 +1957,7 @@ fn render_receipt_drawer(
                         .shrink()
                         .min_w(0.0)
                         .font(k.ty.small)
-                        .color(c.text_muted)
+                        .color(if peeked { c.text_base } else { c.text_muted })
                         .truncate(),
                 )
                 .child(text(age).font(k.ty.small.mono()).color(c.text_faint).nowrap());
@@ -1851,7 +1966,11 @@ fn render_receipt_drawer(
                 .tab_stop(k)
                 .label(format!("Open {}", cev.title))
                 .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_02)
+                .hover_fill(if peeked {
+                    selection_fill(k)
+                } else {
+                    c.layer_02
+                })
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.activate_custom_hub_event(&act_id, tx);
                 });
@@ -1865,6 +1984,7 @@ fn render_receipt_drawer(
                     .map(norm_env_id)
                     .unwrap_or_else(|| s.home_master_env_id());
                 let o_tid = cev.thread_id.clone();
+                let o_ev_id = cev.id.clone();
                 line = line.child(
                     small_button(
                         format!("master-receipt-open/{band_id}/{}", item.entry_id),
@@ -1872,7 +1992,14 @@ fn render_receipt_drawer(
                         ButtonVariant::Ghost,
                     )
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_pr_from_master(&o_env, &repo, num, o_tid.as_deref(), tx);
+                        s.open_pr_from_master_event(
+                            &o_env,
+                            &repo,
+                            num,
+                            o_tid.as_deref(),
+                            &o_ev_id,
+                            tx,
+                        );
                     })
                     .build(k),
                 );
@@ -1932,19 +2059,22 @@ fn render_receipt_drawer(
             format!("{title} settled")
         };
 
-        let peeked = if linked_thread {
-            is_peeked_thread(s, &item.env_id, &item.thread_id)
-        } else if let Some((repo, num)) = &item.merged_pr {
-            let pr_key = format!("{repo}#{num}");
-            s.master_top_sheet_pr().is_some_and(|(pe, pk)| {
-                norm_env_id(pe) == norm_env_id(&item.env_id) && pk.eq_ignore_ascii_case(&pr_key)
-            })
-        } else {
-            false
-        };
+        let peeked = (linked_thread && is_peeked_thread(s, &item.env_id, &item.thread_id))
+            || item.merged_pr.as_ref().is_some_and(|(repo, num)| {
+                s.master_feed.sheet_stack.last().is_some_and(|layer| {
+                    matches!(
+                        &layer.kind,
+                        MasterSheetKind::PullRequest {
+                            source_event_id: None,
+                            ..
+                        }
+                    ) && layer.matches_pr_target(&item.env_id, repo, *num)
+                })
+            });
 
         let mut left_hit = row()
             .key(format!("master-receipt-peek/{band_id}/{}", item.entry_id))
+            .a11y_selected(peeked)
             .grow(1.0)
             .shrink()
             .min_w(0.0)
@@ -1955,7 +2085,7 @@ fn render_receipt_drawer(
             .radius(5.0)
             .center_y()
             .fill(if peeked {
-                c.bg_accent.alpha(0.12)
+                selection_fill(k)
             } else {
                 Color::TRANSPARENT
             })
@@ -1972,13 +2102,13 @@ fn render_receipt_drawer(
                     .shrink()
                     .min_w(0.0)
                     .font(k.ty.small)
-                    .color(c.text_muted)
+                    .color(if peeked { c.text_base } else { c.text_muted })
                     .truncate(),
             )
             .child(text(age).font(k.ty.small.mono()).color(c.text_faint).nowrap());
 
         let hover_bg = if peeked {
-            c.bg_accent.alpha(0.18)
+            selection_fill(k)
         } else {
             c.layer_02
         };
@@ -2358,7 +2488,7 @@ fn render_thread_row(
     let age = format_age_bucket(row_data.sort_ms, now_sec);
     let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(env_id);
     let env_label = is_remote.then(|| s.env_label_for(env_id));
-    let peeked = is_peeked_thread(s, env_id, thread_id);
+    let peeked = is_peeked_thread_row(s, row_data);
     let hovered = s
         .master_feed
         .hovered_row_key
@@ -2538,11 +2668,15 @@ fn render_thread_row(
                 .key(format!("master-row-title/{env_id}/{thread_id}"))
                 .shrink()
                 .min_w(0.0)
-                .font(if is_read { k.ty.ui } else { k.ty.ui_medium })
-                .color(if is_read {
-                    if peeked { c.text_base } else { c.text_muted }
+                .font(if !is_read || peeked {
+                    k.ty.ui_medium
                 } else {
+                    k.ty.ui
+                })
+                .color(if peeked || !is_read {
                     c.text_strong
+                } else {
+                    c.text_muted
                 })
                 .truncate(),
         )
@@ -2884,6 +3018,7 @@ fn render_thread_row(
     let inner = col()
         .key(format!("master-row-hit/{env_id}/{thread_id}"))
         .role("button")
+        .a11y_selected(peeked)
         .label(format!("Peek {title}"))
         .w_full()
         .pl(6.0)
@@ -2961,8 +3096,13 @@ fn render_folded_events(s: &AppState, row_data: &HqThreadRow, k: &Kit) -> Option
     let line = |ev: &HqCustomEventRow| {
         let id = ev.id.clone();
         let ctx_id = ev.id.clone();
+        let ev_peeked = is_peeked_custom_event(s, ev);
         let is_new = ev.level == HqRowLevel::Unread;
-        let color = if is_new { c.text_base } else { c.text_faint };
+        let color = if is_new || ev_peeked {
+            c.text_base
+        } else {
+            c.text_faint
+        };
         let mut words = ev.title.clone();
         if let Some(summary) = ev.summary.as_deref().filter(|w| !w.is_empty()) {
             words = format!("{words} · {summary}");
@@ -2970,6 +3110,7 @@ fn render_folded_events(s: &AppState, row_data: &HqThreadRow, k: &Kit) -> Option
         row()
             .key(format!("hub-folded/{}", ev.id))
             .role("button")
+            .a11y_selected(ev_peeked)
             .label(format!("Open {}", ev.title))
             .grow(1.0)
             .shrink()
@@ -2979,7 +3120,16 @@ fn render_folded_events(s: &AppState, row_data: &HqThreadRow, k: &Kit) -> Option
             .radius(4.0)
             .center_y()
             .cursor(Cursor::Pointer)
-            .hover_fill(c.layer_02)
+            .fill(if ev_peeked {
+                selection_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(if ev_peeked {
+                selection_fill(k)
+            } else {
+                c.layer_02
+            })
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.master_peek_custom_event(&id);
                 s.focus_active_master_composer_in_window(tx);
@@ -3090,11 +3240,7 @@ fn render_custom_event_row(
         .focused_row_key
         .as_ref()
         .is_some_and(|(fe, ft)| fe == CUSTOM_EVENT_ROW_ENV && ft == ev_id);
-    let peeked = s
-        .master_feed
-        .sheet_stack
-        .last()
-        .is_some_and(|layer| layer.matches_custom_event(ev_id));
+    let peeked = is_peeked_custom_event(s, row_data);
     let context_open = s
         .master_feed
         .context_menu_target
@@ -3205,7 +3351,14 @@ fn render_custom_event_row(
                 )
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.mark_custom_hub_event_read(&read_id);
-                    s.open_pr_from_master(&o_env, &repo, num, o_tid.as_deref(), tx);
+                    s.open_pr_from_master_event(
+                        &o_env,
+                        &repo,
+                        num,
+                        o_tid.as_deref(),
+                        &read_id,
+                        tx,
+                    );
                 })
                 .build(k),
             )
@@ -3274,7 +3427,11 @@ fn render_custom_event_row(
             text(source_label(&row_data.source))
                 .max_w(if narrow { 68.0 } else { 110.0 })
                 .font(k.ty.small_medium)
-                .color(if is_read { c.text_faint } else { c.text_muted })
+                .color(if is_read && !peeked {
+                    c.text_faint
+                } else {
+                    c.text_muted
+                })
                 .truncate(),
         );
     }
@@ -3284,11 +3441,15 @@ fn render_custom_event_row(
                 .key(format!("master-custom-title/{ev_id}"))
                 .shrink()
                 .min_w(0.0)
-                .font(if is_read { k.ty.ui } else { k.ty.ui_medium })
-                .color(if is_read {
-                    if peeked { c.text_base } else { c.text_muted }
+                .font(if !is_read || peeked {
+                    k.ty.ui_medium
                 } else {
+                    k.ty.ui
+                })
+                .color(if peeked || !is_read {
                     c.text_strong
+                } else {
+                    c.text_muted
                 })
                 .truncate(),
         )
@@ -3361,7 +3522,14 @@ fn render_custom_event_row(
                 .hover_fill(c.layer_03)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.mark_custom_hub_event_read(&read_id);
-                    s.open_pr_from_master(&o_env, &repo, num, o_tid.as_deref(), tx);
+                    s.open_pr_from_master_event(
+                        &o_env,
+                        &repo,
+                        num,
+                        o_tid.as_deref(),
+                        &read_id,
+                        tx,
+                    );
                 })
                 .child(
                     text(format!("#{num}"))
@@ -3573,6 +3741,7 @@ fn render_custom_event_row(
     let inner = col()
         .key(format!("master-custom-hit/{ev_id}"))
         .role("button")
+        .a11y_selected(peeked)
         .label(format!("Open {}", row_data.title))
         .w_full()
         .pl(6.0)
@@ -5448,6 +5617,7 @@ fn render_top_sheet_contents(
             pr_key,
             repository,
             number,
+            ..
         } => {
             let cur_env = norm_env_id(env_id);
             let owner_thread = thread_id
@@ -6708,11 +6878,11 @@ fn custom_event_sheet(
     if ev.has_pr_target()
         && let (Some(repo), Some(pr)) = (ev.repo.clone(), ev.pr)
     {
-        let (env, tid) = (env.clone(), ev.thread_id.clone());
+        let (env, tid, ev_id) = (env.clone(), ev.thread_id.clone(), ev.id.clone());
         actions = actions.child(
             small_button("hub-event-pr", format!("Open #{pr}"), ButtonVariant::Ghost)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_pr_from_master(&env, &repo, pr, tid.as_deref(), tx);
+                    s.open_pr_from_master_event(&env, &repo, pr, tid.as_deref(), &ev_id, tx);
                 })
                 .build(k),
         );
