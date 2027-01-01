@@ -1981,13 +1981,14 @@ pub fn check_box(checked: bool, k: &Kit) -> El {
 /// How far a scrolling list fades out toward an edge with more under it.
 pub const SCROLL_FADE: f32 = 22.0;
 
-/// The app's button: the kit's, with an outline that shows on a card, a filled look for actions
-/// that destroy something, and a disabled primary button quieter than an enabled one.
+/// The app's button: the kit's, with an outline that shows on a card, a filled look for accent
+/// and destructive actions, and a disabled primary button quieter than an enabled one.
 pub struct Button {
     inner: rune_kit::Button,
     variant: ButtonVariant,
     disabled: bool,
     destructive: bool,
+    accent: bool,
     key: Option<String>,
 }
 
@@ -1998,6 +1999,7 @@ impl Button {
             variant: ButtonVariant::default(),
             disabled: false,
             destructive: false,
+            accent: false,
             key: None,
         }
     }
@@ -2018,6 +2020,12 @@ impl Button {
     /// Fills the button red: pressing it loses something for good.
     pub fn destructive(mut self) -> Self {
         self.destructive = true;
+        self
+    }
+
+    /// Fills the button with the theme's accent color and high-contrast ink for primary CTAs.
+    pub fn accent(mut self) -> Self {
+        self.accent = true;
         self
     }
 
@@ -2056,6 +2064,7 @@ impl Button {
     fn skin(&self, k: &Kit) -> Option<ButtonSkin> {
         let c = &k.c;
         let filled = self.destructive
+            || self.accent
             || matches!(self.variant, ButtonVariant::Contrast | ButtonVariant::Submit);
         if filled && self.disabled {
             return Some(
@@ -2077,6 +2086,32 @@ impl Button {
                     .pressed(Color::BLACK.alpha(0.14))
                     .ink(Color::WHITE)
                     .icon(Color::WHITE),
+            );
+        }
+        if self.accent {
+            let fill = c.bg_accent;
+            let ink = on_accent_ink(rune_kit::over(fill, c.bg_deep));
+            let light_ink = ink.luminance() > 0.5;
+            return Some(
+                ButtonSkin::for_variant(k, ButtonVariant::Contrast)
+                    .fill(fill)
+                    .sheen(Some([k.light_on(0.08, fill), k.light(0.0)]))
+                    .ring(Some((
+                        1.0,
+                        if light_ink {
+                            k.light_on(0.14, fill)
+                        } else {
+                            Color::BLACK.alpha(0.12)
+                        },
+                    )))
+                    .hover(if light_ink {
+                        Color::WHITE.alpha(0.12)
+                    } else {
+                        Color::BLACK.alpha(0.08)
+                    })
+                    .pressed(Color::BLACK.alpha(0.14))
+                    .ink(ink)
+                    .icon(ink),
             );
         }
         match self.variant {
@@ -2118,6 +2153,19 @@ pub fn small_button(
         .variant(variant)
         .control_size(ControlSize::Small)
         .key(key)
+}
+
+/// White or black ink chosen for higher WCAG contrast on an accent fill (white on T3's dark/light
+/// blue accents; black on bright custom theme accents).
+pub fn on_accent_ink(fill: Color) -> Color {
+    let lum = fill.luminance();
+    let white_ratio = 1.05 / (lum + 0.05);
+    let black_ratio = (lum + 0.05) / 0.05;
+    if white_ratio >= black_ratio {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    }
 }
 
 /// The red under white text on a button that destroys something: dark enough to read on, unlike
@@ -2221,7 +2269,21 @@ mod tests {
             let off = Button::new("Save").variant(ButtonVariant::Contrast).disabled(true);
             assert!(off.skin(&k).is_some(), "a primary button that is off has its own quiet look");
             assert!(Button::new("Save").variant(ButtonVariant::Contrast).skin(&k).is_none());
+
+            let accent = Button::new("New work").accent();
+            let skin = accent.skin(&k).expect("accent button supplies an explicit skin");
+            assert_eq!(skin.fill, k.c.bg_accent);
+            assert!(
+                contrast(skin.ink, skin.fill) >= 4.5,
+                "accent button ink clears WCAG AA, dark {dark}: {:?}",
+                skin.ink
+            );
+            let accent_off = Button::new("New work").accent().disabled(true);
+            let off_skin = accent_off.skin(&k).expect("disabled accent button uses quiet disabled skin");
+            assert_eq!(off_skin.fill, k.c.layer_02);
         }
+        assert_eq!(on_accent_ink(Color::srgb(0xfbbf24)), Color::BLACK);
+        assert_eq!(on_accent_ink(Color::srgb(0x346bf1)), Color::WHITE);
     }
 
     #[test]

@@ -48,6 +48,7 @@ rail-shell
      master-live-chip/*
      master-ambient-needs
      master-header-new-work
+      icon
       label
     master-home-header-div
    page-row
