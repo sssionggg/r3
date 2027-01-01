@@ -1141,7 +1141,6 @@ impl AppState {
     ) {
         self.master_feed.close_pr_picker();
         self.seed_nav_history_for_master_exit();
-        self.clear_master_sheets_without_focus();
         let env = norm_env_id(env_id);
         let target_env = if norm_env_id(&self.environment.environment_id) == env {
             None
@@ -1149,6 +1148,7 @@ impl AppState {
             Some(env)
         };
         self.switch_tab(WorkspaceTab::PullRequests);
+        self.clear_master_sheets_without_focus();
         self.open_thread_pr_in_env(None, target_env, pr);
         self.apply_pending_layout_effects(tx);
     }
@@ -1157,14 +1157,18 @@ impl AppState {
     pub fn open_thread_from_master(&mut self, env_id: &str, thread_id: &str, tx: &mut Tx) {
         self.master_feed.close_pr_picker();
         self.seed_nav_history_for_master_exit();
-        self.clear_master_sheets_without_focus();
         let env = norm_env_id(env_id);
         if norm_env_id(&self.environment.environment_id) == env {
             self.open_listed_thread(thread_id);
         } else if self.focus_environment(&env, Some(thread_id.to_owned())) {
-            self.switch_tab(WorkspaceTab::Chat);
+            if self.active_tab != WorkspaceTab::Chat {
+                self.switch_tab(WorkspaceTab::Chat);
+            }
         } else {
             self.open_thread_elsewhere(&env, thread_id);
+        }
+        if !self.is_master_page_active() {
+            self.clear_master_sheets_without_focus();
         }
         self.apply_pending_layout_effects(tx);
     }
@@ -1176,7 +1180,6 @@ impl AppState {
     pub fn open_secret_owning_thread(&mut self, env_id: &str, thread_id: &str, tx: &mut Tx) {
         self.master_feed.close_pr_picker();
         self.seed_nav_history_for_master_exit();
-        self.clear_master_sheets_without_focus();
         self.master.open = false;
         self.close_modals();
         let env = norm_env_id(env_id);
@@ -1186,9 +1189,14 @@ impl AppState {
                 self.switch_tab(WorkspaceTab::Chat);
             }
         } else if self.focus_environment(&env, Some(thread_id.to_owned())) {
-            self.switch_tab(WorkspaceTab::Chat);
+            if self.active_tab != WorkspaceTab::Chat {
+                self.switch_tab(WorkspaceTab::Chat);
+            }
         } else {
             self.open_thread_elsewhere(&env, thread_id);
+        }
+        if !self.is_master_page_active() {
+            self.clear_master_sheets_without_focus();
         }
         self.apply_pending_layout_effects(tx);
     }

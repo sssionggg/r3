@@ -1264,11 +1264,9 @@ impl AppState {
                     self.open_side_chat_from_sidebar(&id);
                 } else {
                     self.select_thread(id);
-                    self.active_tab = WorkspaceTab::Chat;
                 }
             }
             PaletteAction::OpenThreadElsewhere { server, thread } => {
-                self.active_tab = WorkspaceTab::Chat;
                 self.open_thread_elsewhere(&server, &thread);
             }
             PaletteAction::OpenFile { path, line } => self.open_picked_file(path, line),
@@ -1287,7 +1285,9 @@ impl AppState {
                         let _ = self.focus_environment(eid, Some(tid));
                     }
                 }
-                self.active_tab = WorkspaceTab::Chat;
+                if self.active_tab != WorkspaceTab::Chat {
+                    self.switch_tab(WorkspaceTab::Chat);
+                }
                 self.open_pull_request_entry_in_env(env_id, &pr);
             }
             PaletteAction::OpenIssue(issue) => {

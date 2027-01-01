@@ -932,3 +932,259 @@ fn consolidated_hub_unifies_full_width_status_ribbon_sidebar_and_feed() {
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn nav_history_tracks_drafts_launches_forks_panels_right_panels_pruning_and_resets() {
+    let mut state = connected();
+    let t0 = state.threads[0].id.clone();
+    let t1 = state.threads[1].id.clone();
+    let t2 = state.threads[2].id.clone();
+
+    // 1. ⌘N / start_new_draft_thread from Hub records Master([]) -> draft (never the stale
+    //    background selected_thread), and reusing an untouched empty draft from PRs records PRs -> draft.
+    state.selected_thread = Some(t0.clone());
+    state.active_tab = WorkspaceTab::Master;
+    state.nav_history.clear();
+    state.nav_index = 0;
+    state.start_new_draft_thread();
+    let draft1 = state.selected_thread.clone().expect("draft1 created");
+    assert_eq!(state.active_tab, WorkspaceTab::Chat);
+    assert!(state.draft_threads.contains(&draft1));
+    assert_eq!(
+        state.nav_history,
+        vec![NavEntry::Master(Vec::new()), NavEntry::Thread(draft1.clone())]
+    );
+    assert!(state.navigate_thread_back());
+    assert_eq!(state.active_tab, WorkspaceTab::Master);
+
+    // Leave untouched draft behind by switching to PullRequests, then press ⌘N to reuse it.
+    state.start_new_draft_thread();
+    let draft2 = state.selected_thread.clone().expect("draft2 created");
+    state.switch_tab(WorkspaceTab::PullRequests);
+    assert_eq!(state.active_tab, WorkspaceTab::PullRequests);
+    state.start_new_draft_thread();
+    assert_eq!(state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(state.selected_thread.as_deref(), Some(draft2.as_str()));
+    assert!(state.navigate_thread_back());
+    assert_eq!(
+        state.active_tab,
+        WorkspaceTab::PullRequests,
+        "Back after reusing an empty draft from PRs must return straight to PRs"
+    );
+
+    // 2. Empty draft pruning when nav_index sits at the discarded draft with forward entries
+    //    after it must truncate the discarded forward branch (no off-by-one leak).
+    state.select_thread(t0.clone());
+    state.nav_history.clear();
+    state.nav_index = 0;
+    state.start_new_draft_thread();
+    let draft3 = state.selected_thread.clone().expect("draft3 created");
+    state.switch_tab(WorkspaceTab::PullRequests);
+    assert_eq!(
+        state.nav_history,
+        vec![
+            NavEntry::Thread(t0.clone()),
+            NavEntry::Thread(draft3.clone()),
+            NavEntry::PullRequests,
+        ]
+    );
+    assert!(state.navigate_thread_back());
+    assert_eq!(state.selected_thread.as_deref(), Some(draft3.as_str()));
+    assert_eq!(state.nav_index, 1);
+    // Branch away from empty draft3 to t1: draft3 is discarded AND forward PullRequests is dropped.
+    state.select_thread(t1.clone());
+    assert!(!state.draft_threads.contains(&draft3));
+    assert_eq!(
+        state.nav_history,
+        vec![NavEntry::Thread(t0.clone()), NavEntry::Thread(t1.clone())]
+    );
+    assert!(state.navigate_thread_back());
+    assert_eq!(
+        state.selected_thread.as_deref(),
+        Some(t0.as_str()),
+        "Back after discarding middle draft must return to t0, not the discarded forward branch"
+    );
+
+    // Also test discarding a draft at index 0 with a forward entry after it ([draft, PRs] at idx 0).
+    state.start_new_draft_thread();
+    let draft4 = state.selected_thread.clone().expect("draft4 created");
+    state.nav_history = vec![NavEntry::Thread(draft4.clone()), NavEntry::PullRequests];
+    state.nav_index = 0;
+    state.select_thread(t2.clone());
+    assert_eq!(state.nav_history, vec![NavEntry::Thread(t2.clone())]);
+    assert!(!state.can_navigate_back());
+    assert!(!state.can_navigate_forward());
+
+    // 3. ThreadLaunched, ThreadForked, and right-panel tab jumps all record cleanly.
+    state.switch_tab(WorkspaceTab::PullRequests);
+    state.nav_history.clear();
+    state.nav_index = 0;
+    let launched_id = "thr-launched-nav".to_owned();
+    state.threads.push(crate::app::tests::harness::test_thread(
+        &launched_id,
+        &state.projects[0].id,
+        "Launched",
+    ));
+    state.apply_event(crate::client::ClientEvent::ThreadLaunched(launched_id.clone()));
+    assert_eq!(state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(state.selected_thread.as_deref(), Some(launched_id.as_str()));
+    assert_eq!(
+        state.nav_history,
+        vec![NavEntry::PullRequests, NavEntry::Thread(launched_id.clone())]
+    );
+    assert!(state.navigate_thread_back());
+    assert_eq!(state.active_tab, WorkspaceTab::PullRequests);
+
+    state.nav_history.clear();
+    state.nav_index = 0;
+    let forked_id = "thr-forked-nav".to_owned();
+    state.apply_event(crate::client::ClientEvent::ThreadForked {
+        source_thread_id: t0.clone(),
+        target_thread_id: forked_id.clone(),
+        select_after: true,
+        for_pr: None,
+        worktree_on_first_send: false,
+        prefill: None,
+    });
+    assert_eq!(state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(state.selected_thread.as_deref(), Some(forked_id.as_str()));
+    assert_eq!(
+        state.nav_history,
+        vec![NavEntry::PullRequests, NavEntry::Thread(forked_id.clone())]
+    );
+    assert!(state.navigate_thread_back());
+    assert_eq!(state.active_tab, WorkspaceTab::PullRequests);
+
+    // Opening right-panel Diff / Side Chat / Browser from Usage records Usage -> Chat thread.
+    state.select_thread(t0.clone());
+    state.switch_tab(WorkspaceTab::Usage);
+    state.nav_history.clear();
+    state.nav_index = 0;
+    state.open_right_panel_diff();
+    assert_eq!(state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(
+        state.nav_history,
+        vec![NavEntry::Usage, NavEntry::Thread(t0.clone())]
+    );
+    assert!(state.navigate_thread_back());
+    assert_eq!(state.active_tab, WorkspaceTab::Usage);
+
+    state.nav_history.clear();
+    state.nav_index = 0;
+    state.open_right_panel_side_chat(&t0, "thr-side-nav".to_owned(), "Side".to_owned(), false);
+    assert_eq!(state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(
+        state.nav_history,
+        vec![NavEntry::Usage, NavEntry::Thread(t0.clone())]
+    );
+    assert!(state.navigate_thread_back());
+    assert_eq!(state.active_tab, WorkspaceTab::Usage);
+
+    // 4. Switching between custom panels preserves the origin panel in history.
+    let page_panel = || crate::custom::spec::Panel {
+        place: crate::custom::spec::Place::Slot(crate::custom::spec::Slot::Page),
+        title: None,
+        icon: None,
+        width: None,
+        height: None,
+    };
+    let mut panel_spec = state.custom.look.spec.clone();
+    panel_spec.panels.insert("alpha".to_owned(), page_panel());
+    panel_spec.panels.insert("beta".to_owned(), page_panel());
+    state.custom.look = std::rc::Rc::new(crate::ui::custom::Look::new(panel_spec));
+    state.open_panel_page("alpha");
+    state.nav_history.clear();
+    state.nav_index = 0;
+    state.open_panel_page("beta");
+    assert_eq!(
+        state.nav_history,
+        vec![
+            NavEntry::Panel("alpha".to_owned()),
+            NavEntry::Panel("beta".to_owned()),
+        ]
+    );
+    assert!(state.navigate_thread_back());
+    assert_eq!(state.active_tab, WorkspaceTab::Panel);
+    assert_eq!(state.custom.page.as_deref(), Some("alpha"));
+
+    // 5. open_issue_linked_thread from PullRequests does not insert stale background thread t0.
+    let mut rt = sized(state, 1360.0, 860.0);
+    rt.update(|s, tx| {
+        s.select_thread(t0.clone());
+        s.switch_tab(WorkspaceTab::PullRequests);
+        s.nav_history.clear();
+        s.nav_index = 0;
+        s.open_issue_linked_thread(t1.clone(), tx);
+    });
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some(t1.as_str()));
+    assert_eq!(
+        rt.state.nav_history,
+        vec![NavEntry::PullRequests, NavEntry::Thread(t1.clone())]
+    );
+    assert!(rt.state.navigate_thread_back());
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+
+    // 6. Hub sheet exit via open_thread_from_master must NOT insert a phantom Master([]) between
+    //    Master([sheet]) and the opened full thread.
+    rt.update(|s, tx| {
+        let env = s.environment.environment_id.clone();
+        s.switch_tab(WorkspaceTab::Master);
+        s.nav_history.clear();
+        s.nav_index = 0;
+        s.master_peek_thread(env.clone(), t0.clone());
+        s.open_thread_from_master(&env, &t0, tx);
+    });
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some(t0.as_str()));
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert_eq!(rt.state.nav_history.len(), 3);
+    assert!(rt.state.navigate_thread_back());
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(rt.state.navigate_thread_back());
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 7. Drifted screen after ThreadRemoved + leave_removed_thread reconciles prev on next nav,
+    //    and Back from a drifted screen against a valid cursor does not skip the cursor entry.
+    rt.update(|s, _| {
+        s.select_thread(t0.clone());
+        s.nav_history.clear();
+        s.nav_index = 0;
+        s.select_thread(t1.clone());
+        s.select_thread(t2.clone());
+        s.apply_event(crate::client::ClientEvent::ThreadRemoved(t2.clone()));
+        let replacement = s.selected_thread.clone().expect("replacement thread selected");
+        assert_ne!(replacement, t2);
+        // Navigating from the replacement thread records the replacement before the next entry.
+        let target = if replacement == t1 { t0.clone() } else { t1.clone() };
+        s.select_thread(target.clone());
+        assert!(s.navigate_thread_back());
+        assert_eq!(s.selected_thread.as_deref(), Some(replacement.as_str()));
+
+        // Safety net: if active state ever drifted from a valid nav_history[nav_index], Back lands
+        // on nav_history[nav_index] instead of skipping over it.
+        s.nav_history = vec![
+            NavEntry::Thread(t0.clone()),
+            NavEntry::Thread(t1.clone()),
+        ];
+        s.nav_index = 1;
+        s.active_tab = WorkspaceTab::Usage;
+        assert!(s.navigate_thread_back());
+        assert_eq!(s.active_tab, WorkspaceTab::Chat);
+        assert_eq!(s.selected_thread.as_deref(), Some(t1.as_str()));
+    });
+
+    // 8. Disconnecting clears nav_history cleanly.
+    rt.update(|s, _| {
+        s.select_thread(t0.clone());
+        s.switch_tab(WorkspaceTab::PullRequests);
+        assert!(s.can_navigate_back());
+        s.disconnect_from_server();
+        assert!(s.nav_history.is_empty());
+        assert_eq!(s.nav_index, 0);
+        assert!(!s.can_navigate_back());
+        assert!(!s.can_navigate_forward());
+    });
+}

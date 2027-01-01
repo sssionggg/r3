@@ -2640,3 +2640,185 @@ fn hub_home_pill_only_shows_on_mismatch_and_menu_sets_home() {
     assert_eq!(rt.state.home_master_env_id(), STUDIO_ID);
     assert!(!shows(&rt, "master-home-env-pill"));
 }
+
+#[test]
+fn multi_environment_nav_history_tracks_cross_server_hops_dropdown_switches_and_offline_targets() {
+    let (mut rt, _local_sent) = two_live_environments();
+
+    // Seed Studio's prior selected_thread = Some("studio-1") while focused on Local ("local-1"),
+    // then clear nav_history so the first cross-server jump tests initial seeding.
+    rt.update(|s, _| {
+        s.other_servers.get_mut_pub(STUDIO_ID).unwrap().live.selected_thread =
+            Some("studio-1".to_owned());
+        s.nav_history.clear();
+        s.nav_index = 0;
+    });
+
+    // 1. First jump from local-1 -> studio-2 must seed local-1 (NOT incoming Studio's old studio-1).
+    rt.update(|s, _| {
+        assert!(s.focus_environment(STUDIO_ID, Some("studio-2".to_owned())));
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("studio-2"));
+    assert_eq!(
+        rt.state.nav_history,
+        vec![
+            NavEntry::Thread("local-1".to_owned()),
+            NavEntry::Thread("studio-2".to_owned()),
+        ],
+        "first cross-server jump must record outgoing thread, never incoming server's old thread"
+    );
+    rt.update(|s, tx| assert!(s.navigate_back_in_window(tx)));
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("local-1"));
+    rt.update(|s, tx| assert!(s.navigate_forward_in_window(tx)));
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("studio-2"));
+
+    // 2. Re-opening another server's ALREADY-selected thread must still record history and never
+    //    skip the thread we just left.
+    rt.update(|s, _| {
+        assert!(s.focus_environment(LOCAL_ID, Some("local-1".to_owned())));
+        s.select_thread("local-2".to_owned());
+        // studio-2 is STILL Studio's `live.selected_thread`.
+        assert!(s.focus_environment(STUDIO_ID, Some("studio-2".to_owned())));
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("studio-2"));
+    rt.update(|s, tx| assert!(s.navigate_back_in_window(tx)));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.selected_thread.as_deref(),
+        Some("local-2"),
+        "Back from another server's already-selected thread must return to local-2, not skip it"
+    );
+    rt.update(|s, tx| assert!(s.navigate_forward_in_window(tx)));
+    settle(&mut rt);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("studio-2"));
+
+    // 3. Switching servers from the server dropdown while on PRs or Hub must NOT inject a phantom
+    //    thread entry into nav_history.
+    rt.update(|s, _| {
+        s.switch_tab(WorkspaceTab::PullRequests);
+        let history_before = s.nav_history.clone();
+        let idx_before = s.nav_index;
+        assert!(s.focus_environment(LOCAL_ID, None));
+        assert_eq!(s.active_tab, WorkspaceTab::PullRequests);
+        assert_eq!(
+            s.nav_history, history_before,
+            "switching server on PullRequests must not push a phantom thread"
+        );
+        assert_eq!(s.nav_index, idx_before);
+
+        s.switch_tab(WorkspaceTab::Usage);
+        assert!(s.navigate_thread_back());
+        assert_eq!(s.active_tab, WorkspaceTab::PullRequests);
+
+        s.switch_tab(WorkspaceTab::Master);
+        let hub_history_before = s.nav_history.clone();
+        let hub_idx_before = s.nav_index;
+        assert!(s.focus_environment(STUDIO_ID, None));
+        assert_eq!(s.active_tab, WorkspaceTab::Master);
+        assert_eq!(
+            s.nav_history, hub_history_before,
+            "switching server on Hub must not push a phantom thread"
+        );
+        assert_eq!(s.nav_index, hub_idx_before);
+    });
+
+    // 4. Switching servers via dropdown while on Chat records the transition consistently even
+    //    when the incoming server already has a selected_thread.
+    rt.update(|s, _| {
+        assert!(s.focus_environment(LOCAL_ID, Some("local-2".to_owned())));
+        s.nav_history.clear();
+        s.nav_index = 0;
+        assert!(s.focus_environment(STUDIO_ID, None));
+        assert_eq!(s.active_tab, WorkspaceTab::Chat);
+        assert_eq!(s.selected_thread.as_deref(), Some("studio-2"));
+        assert_eq!(
+            s.nav_history,
+            vec![
+                NavEntry::Thread("local-2".to_owned()),
+                NavEntry::Thread("studio-2".to_owned()),
+            ]
+        );
+        assert!(s.navigate_thread_back());
+        assert_eq!(s.environment.environment_id, LOCAL_ID);
+        assert_eq!(s.selected_thread.as_deref(), Some("local-2"));
+    });
+
+    // 5. Switching the draft hero's target environment must not pollute history with the target
+    //    server's prior thread; Back must discard the empty draft and return to the origin thread.
+    rt.update(|s, _| {
+        s.nav_history.clear();
+        s.nav_index = 0;
+        s.start_new_draft_thread();
+        let draft_local = s.selected_thread.clone().expect("local draft created");
+        assert!(s.draft_threads.contains(&draft_local));
+        s.switch_draft_environment(STUDIO_ID);
+        assert_eq!(s.environment.environment_id, STUDIO_ID);
+        let draft_studio = s.selected_thread.clone().expect("studio draft created");
+        assert!(s.draft_threads.contains(&draft_studio));
+        assert_eq!(
+            s.nav_history,
+            vec![
+                NavEntry::Thread("local-2".to_owned()),
+                NavEntry::Thread(draft_studio.clone()),
+            ]
+        );
+        assert!(s.navigate_thread_back());
+        assert_eq!(s.environment.environment_id, LOCAL_ID);
+        assert_eq!(s.selected_thread.as_deref(), Some("local-2"));
+    });
+
+    // 6. Offline and deleted remote threads are skipped cleanly without corrupting nav_index.
+    rt.update(|s, _| {
+        s.select_thread("local-1".to_owned());
+        s.nav_history.clear();
+        s.nav_index = 0;
+        assert!(s.focus_environment(STUDIO_ID, Some("studio-2".to_owned())));
+        assert!(s.focus_environment(LOCAL_ID, Some("local-2".to_owned())));
+        assert_eq!(
+            s.nav_history,
+            vec![
+                NavEntry::Thread("local-1".to_owned()),
+                NavEntry::Thread("studio-2".to_owned()),
+                NavEntry::Thread("local-2".to_owned()),
+            ]
+        );
+
+        // Take Studio offline -> Back skips studio-2 and lands directly on local-1.
+        s.other_servers.get_mut_pub(STUDIO_ID).unwrap().reach = Reach::Offline;
+        assert!(s.navigate_thread_back());
+        assert_eq!(s.environment.environment_id, LOCAL_ID);
+        assert_eq!(s.selected_thread.as_deref(), Some("local-1"));
+        assert_eq!(s.nav_index, 0);
+
+        // Bring Studio back live -> Forward from local-1 visits studio-2 again.
+        s.other_servers.get_mut_pub(STUDIO_ID).unwrap().reach = Reach::Live;
+        assert!(s.navigate_thread_forward());
+        assert_eq!(s.environment.environment_id, STUDIO_ID);
+        assert_eq!(s.selected_thread.as_deref(), Some("studio-2"));
+        assert!(s.navigate_thread_forward());
+        assert_eq!(s.environment.environment_id, LOCAL_ID);
+        assert_eq!(s.selected_thread.as_deref(), Some("local-2"));
+
+        // Soft-deleted remote thread is also skipped even when server is live.
+        if let Some(t) = s
+            .other_servers
+            .get_mut_pub(STUDIO_ID)
+            .unwrap()
+            .threads
+            .iter_mut()
+            .find(|t| t.id == "studio-2")
+        {
+            t.deleted_at = Some("2026-12-30T00:00:00Z".into());
+        }
+        assert!(s.navigate_thread_back());
+        assert_eq!(s.environment.environment_id, LOCAL_ID);
+        assert_eq!(s.selected_thread.as_deref(), Some("local-1"));
+    });
+}

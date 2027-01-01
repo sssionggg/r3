@@ -1005,7 +1005,6 @@ impl AppState {
             });
         }
         if let Some(fid) = first_id {
-            self.active_tab = WorkspaceTab::Chat;
             self.select_launching_thread(&fid);
         }
         self.set_notice_banner(format!("Launched {total} parallel model threads in group"));

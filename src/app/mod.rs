@@ -3528,7 +3528,6 @@ impl AppState {
 
     pub fn focus_thread_in_main(&mut self, thread_id: &str, tx: &mut rune::Tx) {
         self.select_thread(thread_id.to_owned());
-        self.active_tab = WorkspaceTab::Chat;
         self.apply_pending_layout_effects(tx);
         tx.focus_window("main");
         self.window_focused = true;

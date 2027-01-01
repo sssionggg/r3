@@ -1333,6 +1333,7 @@ impl AppState {
         self.threads.clear();
         self.selected_thread = None;
         self.selected_draft_was_listed = false;
+        self.clear_nav_history();
         self.reset_server_session_state(false);
         self.loading_threads.clear();
         self.right_panel_by_thread.clear();

@@ -325,7 +325,6 @@ impl AppState {
             return;
         }
         self.close_modals();
-        self.active_tab = WorkspaceTab::Chat;
         self.thread_filter = ThreadFilter::Active;
 
         // Reuse the current untouched empty draft so repeated Compose / ⌘N clicks never spam drafts.
@@ -337,6 +336,9 @@ impl AppState {
         {
             if let Some(pid) = project_id {
                 self.set_draft_thread_project(Some(pid));
+            }
+            if self.active_tab != WorkspaceTab::Chat {
+                self.switch_tab(WorkspaceTab::Chat);
             }
             self.request_focus_composer();
             return;
@@ -1037,7 +1039,6 @@ impl AppState {
                     draft: MessageDraft::text_only(ComposerKind::Main, prompt_sent),
                     background: false,
                 });
-                self.active_tab = WorkspaceTab::Chat;
                 self.thread_filter = ThreadFilter::Active;
                 self.select_launching_thread(&id);
                 return Some(id);
@@ -1115,7 +1116,6 @@ impl AppState {
                 self.draft_thread_pr_links.insert(id.clone(), pr);
             }
         }
-        self.active_tab = WorkspaceTab::Chat;
         self.thread_filter = ThreadFilter::Active;
         self.select_thread(id.clone());
         if let Some(prompt_prefill) = prefill {
@@ -1178,6 +1178,7 @@ impl AppState {
         self.thread_scroll_positions.borrow_mut().remove(thread_id);
         let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
         let mut removed_before = 0usize;
+        let mut removed_at_cursor = false;
         let mut pos = 0usize;
         self.nav_history.retain(|entry| {
             let keep = match entry {
@@ -1194,15 +1195,25 @@ impl AppState {
                 }),
                 _ => true,
             };
-            if !keep && pos < self.nav_index {
-                removed_before += 1;
+            if !keep {
+                if pos < self.nav_index {
+                    removed_before += 1;
+                } else if pos == self.nav_index {
+                    removed_at_cursor = true;
+                }
             }
             pos += 1;
             keep
         });
-        self.nav_index = self.nav_index.saturating_sub(removed_before);
-        if self.nav_index >= self.nav_history.len() {
+        let kept_before = self.nav_index.saturating_sub(removed_before);
+        if removed_at_cursor {
+            self.nav_history.truncate(kept_before);
             self.nav_index = self.nav_history.len().saturating_sub(1);
+        } else {
+            self.nav_index = kept_before;
+            if self.nav_index >= self.nav_history.len() {
+                self.nav_index = self.nav_history.len().saturating_sub(1);
+            }
         }
     }
 
@@ -1309,7 +1320,9 @@ impl AppState {
             && !self.draft_has_stowed_content(prev_id)
         {
             self.discard_empty_draft_thread(prev_id);
-            prev_nav = None;
+            if matches!(prev_nav.as_ref(), Some(NavEntry::Thread(id)) if id == prev_id) {
+                prev_nav = None;
+            }
         }
         self.selected_draft_was_listed =
             self.draft_threads.contains(&thread_id) && self.draft_has_stowed_content(&thread_id);
@@ -2471,7 +2484,6 @@ impl AppState {
                 .map(|(o, _)| o.id.clone())
         {
             self.focus_environment(&env_id, Some(thread_id.clone()));
-            self.active_tab = WorkspaceTab::Chat;
         } else {
             self.select_thread(thread_id);
         }

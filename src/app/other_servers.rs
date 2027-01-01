@@ -3371,7 +3371,7 @@ impl AppState {
             thread_id: thread_id.to_owned(),
             hosted: true,
         };
-        self.open_thread_link(link, false);
+        self.open_thread_link(link, true);
     }
 
     /// Opens a saved server, and then `thread_id` on it. `false` when r3 doesn't know the server.

@@ -1443,6 +1443,7 @@ impl AppState {
 
         let preserve_hub_tab = target_thread_id.is_none();
         let prev_tab = self.active_tab;
+        let prev_nav = self.current_nav_entry();
 
         let incoming = self.other_servers.list_mut().remove(pos);
         if let Some(outgoing) = self.pack_focused_environment() {
@@ -1457,6 +1458,7 @@ impl AppState {
         self.persisted.active_environment_id = Some(env_id.to_owned());
         self.save_persisted();
 
+        let prev_suppress = std::mem::replace(&mut self.nav_suppress_record, true);
         if let Some(tid) = target_thread_id {
             self.select_thread(tid);
         } else {
@@ -1479,6 +1481,12 @@ impl AppState {
             if preserve_hub_tab {
                 self.active_tab = prev_tab;
             }
+        }
+        self.nav_suppress_record = prev_suppress;
+        if let Some(next_nav) = self.current_nav_entry()
+            && prev_nav.as_ref() != Some(&next_nav)
+        {
+            self.record_nav_transition(prev_nav, next_nav);
         }
 
         // Hydrate active-view feeds & reload any background-stale visible timelines.
@@ -1557,8 +1565,18 @@ impl AppState {
             att.status = super::ComposerAttachmentStatus::Waiting;
         }
 
-        if self.focus_environment(env_id, None) {
+        let prev_suppress = std::mem::replace(&mut self.nav_suppress_record, true);
+        let focused = self.focus_environment(env_id, None);
+        if focused {
             self.start_new_draft_thread();
+        }
+        self.nav_suppress_record = prev_suppress;
+        if focused {
+            if self.active_modal != ActiveModal::NewThread
+                && let Some(next_nav) = self.current_nav_entry()
+            {
+                self.record_nav_transition(None, next_nav);
+            }
             if !carried.is_empty() {
                 let uploads: Vec<_> = carried
                     .attachments
@@ -2163,6 +2181,9 @@ impl AppState {
         self.projects.clear();
         self.threads.clear();
         self.selected_thread = None;
+        if self.other_servers.list().is_empty() {
+            self.clear_nav_history();
+        }
         self.reset_server_session_state(false);
     }
 
