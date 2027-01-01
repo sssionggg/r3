@@ -27,6 +27,7 @@ impl PendingRpc {
                 | Self::IssueDetail { .. }
                 | Self::IssueLinkedThreads { .. }
                 | Self::UsageSummary { .. }
+                | Self::StatusBarUsage
                 | Self::ProviderLimits
                 | Self::WrappedHistory
                 | Self::GetTurnItem { .. }
@@ -199,6 +200,7 @@ impl PendingRpc {
             Self::UsageSummary { recap_id: None, bounds } => {
                 ClientEvent::UsageSummaryFailed { bounds, error: could_not_load("Usage") }
             }
+            Self::StatusBarUsage => ClientEvent::StatusBarUsageLoaded(None),
             Self::ProviderLimits => {
                 ClientEvent::ProviderLimitsRefreshed(Err(could_not_load("Limits")))
             }

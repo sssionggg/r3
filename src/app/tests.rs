@@ -259,10 +259,8 @@ fn switches_new_hub_tabs_prs_automations_and_usage() {
     for (key, expected) in [
         ("nav-prs", WorkspaceTab::PullRequests),
         ("nav-automations", WorkspaceTab::Automations),
-        ("nav-hub", WorkspaceTab::Master),
-        // Usage is in the menu under the server's name.
-        ("nav-server", WorkspaceTab::Master),
         ("nav-usage", WorkspaceTab::Usage),
+        ("nav-hub", WorkspaceTab::Master),
     ] {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} should exist"));
         rt.pointer_down(x, y);

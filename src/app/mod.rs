@@ -51,6 +51,7 @@ mod terminals;
 mod thread_alerts;
 mod threads;
 mod types;
+pub mod usage_bar;
 mod work_news;
 mod workspace_snapshots;
 #[cfg(test)]
@@ -690,6 +691,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub usage_window: UsageWindow,
     pub usage_metric: UsageMetric,
     pub usage_breakdown: UsageBreakdownMode,
+    pub limits_view_mode: LimitsViewMode,
+    /// Per-provider selected window id in `Usage -> Limits` burndown mode.
+    pub limits_selected_window: HashMap<String, String>,
     pub usage_hidden_providers: HashSet<String>,
     pub usage_loading: bool,
     pub usage_awaiting_fresh: bool,
@@ -706,6 +710,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub usage_chart_hover_idx: Option<usize>,
     pub usage_bounds: crate::protocol::UsageWindowBounds,
     pub usage_activity: std::cell::OnceCell<UsageActivity>,
+    pub usage_bar: usage_bar::UsageBarState,
 
     // Sidebar hover / snooze popover, group menu & floating thread workspace card
     pub sidebar_hovered_thread: Option<String>,
@@ -1623,6 +1628,17 @@ impl AppState {
         self.scheduled_tasks = demo.scheduled_tasks;
         self.scheduled_tasks_feed = FeedState::Ready;
         self.usage_summary = std::sync::Arc::new(demo.usage_summary);
+        self.persisted.usage_quota_cleared_days = [
+            "2026-12-13",
+            "2026-12-14",
+            "2026-12-15",
+            "2026-12-16",
+            "2026-12-17",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        self.seed_demo_limit_history();
         self.vcs_status = Some(demo.vcs_status);
         self.vcs_refs = demo.vcs_refs;
         self.terminal_vt.sync_theme(self.is_dark_theme());

@@ -295,6 +295,13 @@ pub static ICON_ZAP: Icon = Icon {
     body: r#"<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+/// Lucide `Flame` icon for the daily quota streak indicator in the usage status bar.
+pub static ICON_FLAME: Icon = Icon {
+    name: "t3-flame",
+    view: 24.0,
+    body: r#"<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 pub static ICON_PANEL_BOTTOM: Icon = Icon {
     name: "t3-panel-bottom",
     view: 24.0,
@@ -441,6 +448,13 @@ pub static ICON_GAUGE: Icon = Icon {
     name: "t3-gauge",
     view: 16.0,
     body: r#"<path d="M3 11.5A5.5 5.5 0 1 1 13 11.5M8 9.2L10.8 6.4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" fill="none"/><circle cx="8" cy="9.4" r="1" fill="currentColor"/>"#,
+};
+
+/// Downward burndown line chart icon matching the Limits view toggle.
+pub static ICON_TREND_DOWN: Icon = Icon {
+    name: "t3-trend-down",
+    view: 16.0,
+    body: r#"<path d="M2.5 4.2L6.2 7.8L9.0 5.8L13.5 10.6M13.5 7.8V10.6H10.7M2.5 13H13.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 pub static ICON_PR_MERGED: Icon = Icon {

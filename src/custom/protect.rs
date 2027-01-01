@@ -440,6 +440,7 @@ mod tests {
             "nav-threads",
             "nav-prs",
             "nav-automations",
+            "nav-usage",
             "nav-server",
             "rail-settings",
             "hub-band",

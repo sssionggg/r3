@@ -415,6 +415,7 @@ pub(super) enum PendingRpc {
         recap_id: Option<uuid::Uuid>,
         bounds: Box<UsageWindowBounds>,
     },
+    StatusBarUsage,
     ProviderLimits,
     WrappedHistory,
     SaveScheduledTask,

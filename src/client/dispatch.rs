@@ -2077,6 +2077,10 @@ pub(super) fn handle_rpc_success(
             };
             sink.emit(event);
         }
+        PendingRpc::StatusBarUsage => {
+            let summary = serde_json::from_value::<UsageSummary>(val).ok().map(Box::new);
+            sink.emit(ClientEvent::StatusBarUsageLoaded(summary));
+        }
         PendingRpc::ProviderLimits => {
             sink.emit(ClientEvent::ProviderLimitsRefreshed(Ok(())));
         }

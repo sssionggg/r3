@@ -433,6 +433,7 @@ impl AppState {
             self.selected_thread.as_deref() == Some(thread_id.as_str())
         };
         self.note_finished_run(&thread_id);
+        self.mark_usage_bar_dirty();
         if on_screen {
             self.load_visible_workspace();
         }
@@ -1025,6 +1026,7 @@ impl AppState {
                 }
                 if ws_live {
                     self.ensure_active_workspace_snapshot(false);
+                    self.mark_usage_bar_dirty();
                 }
             }
             ClientEvent::CloudAuthStep(step) => {
@@ -1118,6 +1120,7 @@ impl AppState {
                 self.cloud_busy = false;
                 self.usage_loading = false;
                 self.usage_awaiting_fresh = false;
+                self.usage_bar.reset_for_server_change();
                 self.clear_in_flight_refresh_spins();
                 self.loading_threads.clear();
                 self.lose_sidebar_search();
@@ -1403,6 +1406,7 @@ impl AppState {
                 if !cfg.providers.is_empty() {
                     self.providers = cfg.providers.into();
                     self.apply_fetched_workspace_snapshots();
+                    self.sync_usage_quota_streak();
                 }
                 if !cfg.model_capability_profiles.is_empty() {
                     self.model_capability_profiles = cfg.model_capability_profiles.into();
@@ -4051,9 +4055,13 @@ impl AppState {
                     self.usage_error = Some(error);
                 }
             }
+            ClientEvent::StatusBarUsageLoaded(summary) => {
+                self.finish_status_bar_usage_loaded(summary);
+            }
             ClientEvent::ProviderLimitsRefreshed(result) => {
                 self.limits_loading = false;
                 self.limits_error = result.err();
+                self.sync_usage_quota_streak();
             }
             ClientEvent::Notice(msg) => {
                 self.set_notice_banner(msg);
@@ -4063,6 +4071,7 @@ impl AppState {
                 let cloud_was_busy = std::mem::take(&mut self.cloud_busy);
                 self.usage_loading = false;
                 self.usage_awaiting_fresh = false;
+                self.usage_bar.reset_for_server_change();
                 self.finish_refresh_spin(RefreshTarget::CloudEnvironments);
                 self.finish_refresh_spin(RefreshTarget::Usage);
                 self.loading_threads.clear();
@@ -4106,6 +4115,7 @@ impl AppState {
                 self.revoking_guest_shares.clear();
                 self.usage_loading = false;
                 self.usage_awaiting_fresh = false;
+                self.usage_bar.reset_for_server_change();
                 self.clear_in_flight_refresh_spins();
                 self.pr_page_invalidating = false;
                 self.pr_detail_invalidating = false;

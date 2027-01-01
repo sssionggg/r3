@@ -17,9 +17,9 @@ rail-shell
       nav-prs
        nav-prs-badge
       nav-automations
+      nav-usage
      toolbar-leading
       toolbar-nav-div
-      toolbar-hub-title
       toolbar-proj-btn
        toolbar-proj-icon
        toolbar-proj-name
@@ -798,5 +798,13 @@ rail-shell
           pane-open
           pane-open-main
           inspector-grip
+ quota-bar
+  quota-bar-div
+  quota-streak
+  quota-today
+   quota-delta
+  quota-goal
+  quota-div
+  quota-trigger
 master-dock-pill-anchor
  master-dock-pill

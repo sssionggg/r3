@@ -762,6 +762,7 @@ fn task_form(s: &AppState, in_card: bool, k: &Kit) -> El {
     let el = form_el
         .child(
             row()
+                .key("sched-new-header")
                 .w_full()
                 .gap(8.0)
                 .min_h(24.0)
@@ -891,6 +892,7 @@ fn task_form(s: &AppState, in_card: bool, k: &Kit) -> El {
 fn show_task_form(s: &mut AppState, tx: &mut Tx) {
     s.apply_pending_layout_effects(tx);
     tx.scroll_into_view("sched-new-form");
+    tx.scroll_into_view("sched-new-header");
 }
 
 /// Inset divider separating rows inside a shared grouped card.

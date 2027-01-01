@@ -362,6 +362,14 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
             Some("⌘3"),
             Placement::Bottom,
         );
+        let usage = icon_tooltip(
+            button(&ICON_CHART, "Usage", s.active_tab == WorkspaceTab::Usage, None)
+                .on_press(to_page(WorkspaceTab::Usage)),
+            "nav-usage",
+            "Usage",
+            Some("⌘4"),
+            Placement::Bottom,
+        );
         row()
             .role("navigation")
             .label("Pages")
@@ -371,6 +379,7 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
             .child(hub)
             .child(prs)
             .child(automations)
+            .child(usage)
             // The user's own pages.
             .children(custom::place::top_bar_page_buttons(s, k))
     })
@@ -392,7 +401,7 @@ pub fn server_button(s: &AppState, has_name: bool, k: &Kit) -> El {
     let name = server_name(s);
     let button = row()
         .role("button")
-        .label(format!("{name}, {}. Servers, usage and settings", status.to_lowercase()))
+        .label(format!("{name}, {}. Servers and settings", status.to_lowercase()))
         .expanded(s.nav_server_menu_open)
         .tab_stop(k)
         .h(CONTROL_H_TOOLBAR)
@@ -421,7 +430,7 @@ pub fn server_button(s: &AppState, has_name: bool, k: &Kit) -> El {
     icon_tooltip(button, "nav-server", format!("{name}: {status}"), None, Placement::Bottom)
 }
 
-/// The servers to go to, then usage, settings, and what sets r3 up.
+/// The servers to go to, then settings, and what sets r3 up.
 pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if !s.nav_server_menu_open {
         return;
@@ -557,13 +566,6 @@ pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             },
         ))
         .child(h_hairline(k).key("nav-server-menu-div"))
-        .child(entry("nav-usage", &ICON_CHART, "Usage", None, Some("⌘4")).on_press(
-            |s: &mut AppState, tx: &mut Tx| {
-                s.nav_server_menu_open = false;
-                s.switch_tab(WorkspaceTab::Usage);
-                s.apply_pending_layout_effects(tx);
-            },
-        ))
         .child(entry("nav-settings", &ICON_GEAR, "Settings", None, Some("⌘,")).on_press(
             |s: &mut AppState| {
                 s.nav_server_menu_open = false;
@@ -588,7 +590,7 @@ pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .gutter(6.0)
         .padding(6.0)
         .width(280.0)
-        .label("Servers, usage and settings")
+        .label("Servers and settings")
         .close_on_escape(true)
         .open(true)
         .on_close(|s: &mut AppState| s.nav_server_menu_open = false)

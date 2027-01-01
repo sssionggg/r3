@@ -224,7 +224,7 @@ fn hand_made_buttons_are_reached_with_tab() {
     for button in ["palette-toggle", "toolbar-diff", "toolbar-files", "banner-notice-dismiss"] {
         assert!(focusable(&rt, button), "{button}");
     }
-    for page in ["nav-hub", "nav-prs", "nav-automations", "nav-server"] {
+    for page in ["nav-hub", "nav-prs", "nav-automations", "nav-usage", "nav-server"] {
         assert!(focusable(&rt, page), "{page}");
     }
     let mut rt = rt;

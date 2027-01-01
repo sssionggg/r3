@@ -8780,6 +8780,7 @@ impl AppState {
             || self.master_feed.working_popover_open
             || self.master_feed.to_menu_open
             || self.nav_server_menu_open
+            || self.usage_bar.popover_open
             || self.master_feed.snooze_menu_target.is_some()
             || self.master_feed.context_menu_target.is_some()
             || self.master_feed.pr_picker.is_some()

@@ -190,6 +190,7 @@ pub struct EnvironmentSessionData {
     pub usage_cache: HashMap<UsageWindow, Arc<UsageSummary>>,
     pub usage_loading: bool,
     pub usage_error: Option<String>,
+    pub status_bar_usage: Option<Arc<UsageSummary>>,
     pub wrapped_history: Option<Box<crate::protocol::WrappedHistory>>,
     pub wrapped_loading: bool,
     pub wrapped_error: Option<String>,
@@ -386,6 +387,7 @@ impl Default for EnvironmentSessionData {
             usage_cache: HashMap::new(),
             usage_loading: false,
             usage_error: None,
+            status_bar_usage: None,
             wrapped_history: None,
             wrapped_loading: false,
             wrapped_error: None,
@@ -1090,6 +1092,8 @@ impl AppState {
         live.usage_cache = std::mem::take(&mut self.usage_cache);
         live.usage_loading = std::mem::take(&mut self.usage_loading);
         live.usage_error = self.usage_error.take();
+        live.status_bar_usage = self.usage_bar.summary.take();
+        self.usage_bar.reset_for_server_change();
         live.wrapped_history = self.wrapped_history.take();
         live.wrapped_loading = std::mem::take(&mut self.wrapped_loading);
         live.wrapped_error = self.wrapped_error.take();
@@ -1345,6 +1349,11 @@ impl AppState {
         self.usage_cache = live.usage_cache;
         self.usage_loading = live.usage_loading;
         self.usage_error = live.usage_error;
+        self.usage_bar.reset_for_server_change();
+        self.usage_bar.summary = live.status_bar_usage;
+        if self.usage_bar.summary.is_none() {
+            self.usage_bar.dirty = true;
+        }
         self.wrapped_history = live.wrapped_history;
         self.wrapped_loading = live.wrapped_loading;
         self.wrapped_error = live.wrapped_error;

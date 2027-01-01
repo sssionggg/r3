@@ -373,6 +373,15 @@ fn default_true() -> bool {
     true
 }
 
+/// One observed quota-remaining reading for a provider limit window, plotted as a burndown curve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitSample {
+    pub at_secs: i64,
+    pub remaining_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_secs: Option<i64>,
+}
+
 /// A theme that is only light or only dark, and gave way to r3's own to switch to the other.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftTheme {
@@ -398,6 +407,15 @@ pub struct PersistedState {
     pub auto_connect_on_startup: bool,
     #[serde(default = "default_true")]
     pub show_wake_recaps: bool,
+    /// Show the slim bottom usage & daily quota target status bar.
+    #[serde(default = "default_true")]
+    pub show_usage_status_bar: bool,
+    /// Local dates (`YYYY-MM-DD`) on which the user cleared their daily quota target (for streak).
+    #[serde(default)]
+    pub usage_quota_cleared_days: Vec<String>,
+    /// Observed quota-remaining history keyed by `"{instance_id}/{window_id}"` for the Limits burndown curve.
+    #[serde(default)]
+    pub usage_limit_history: HashMap<String, Vec<UsageLimitSample>>,
     /// Local date of the last wake update offered in each environment.
     #[serde(default)]
     pub recap_wake_days: HashMap<String, String>,
@@ -598,6 +616,9 @@ impl Default for PersistedState {
             left_theme: None,
             auto_connect_on_startup: true,
             show_wake_recaps: true,
+            show_usage_status_bar: true,
+            usage_quota_cleared_days: Vec::new(),
+            usage_limit_history: HashMap::new(),
             recap_wake_days: HashMap::new(),
             last_scripts: HashMap::new(),
             last_active_epoch_secs: None,
@@ -1921,6 +1942,9 @@ mod tests {
             left_theme: Some(LeftTheme { name: "Warm paper".to_owned(), theme_override: None }),
             auto_connect_on_startup: true,
             show_wake_recaps: false,
+            show_usage_status_bar: false,
+            usage_quota_cleared_days: vec!["2026-12-21".to_owned(), "2026-12-22".to_owned()],
+            usage_limit_history: HashMap::new(),
             recap_wake_days: HashMap::from([("env-1".to_owned(), "2026-12-22".to_owned())]),
             last_scripts: HashMap::from([("p-1".to_owned(), "dev".to_owned())]),
             last_active_epoch_secs: Some(1_797_897_600),
