@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Centered New Thread popup over Hub (`+ New work` / `⌘N`), mirroring the full-page
+//! Centered New Thread popup over any tab (`+ New work` / `⌘N`), mirroring the full-page
 //! Draft Hero canvas (`src/ui/timeline/draft_hero.rs`) with native project menu, Local/Worktree
 //! toggle, searchable Base Branch & `#PR` picker, multi-environment selector, 3-pane Model +
 //! Reasoning Effort picker, Plan/Build toggle, attachments, and permissions — launching
@@ -459,7 +459,7 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
                     return true;
                 }
                 s.reset_master_composer_mode();
-                s.focus_active_master_composer_in_window(tx);
+                s.restore_focus_after_master_new_work(tx);
                 return true;
             }
             if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
@@ -719,8 +719,8 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
     card.child(input).child(toolbar)
 }
 
-/// Centered Draft-Hero-style popup overlay mounted over Hub (main window or detached HUD) when
-/// `+ New work` / `⌘N` is active.
+/// Centered Draft-Hero-style popup overlay mounted over the active window (any tab in the main
+/// window, or the detached Hub HUD) when `+ New work` / `⌘N` is active.
 pub fn mount_master_new_work_popup(
     s: &AppState,
     win_size: (f32, f32),
@@ -781,7 +781,7 @@ pub fn mount_master_new_work_popup(
         .pin(None, Some(10.0), Some(10.0), None)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
             s.reset_master_composer_mode();
-            s.focus_active_master_composer_in_window(tx);
+            s.restore_focus_after_master_new_work(tx);
         });
 
     let card = col()
@@ -807,7 +807,7 @@ pub fn mount_master_new_work_popup(
         .fill(c.scrim)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
             s.reset_master_composer_mode();
-            s.focus_active_master_composer_in_window(tx);
+            s.restore_focus_after_master_new_work(tx);
         });
 
     let positioned = col()

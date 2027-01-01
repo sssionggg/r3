@@ -219,7 +219,7 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
                     return true;
                 }
                 s.reset_master_composer_mode();
-                s.focus_active_master_composer_in_window(tx);
+                s.restore_focus_after_master_new_work(tx);
                 return true;
             }
             if s.is_master_model_picker_open() {
@@ -494,22 +494,20 @@ pub fn handle_popout_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::T
         {
             return true;
         }
-        if ev.is_command('[') && !ev.mods.shift && !ev.mods.alt {
-            s.navigate_back_in_window(tx);
-            return true;
-        }
-        if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
-            s.navigate_forward_in_window(tx);
-            return true;
-        }
-        if ev.is_command('n') && !ev.mods.alt {
-            if !tx.key_repeat() {
-                s.enter_master_new_work_mode_in(true);
-                s.focus_active_master_composer_in_window(tx);
-            }
-            return true;
-        }
         if s.is_master_new_work_popup_visible(true) {
+            if ev.key == rune::Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
+                if !tx.key_repeat() {
+                    s.submit_master_new_work_popup(true, tx);
+                }
+                return true;
+            }
+            if ev.is_command('n') && !ev.mods.alt {
+                if !tx.key_repeat() {
+                    s.master_feed.new_work.input.focused = true;
+                    tx.focus_when_shown(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+                }
+                return true;
+            }
             if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
                 if !tx.key_repeat() {
                     s.toggle_master_new_work_model_picker();
@@ -547,6 +545,22 @@ pub fn handle_popout_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::T
                 }
                 return true;
             }
+            return ev.is_command('w');
+        }
+        if ev.is_command('[') && !ev.mods.shift && !ev.mods.alt {
+            s.navigate_back_in_window(tx);
+            return true;
+        }
+        if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
+            s.navigate_forward_in_window(tx);
+            return true;
+        }
+        if ev.is_command('n') && !ev.mods.alt {
+            if !tx.key_repeat() {
+                s.enter_master_new_work_mode_in(true);
+                s.focus_active_master_composer_in_window(tx);
+            }
+            return true;
         }
         if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
             if !tx.key_repeat() {

@@ -1258,6 +1258,7 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
             _ => None,
         });
     let use_bottom_right = s.has_blocking_modal()
+        || s.is_master_new_work_popup_visible(false)
         || s.active_tab != WorkspaceTab::Chat
         || (s.is_right_panel_open() && below_panel_top.is_none());
     if use_bottom_right {

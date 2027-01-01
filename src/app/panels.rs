@@ -259,7 +259,9 @@ impl AppState {
     /// Whether the chat composer can take the keyboard and what is pasted, which it can't behind a
     /// dialog.
     pub fn is_chat_composer_on_screen(&self) -> bool {
-        self.active_modal == ActiveModal::None && self.is_chat_composer_mounted()
+        self.active_modal == ActiveModal::None
+            && !self.is_master_new_work_popup_visible(false)
+            && self.is_chat_composer_mounted()
     }
 
     pub fn request_focus_composer(&mut self) {
