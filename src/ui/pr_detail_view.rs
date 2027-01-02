@@ -25,7 +25,7 @@ use crate::ui::sidebar::format_elapsed_since;
 use crate::ui::theme::{
     AccentBadge as _, Button, ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN,
     ICON_CHEVRON_RIGHT, ICON_CIRCLE_DOT_DASHED, ICON_CLOCK_HISTORY, ICON_CLOSE, ICON_COMPOSE,
-    ICON_FILE, ICON_PLUS, ICON_PR_MERGED, SCROLL_FADE, TabStop as _, centered_status, check_box, count_label,
+    ICON_COPY, ICON_FILE, ICON_PLUS, ICON_PR_MERGED, SCROLL_FADE, TabStop as _, centered_status, check_box, count_label,
     diff_kit, diff_stat, faint_meta, group_digits, group_label, h_hairline, h_rule, icon_tooltip,
     is_dark, loading_spinner, meta_font, meta_medium_font, mono_tiny, num, pr_look, pressable,
     provider_badge_mark, refresh_icon_button, sentence_case, small_button, status_dot,
@@ -3709,11 +3709,10 @@ pub(crate) fn pr_detail_view(
     } else {
         format!("{repo_label} #{}", view.number)
     };
-    let link_url = if !view.url.is_empty() {
-        view.url.clone()
-    } else {
-        make_resolved_pr_link(&pr).url
-    };
+    let link_url = view
+        .link_url()
+        .map(str::to_owned)
+        .unwrap_or_else(|| make_resolved_pr_link(&pr).url.trim().to_owned());
     // Two separate texts so a long repository name truncates before the PR number does.
     let pr_name = |color: Color| {
         let font = k.ty.small_medium.mono();
@@ -3732,6 +3731,7 @@ pub(crate) fn pr_detail_view(
         [repository, Some(number)].into_iter().flatten()
     };
     let pr_header_link = if !link_url.is_empty() {
+        let open_url = link_url.clone();
         row()
             .key("pr-page-open-host")
             .role("button")
@@ -3746,7 +3746,7 @@ pub(crate) fn pr_detail_view(
             .min_w(0.0)
             .cursor(Cursor::Pointer)
             .hover_fill(c.layer_02)
-            .on_press(move |_s: &mut AppState| open_external_url(&link_url))
+            .on_press(move |_s: &mut AppState| open_external_url(&open_url))
             .child(icon(header_pr_icon, 13.5).color(header_pr_color).shrink_by(0.0))
             .children(pr_name(c.text_base))
             .child(
@@ -3767,6 +3767,44 @@ pub(crate) fn pr_detail_view(
             .children(pr_name(c.text_muted))
     };
 
+    let copy_link_btn = (!link_url.is_empty()).then(|| {
+        let copy_key = format!("pr-link:{}", view.key);
+        let copied = s.copied_code_block.as_deref() == Some(copy_key.as_str());
+        let copy_url = link_url;
+        let copy_label = if copied { "Copied" } else { "Copy link" };
+        let btn = row()
+            .role("button")
+            .label(if copied {
+                "Copied pull request link".to_owned()
+            } else {
+                format!("Copy {pr_link_label} link")
+            })
+            .size(24.0, 24.0)
+            .radius(k.radius.sm)
+            .center()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .press_fill(c.layer_03)
+            .tab_stop(k)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                tx.copy(copy_url.clone());
+                s.mark_code_block_copied(copy_key.clone());
+            })
+            .child(
+                icon(if copied { &ICON_CHECK } else { &ICON_COPY }, 13.0)
+                    .color(if copied { c.success.fg } else { c.icon_muted })
+                    .shrink_by(0.0),
+            );
+        icon_tooltip(
+            btn,
+            "pr-page-copy-link",
+            copy_label,
+            Some("⇧⌘C"),
+            Placement::Bottom,
+        )
+    });
+
     let refresh_btn = refresh_icon_button(
         "pr-view-refresh",
         "Refresh pull request",
@@ -3776,11 +3814,19 @@ pub(crate) fn pr_detail_view(
         k,
     );
 
+    let pr_identity = row()
+        .gap(2.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .child(pr_header_link)
+        .children(copy_link_btn);
+
     let top_bar = row()
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(pr_header_link)
+        .child(pr_identity)
         .child(el().grow(1.0))
         .children(thread.map(|t| open_thread_button("pr-page-open-agent", view, t, k)))
         .child(refresh_btn);
