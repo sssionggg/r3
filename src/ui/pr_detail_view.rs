@@ -11,7 +11,7 @@ use rune_kit::{
 };
 
 use crate::app::{
-    ActiveModal, AppState, ComposerAttachment, OpenPullRequestView,
+    ActiveModal, AppState, ComposerAttachment, EnvLinkedThread, OpenPullRequestView,
     PR_COMPOSER_ATTACHMENT_TARGET, PR_COMPOSER_INPUT_KEY, PR_COMPOSER_MODEL_TARGET, PrReviews,
     PrViewTab, WorkspaceTab, open_external_url,
 };
@@ -2644,17 +2644,34 @@ fn status_card(
     }
 
     let now_secs = s.clock_now_secs();
-    let mut linked_threads: Vec<&ThreadShell> = s.threads_linked_to_pr_in_env(env_id, pr);
+    let mut linked_threads: Vec<EnvLinkedThread<'_>> =
+        s.threads_linked_to_pr_across_envs(env_id, pr);
     if let Some(tid) = view.thread_id.as_deref()
-        && !linked_threads.iter().any(|t| t.id == tid)
+        && !linked_threads.iter().any(|item| {
+            item.thread.id == tid && s.same_view_env(item.env_id.as_deref(), env_id)
+        })
         && let Some(thr) = s.thread_in_env(eid, tid)
         && thr.deleted_at.is_none()
         && !thr.is_side_chat()
+        && !s.is_pr_excluded_automation_thread(eid, thr)
     {
-        linked_threads.insert(0, thr);
+        let entry = EnvLinkedThread {
+            env_id: s.normalize_env_id(env_id),
+            thread: thr,
+        };
+        if s.is_scheduled_automation_thread(eid, thr) {
+            linked_threads.push(entry);
+        } else {
+            linked_threads.insert(0, entry);
+        }
     }
+    let focused_linked_threads: Vec<&ThreadShell> = linked_threads
+        .iter()
+        .filter(|item| s.is_focused_env(item.env_id.as_deref()))
+        .map(|item| item.thread)
+        .collect();
     let linked_side_chats: Vec<&ThreadShell> = if s.is_focused_env(env_id) {
-        s.side_chats_linked_to_pr(pr, &linked_threads)
+        s.side_chats_linked_to_pr(pr, &focused_linked_threads)
     } else {
         Vec::new()
     };
@@ -2693,14 +2710,15 @@ fn status_card(
     let mut active_threads = Vec::new();
     let mut idle_threads = Vec::new();
     if !linked_threads.is_empty() {
-        let (mut active_list, mut idle_list): (Vec<&ThreadShell>, Vec<&ThreadShell>) =
-            linked_threads
-                .into_iter()
-                .partition(|t| needs_the_user(t) || t.is_busy() || t.is_waiting());
+        let (mut active_list, mut idle_list): (Vec<EnvLinkedThread<'_>>, Vec<EnvLinkedThread<'_>>) =
+            linked_threads.into_iter().partition(|item| {
+                needs_the_user(item.thread) || item.thread.is_busy() || item.thread.is_waiting()
+            });
         let mut ordered = Vec::with_capacity(active_list.len() + idle_list.len());
         ordered.append(&mut active_list);
         ordered.append(&mut idle_list);
-        for t in ordered.iter().take(LINKED_THREADS_SHOWN) {
+        for item in ordered.iter().take(LINKED_THREADS_SHOWN) {
+            let t = item.thread;
             let state = agent_state(t, now_secs, k);
             let active = state.is_some();
             let archived = t.is_archived();
@@ -2709,7 +2727,7 @@ fn status_card(
             } else {
                 crate::protocol::single_line_title(&t.title)
             };
-            let env_row = view.environment_id.clone();
+            let env_row = item.env_id.clone();
             let env_btn = env_row.clone();
             let tid_row = t.id.clone();
             let tid_btn = t.id.clone();
@@ -2774,7 +2792,8 @@ fn status_card(
             }
         }
         if let Some(rest) = ordered.get(LINKED_THREADS_SHOWN..).filter(|r| !r.is_empty()) {
-            idle_threads.push(more_row("pr-view-more-threads", rest, "Linked thread"));
+            let rest_threads: Vec<&ThreadShell> = rest.iter().map(|item| item.thread).collect();
+            idle_threads.push(more_row("pr-view-more-threads", &rest_threads, "Linked thread"));
         }
     }
 
@@ -3129,22 +3148,46 @@ pub(crate) fn message_thread<'a>(
     s: &'a AppState,
     view: &OpenPullRequestView,
     pr: &PullRequestEntry,
-) -> Option<&'a ThreadShell> {
+) -> Option<EnvLinkedThread<'a>> {
     let env = view.environment_id.as_deref();
     let eid = env.unwrap_or(&s.environment.environment_id);
-    let available = |t: &&ThreadShell| t.is_listed() && !t.is_archived() && !t.is_side_chat();
-    s.pr_action_thread_for_pr_in_env(env, pr)
-        .or_else(|| {
-            view.thread_id
-                .as_deref()
-                .and_then(|tid| s.thread_in_env(eid, tid))
-                .filter(available)
+    let available = |t: &ThreadShell, t_env: &str| {
+        t.is_listed()
+            && !t.is_archived()
+            && !t.is_side_chat()
+            && !s.is_pr_excluded_automation_thread(t_env, t)
+    };
+    if let Some(action) = s.pr_action_thread_for_pr_across_envs(env, pr) {
+        return Some(action);
+    }
+    let view_thread = view
+        .thread_id
+        .as_deref()
+        .and_then(|tid| s.thread_in_env(eid, tid))
+        .filter(|t| available(t, eid))
+        .map(|thread| EnvLinkedThread {
+            env_id: s.normalize_env_id(env),
+            thread,
+        });
+    if let Some(vt) = view_thread.as_ref()
+        && !s.is_scheduled_automation_thread(eid, vt.thread)
+    {
+        return Some(vt.clone());
+    }
+    let linked = s.threads_linked_to_pr_across_envs(env, pr);
+    if let Some(real) = linked.iter().find(|item| {
+        let item_eid = item.env_id.as_deref().unwrap_or(&s.environment.environment_id);
+        available(item.thread, item_eid)
+            && !s.is_scheduled_automation_thread(item_eid, item.thread)
+    }) {
+        return Some(real.clone());
+    }
+    view_thread.or_else(|| {
+        linked.into_iter().find(|item| {
+            let item_eid = item.env_id.as_deref().unwrap_or(&s.environment.environment_id);
+            available(item.thread, item_eid)
         })
-        .or_else(|| {
-            s.threads_linked_to_pr_in_env(env, pr)
-                .into_iter()
-                .find(available)
-        })
+    })
 }
 
 pub(crate) fn open_thread(s: &mut AppState, tx: &mut Tx, env: Option<&str>, tid: String) {
@@ -3159,12 +3202,11 @@ pub(crate) fn open_thread(s: &mut AppState, tx: &mut Tx, env: Option<&str>, tid:
 
 fn open_thread_button(
     key: &'static str,
-    view: &OpenPullRequestView,
-    thread: &ThreadShell,
+    target: &EnvLinkedThread<'_>,
     k: &Kit,
 ) -> El {
-    let tid = thread.id.clone();
-    let env = view.environment_id.clone();
+    let tid = target.thread.id.clone();
+    let env = target.env_id.clone();
     row_button(key, "Open thread", k, move |s, tx| {
         open_thread(s, tx, env.as_deref(), tid.clone());
     })
@@ -3194,7 +3236,7 @@ fn send_message(
     s: &mut AppState,
     key: &str,
     env: Option<&str>,
-    target: Option<&str>,
+    target: Option<(Option<String>, String)>,
     tx: &mut Tx,
 ) {
     let Some(view) = s
@@ -3213,8 +3255,9 @@ fn send_message(
         .iter()
         .filter_map(ComposerAttachment::to_summary)
         .collect();
+    let target_env = target.as_ref().map_or(env, |(e, _)| e.as_deref());
     if (message.trim().is_empty() && ready_attachments.is_empty())
-        || !s.env_can(env, "orchestration:operate")
+        || !s.env_can(target_env, "orchestration:operate")
     {
         return;
     }
@@ -3226,9 +3269,16 @@ fn send_message(
     let live_target = if view.message_new_thread {
         None
     } else {
-        message_thread(s, view, &pr).map(|t| t.id.as_str())
+        message_thread(s, view, &pr).map(|t| (t.env_id, t.thread.id.clone()))
     };
-    if live_target != target {
+    let same_target = match (&live_target, &target) {
+        (None, None) => true,
+        (Some((le, lt)), Some((te, tt))) => {
+            lt == tt && s.same_view_env(le.as_deref(), te.as_deref())
+        }
+        _ => false,
+    };
+    if !same_target {
         s.set_notice_banner("The linked thread changed. Check the destination and send again.");
         return;
     }
@@ -3256,7 +3306,8 @@ fn send_message(
             link.project_id.clear();
         }
     }
-    if !s.ensure_pr_env_focused_for_thread_action(env, None, true) {
+    let view_env_id = env.unwrap_or(&s.environment.environment_id).to_owned();
+    if !s.ensure_pr_env_focused_for_thread_action(target_env, None, true) {
         s.set_error_banner(
             "That server is unavailable right now. Reconnect and try sending again.",
         );
@@ -3270,8 +3321,9 @@ fn send_message(
         s.model_picker_search.focused = false;
         s.model_picker_permissions_open = false;
     }
+    let view_env_opt = (!view_env_id.is_empty()).then_some(view_env_id.as_str());
     if s.send_pr_message_with_options(
-        target.map(str::to_owned),
+        target.map(|(_, tid)| tid),
         link,
         message,
         ready_attachments,
@@ -3284,7 +3336,7 @@ fn send_message(
         }
         if s.active_pr_view
             .as_ref()
-            .is_some_and(|v| v.key == key && s.same_view_env(v.environment_id.as_deref(), env))
+            .is_some_and(|v| v.key == key && s.same_view_env(v.environment_id.as_deref(), view_env_opt))
             && let Some(view) = s.active_pr_view.as_mut()
         {
             view.message_input = crate::composer_md::new_edit("");
@@ -3303,7 +3355,7 @@ fn thread_bar(
     s: &AppState,
     view: &OpenPullRequestView,
     pr: &PullRequestEntry,
-    thread: Option<&ThreadShell>,
+    thread: Option<&EnvLinkedThread<'_>>,
     host: PrDetailHost,
     (w, pad): (f32, f32),
     k: &Kit,
@@ -3311,15 +3363,27 @@ fn thread_bar(
     let c = &k.c;
     let key = view.key.clone();
     let env = view.environment_id.clone();
-    let can_operate = s.env_can(env.as_deref(), "orchestration:operate");
-    let is_offline = if s.is_focused_env(env.as_deref()) {
+    let can_operate_new = s.env_can(env.as_deref(), "orchestration:operate");
+    let can_operate_target = thread
+        .map_or(can_operate_new, |t| s.env_can(t.env_id.as_deref(), "orchestration:operate"));
+    let creating_new = thread.is_none() || view.message_new_thread;
+    let target_env_opt = (!creating_new)
+        .then(|| thread.map(|t| t.env_id.clone()))
+        .flatten()
+        .unwrap_or_else(|| env.clone());
+    let is_offline = if s.is_focused_env(target_env_opt.as_deref()) {
         s.is_connection_offline()
     } else {
-        !s.env_is_live(env.as_deref())
+        !s.env_is_live(target_env_opt.as_deref())
     };
-    let creating_new = thread.is_none() || view.message_new_thread;
+    let can_operate = if creating_new {
+        can_operate_new
+    } else {
+        can_operate_target
+    };
     let mut header = row().w_full().center_y().gap(7.0);
-    if let Some(t) = thread {
+    if let Some(target_ref) = thread {
+        let t = target_ref.thread;
         let title = if t.title.trim().is_empty() {
             "Linked thread".to_owned()
         } else {
@@ -3371,7 +3435,7 @@ fn thread_bar(
                     None,
                     Placement::Top,
                 ))
-                .child(open_thread_button("pr-thread-open", view, t, k));
+                .child(open_thread_button("pr-thread-open", target_ref, k));
         } else {
             let new_tip = if pr.head_branch.trim().is_empty() {
                 "Start a new thread for this pull request".to_owned()
@@ -3398,7 +3462,7 @@ fn thread_bar(
                 .child(icon_tooltip(
                     small_button("", "New thread", ButtonVariant::Ghost)
                         .icon(&ICON_PLUS)
-                        .disabled(!can_operate)
+                        .disabled(!can_operate_new)
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             set_message_new_thread(
                                 s,
@@ -3415,7 +3479,7 @@ fn thread_bar(
                     None,
                     Placement::Top,
                 ))
-                .child(open_thread_button("pr-thread-open", view, t, k));
+                .child(open_thread_button("pr-thread-open", target_ref, k));
         }
     } else {
         let line = if pr.head_branch.trim().is_empty() {
@@ -3435,9 +3499,10 @@ fn thread_bar(
                 .shrink(),
         );
     }
-
-    let target = (!creating_new).then(|| thread.map(|t| t.id.clone())).flatten();
-    let is_busy = !creating_new && thread.is_some_and(ThreadShell::is_busy);
+    let target = (!creating_new)
+        .then(|| thread.map(|t| (t.env_id.clone(), t.thread.id.clone())))
+        .flatten();
+    let is_busy = !creating_new && thread.is_some_and(|t| t.thread.is_busy());
     let has_text = !view.message_input.text.trim().is_empty();
     let has_uploading = s.has_uploading_pr_attachments();
     let has_failed = s.has_failed_pr_attachments();
@@ -3464,10 +3529,12 @@ fn thread_bar(
     let edit_env = env.clone();
     let paste_key = key.clone();
     let paste_env = env.clone();
+    let paste_op_env = target_env_opt.clone();
     let md_key = key.clone();
     let md_env = env.clone();
     let preview_key = key.clone();
     let preview_env = env.clone();
+    let preview_op_env = target_env_opt.clone();
     let preview_target = target.clone();
     let submit_key = key.clone();
     let submit_env = env.clone();
@@ -3502,7 +3569,7 @@ fn thread_bar(
                 .flatten()
         })
         .on_input_paste(move |s: &mut AppState, content, _| {
-            if !s.env_can(paste_env.as_deref(), "orchestration:operate") {
+            if !s.env_can(paste_op_env.as_deref(), "orchestration:operate") {
                 return false;
             }
             if let Some(img) = content.image() {
@@ -3571,7 +3638,9 @@ fn thread_bar(
                 && !ev.mods.alt
                 && ev.is_command('d')
             {
-                if !tx.key_repeat() && s.env_can(preview_env.as_deref(), "orchestration:operate") {
+                if !tx.key_repeat()
+                    && s.env_can(preview_op_env.as_deref(), "orchestration:operate")
+                {
                     s.toggle_pr_composer_speech_dictation();
                 }
                 return true;
@@ -3581,7 +3650,7 @@ fn thread_bar(
                     s,
                     &preview_key,
                     preview_env.as_deref(),
-                    preview_target.as_deref(),
+                    preview_target.clone(),
                     tx,
                 );
                 return true;
@@ -3603,7 +3672,7 @@ fn thread_bar(
                 s,
                 &submit_key,
                 submit_env.as_deref(),
-                submit_target.as_deref(),
+                submit_target.clone(),
                 tx,
             );
         })
@@ -3635,8 +3704,7 @@ fn thread_bar(
     let send_key = key.clone();
     let send_env = env.clone();
     let send_target = target.clone();
-    let stop_env_for_send = env.clone();
-    let stop_tid_for_send = target.clone();
+    let stop_target_for_send = target.clone();
     let send_btn = round_action_icon_btn(
         "pr-thread-send",
         RoundAction::of(can_send, stop_only),
@@ -3645,15 +3713,15 @@ fn thread_bar(
         !can_send && !stop_only,
         move |s: &mut AppState, tx: &mut Tx| {
             if stop_only {
-                if let Some(tid) = stop_tid_for_send.as_deref() {
-                    let eid = stop_env_for_send
+                if let Some((stop_env, tid)) = stop_target_for_send.as_ref() {
+                    let eid = stop_env
                         .as_deref()
                         .unwrap_or(&s.environment.environment_id)
                         .to_owned();
                     s.stop_thread_from_master(&eid, tid);
                 }
             } else {
-                send_message(s, &send_key, send_env.as_deref(), send_target.as_deref(), tx);
+                send_message(s, &send_key, send_env.as_deref(), send_target.clone(), tx);
             }
         },
         k,
@@ -3747,8 +3815,7 @@ fn thread_bar(
             .child(el().grow(1.0))
             .child(model_trigger);
     }
-    if show_run_controls && let Some(stop_tid) = target.clone() {
-        let stop_env = env.clone();
+    if show_run_controls && let Some((stop_env, stop_tid)) = target.clone() {
         actions = actions.child(round_action_icon_btn(
             "pr-thread-stop",
             RoundAction::Stop,
@@ -3784,7 +3851,7 @@ fn thread_bar(
     let has_keyboard = view.message_input.focused
         && s.active_modal == ActiveModal::None
         && !s.is_master_new_work_popup_visible();
-    let drop_env = env.clone();
+    let drop_env = target_env_opt;
     let mut card = typing_card("pr-thread-card", Rim::of(has_keyboard, two_composers), k)
         .on_drop_hover(|s: &mut AppState, hovered, _| {
             if let Some(view) = s.active_pr_view.as_mut() {
@@ -4264,7 +4331,11 @@ pub(crate) fn pr_detail_view(
         .center_y()
         .child(pr_identity)
         .child(el().grow(1.0))
-        .children(thread.map(|t| open_thread_button("pr-page-open-agent", view, t, k)))
+        .children(
+            thread
+                .as_ref()
+                .map(|t| open_thread_button("pr-page-open-agent", t, k)),
+        )
         .child(refresh_btn);
 
     let switcher_bar = view
@@ -4509,7 +4580,7 @@ pub(crate) fn pr_detail_view(
         )
         .child(h_hairline(k))
         .child(body)
-        .child(thread_bar(s, view, &pr, thread, host, (w, pad), k))
+        .child(thread_bar(s, view, &pr, thread.as_ref(), host, (w, pad), k))
 }
 
 #[cfg(test)]

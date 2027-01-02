@@ -958,6 +958,27 @@ impl AppState {
         self.master_feed.bump();
     }
 
+    fn linked_pr_from_threads_in_env(
+        &self,
+        env: &str,
+        repository: &str,
+        number: u64,
+    ) -> Option<crate::protocol::ResolvedThreadPr> {
+        let probe = crate::protocol::PullRequestEntry {
+            repository: repository.to_owned(),
+            number,
+            ..Default::default()
+        };
+        let target_env = (!self.is_focused_env(Some(env))).then_some(env);
+        self.threads_linked_to_pr_in_env(target_env, &probe)
+            .into_iter()
+            .find_map(|thr| {
+                thr.active_pull_requests()
+                    .into_iter()
+                    .find(|p| p.number == number && p.repository.eq_ignore_ascii_case(repository))
+            })
+    }
+
     pub(super) fn resolve_master_pr_link(
         &self,
         env: &str,
@@ -976,10 +997,16 @@ impl AppState {
             })
         {
             pr
+        } else if let Some(pr) = self.linked_pr_from_threads_in_env(env, repository, number) {
+            pr
         } else {
-            let project_id = thread_id
-                .and_then(|tid| self.thread_in_env(env, tid))
-                .map(|thr| thr.project_id.clone())
+            let project_id = self
+                .project_id_for_repo_in_env(env, repository)
+                .or_else(|| {
+                    thread_id
+                        .and_then(|tid| self.thread_in_env(env, tid))
+                        .map(|thr| thr.project_id.clone())
+                })
                 .unwrap_or_default();
             crate::protocol::ResolvedThreadPr {
                 project_id,
@@ -1006,12 +1033,13 @@ impl AppState {
         self.open_pr_from_master_inner(env_id, repository, number, thread_id, None, tx);
     }
 
+    /// Opens a pull request from a custom Hub event without attaching the event's emitter thread
+    /// (typically a background GitHub → Hub automation) as the PR's owning thread.
     pub fn open_pr_from_master_event(
         &mut self,
         env_id: &str,
         repository: &str,
         number: u64,
-        thread_id: Option<&str>,
         source_event_id: &str,
         tx: &mut Tx,
     ) {
@@ -1019,7 +1047,7 @@ impl AppState {
             env_id,
             repository,
             number,
-            thread_id,
+            None,
             Some(source_event_id),
             tx,
         );
@@ -1036,6 +1064,10 @@ impl AppState {
     ) {
         self.master_feed.close_pr_picker();
         let env = norm_env_id(env_id);
+        let thread_id = thread_id.filter(|tid| {
+            self.thread_in_env(&env, tid)
+                .is_none_or(|thr| !self.is_pr_excluded_automation_thread(&env, thr))
+        });
         let resolved = self.resolve_master_pr_link(&env, repository, number, thread_id);
         if self.is_master_page_active() {
             self.push_master_sheet_pr_with_event(

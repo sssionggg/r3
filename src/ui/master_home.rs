@@ -2372,19 +2372,11 @@ fn render_receipt_drawer(
                     .as_deref()
                     .map(norm_env_id)
                     .unwrap_or_else(|| s.home_master_env_id());
-                let o_tid = cev.thread_id.clone();
                 let o_ev_id = cev.id.clone();
                 line = line.child(
                     action(item, "open", "Open PR")
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.open_pr_from_master_event(
-                                &o_env,
-                                &repo,
-                                num,
-                                o_tid.as_deref(),
-                                &o_ev_id,
-                                tx,
-                            );
+                            s.open_pr_from_master_event(&o_env, &repo, num, &o_ev_id, tx);
                         })
                         .build(k),
                 );
@@ -3405,7 +3397,6 @@ fn render_custom_event_row(
                 .as_deref()
                 .map(norm_env_id)
                 .unwrap_or_else(|| s.home_master_env_id());
-            let o_tid = row_data.thread_id.clone();
             let read_id = ev_id.clone();
             Some(
                 small_button(
@@ -3415,14 +3406,7 @@ fn render_custom_event_row(
                 )
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.mark_custom_hub_event_read(&read_id);
-                    s.open_pr_from_master_event(
-                        &o_env,
-                        &repo,
-                        num,
-                        o_tid.as_deref(),
-                        &read_id,
-                        tx,
-                    );
+                    s.open_pr_from_master_event(&o_env, &repo, num, &read_id, tx);
                 })
                 .build(k),
             )
@@ -3536,7 +3520,6 @@ fn render_custom_event_row(
             .as_deref()
             .map(norm_env_id)
             .unwrap_or_else(|| s.home_master_env_id());
-        let o_tid = row_data.thread_id.clone();
         let read_id = ev_id.clone();
         line1_right = line1_right.child(
             row()
@@ -3555,14 +3538,7 @@ fn render_custom_event_row(
                 .hover_fill(c.layer_03)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.mark_custom_hub_event_read(&read_id);
-                    s.open_pr_from_master_event(
-                        &o_env,
-                        &repo,
-                        num,
-                        o_tid.as_deref(),
-                        &read_id,
-                        tx,
-                    );
+                    s.open_pr_from_master_event(&o_env, &repo, num, &read_id, tx);
                 })
                 .child(
                     text(format!("#{num}"))
@@ -6544,11 +6520,11 @@ fn custom_event_sheet(
     if ev.has_pr_target()
         && let (Some(repo), Some(pr)) = (ev.repo.clone(), ev.pr)
     {
-        let (env, tid, ev_id) = (env.clone(), ev.thread_id.clone(), ev.id.clone());
+        let (env, ev_id) = (env.clone(), ev.id.clone());
         actions = actions.child(
             small_button("hub-event-pr", format!("Open #{pr}"), ButtonVariant::Ghost)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_pr_from_master_event(&env, &repo, pr, tid.as_deref(), &ev_id, tx);
+                    s.open_pr_from_master_event(&env, &repo, pr, &ev_id, tx);
                 })
                 .build(k),
         );

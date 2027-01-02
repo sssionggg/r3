@@ -257,7 +257,7 @@ struct PrThreadLookup {
     by_id: HashMap<String, ThreadSlot>,
 }
 
-type CachedPrThreadLookup = ((u64, u64), Rc<PrThreadLookup>);
+type CachedPrThreadLookup = ((u64, u64, u64), Rc<PrThreadLookup>);
 
 thread_local! {
     static PR_THREAD_LOOKUP_CACHE: RefCell<Option<CachedPrThreadLookup>> =
@@ -265,8 +265,32 @@ thread_local! {
 }
 
 impl PrThreadLookup {
+    fn automation_fingerprint(s: &AppState) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.environment.environment_id.hash(&mut h);
+        s.scheduled_tasks.len().hash(&mut h);
+        for task in &s.scheduled_tasks {
+            (
+                &task.id,
+                task.bound_thread_id(),
+                &task.project_id,
+                &task.title,
+                task.suppresses_hub_thread_row(),
+            )
+                .hash(&mut h);
+        }
+        s.master_feed
+            .suppressed_runs_fingerprint(&s.environment.environment_id)
+            .hash(&mut h);
+        h.finish()
+    }
+
     fn cached(s: &AppState) -> Rc<Self> {
-        let revs = (s.threads.rev(), s.archived_threads.rev());
+        let revs = (
+            s.threads.rev(),
+            s.archived_threads.rev(),
+            Self::automation_fingerprint(s),
+        );
         PR_THREAD_LOOKUP_CACHE.with_borrow_mut(|slot| {
             if let Some((cached_revs, lookup)) = slot.as_ref()
                 && *cached_revs == revs
@@ -286,10 +310,20 @@ impl PrThreadLookup {
         let mut by_proj_branch: HashMap<String, HashMap<String, ThreadSlot>> = HashMap::new();
         let mut by_branch: HashMap<String, ThreadSlot> = HashMap::new();
         let mut by_id: HashMap<String, ThreadSlot> = HashMap::new();
+        let focused_eid = s.environment.environment_id.as_str();
 
         let better = |cand: &ThreadShell, cur: &ThreadShell| {
-            (cand.is_working_or_waiting(), cand.updated_at.as_str(), std::cmp::Reverse(cand.id.as_str()))
-                > (cur.is_working_or_waiting(), cur.updated_at.as_str(), std::cmp::Reverse(cur.id.as_str()))
+            (
+                !s.is_scheduled_automation_thread(focused_eid, cand),
+                cand.is_working_or_waiting(),
+                cand.updated_at.as_str(),
+                std::cmp::Reverse(cand.id.as_str()),
+            ) > (
+                !s.is_scheduled_automation_thread(focused_eid, cur),
+                cur.is_working_or_waiting(),
+                cur.updated_at.as_str(),
+                std::cmp::Reverse(cur.id.as_str()),
+            )
         };
         let upsert = |map: &mut HashMap<String, ThreadSlot>,
                       key: String,
@@ -337,7 +371,7 @@ impl PrThreadLookup {
             );
 
         for (slot, t) in iter {
-            if !t.is_listed() {
+            if !t.is_listed() || s.is_pr_excluded_automation_thread(focused_eid, t) {
                 continue;
             }
             by_id.insert(t.id.clone(), slot);
@@ -386,8 +420,15 @@ impl PrThreadLookup {
         if !s.is_focused_env(Some(env_id)) {
             return s
                 .pr_action_thread_for_pr_in_env(Some(env_id), pr)
-                .or_else(|| s.threads_linked_to_pr_in_env(Some(env_id), pr).into_iter().next());
+                .or_else(|| s.threads_linked_to_pr_in_env(Some(env_id), pr).into_iter().next())
+                .or_else(|| {
+                    s.threads_linked_to_pr_across_envs(Some(env_id), pr)
+                        .into_iter()
+                        .next()
+                        .map(|e| e.thread)
+                });
         }
+        let focused_eid = s.environment.environment_id.as_str();
         let repo_lower = pr.repository.to_ascii_lowercase();
         if s.persisted.pr_thread_memory_version >= 2
             && let Some(tid) = s.pr_quick_fix_threads.get(&(repo_lower.clone(), pr.number))
@@ -402,8 +443,17 @@ impl PrThreadLookup {
             let wins = match best {
                 None => true,
                 Some(cur) => {
-                    (t.is_working_or_waiting(), t.updated_at.as_str(), std::cmp::Reverse(t.id.as_str()))
-                        > (cur.is_working_or_waiting(), cur.updated_at.as_str(), std::cmp::Reverse(cur.id.as_str()))
+                    (
+                        !s.is_scheduled_automation_thread(focused_eid, t),
+                        t.is_working_or_waiting(),
+                        t.updated_at.as_str(),
+                        std::cmp::Reverse(t.id.as_str()),
+                    ) > (
+                        !s.is_scheduled_automation_thread(focused_eid, cur),
+                        cur.is_working_or_waiting(),
+                        cur.updated_at.as_str(),
+                        std::cmp::Reverse(cur.id.as_str()),
+                    )
                 }
             };
             if wins {
@@ -430,9 +480,20 @@ impl PrThreadLookup {
             );
         }
         if !pr.head_branch.is_empty() {
+            let repo_pid = s.project_id_for_repo_in_env(focused_eid, &pr.repository);
+            if let Some(rpid) = repo_pid.as_deref() {
+                consider(
+                    self.by_proj_branch
+                        .get(rpid)
+                        .and_then(|m| m.get(pr.head_branch.as_str()))
+                        .copied(),
+                );
+            }
             if pr.project_id.is_empty() {
-                consider(self.by_branch.get(pr.head_branch.as_str()).copied());
-            } else {
+                if repo_pid.is_none() {
+                    consider(self.by_branch.get(pr.head_branch.as_str()).copied());
+                }
+            } else if !s.is_pr_catch_all_project_id_in_env(focused_eid, &pr.project_id) {
                 consider(
                     self.by_proj_branch
                         .get(pr.project_id.as_str())
@@ -441,7 +502,12 @@ impl PrThreadLookup {
                 );
             }
         }
-        best
+        best.or_else(|| {
+            s.threads_linked_to_pr_across_envs(Some(env_id), pr)
+                .into_iter()
+                .next()
+                .map(|e| e.thread)
+        })
     }
 }
 
@@ -598,13 +664,13 @@ pub(crate) fn open_page_pr(s: &mut AppState, tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn open_active_pr_thread(s: &mut AppState, tx: &mut Tx) -> bool {
-    let Some((env_id, pr)) = visible_page_pr(s) else {
+    let Some((_, pr)) = visible_page_pr(s) else {
         return false;
     };
-    let Some(thread) = page_view(s).and_then(|v| message_thread(s, v, &pr)) else {
+    let Some(target) = page_view(s).and_then(|v| message_thread(s, v, &pr)) else {
         return false;
     };
-    open_thread(s, tx, env_id.as_deref(), thread.id.clone());
+    open_thread(s, tx, target.env_id.as_deref(), target.thread.id.clone());
     true
 }
 

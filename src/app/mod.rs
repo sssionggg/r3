@@ -116,6 +116,7 @@ pub use open_file::{FileNameSearch, name_and_line};
 pub use other_servers::{OtherServer, OtherServers, Reach, ThreadElsewhere};
 pub use palette::{handle_key, master_new_work_shortcut, step_out_of_master_new_work};
 pub use panels::TERMINAL_DRAWER_H;
+pub(crate) use pr_multi_env::EnvLinkedThread;
 pub use pr_multi_env::{EnvIssue, EnvPr};
 pub use pr_review::{
     LINE_COMMENT_FIELD, LineComment, PrReviews, REVIEW_SUMMARY_FIELD, ReviewPlan,

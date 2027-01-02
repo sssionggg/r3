@@ -4158,22 +4158,39 @@ impl AppState {
         let raw = self
             .active_pr_view
             .as_ref()
-            .and_then(|v| v.environment_id.as_deref())
-            .filter(|e| !e.is_empty())
-            .unwrap_or(&self.environment.environment_id);
+            .and_then(|view| {
+                if !view.message_new_thread {
+                    let pr = crate::ui::pr_detail_view::view_entry(self, view);
+                    if let Some(target) = crate::ui::pr_detail_view::message_thread(self, view, &pr)
+                    {
+                        return target.env_id;
+                    }
+                }
+                view.environment_id.clone()
+            })
+            .filter(|e| !e.is_empty());
+        let raw = raw.as_deref().unwrap_or(&self.environment.environment_id);
         super::master_feed::norm_env_id(raw)
     }
 
     fn pr_composer_route(&self) -> Option<(String, bool, Option<String>)> {
         let view = self.active_pr_view.as_ref()?;
-        let env = self.active_pr_composer_env_id();
-        let is_focused = self.is_focused_env(view.environment_id.as_deref());
-        let existing = (!view.message_new_thread)
+        let target = (!view.message_new_thread)
             .then(|| {
                 let pr = crate::ui::pr_detail_view::view_entry(self, view);
-                crate::ui::pr_detail_view::message_thread(self, view, &pr).map(|t| t.id.clone())
+                crate::ui::pr_detail_view::message_thread(self, view, &pr)
             })
             .flatten();
+        let target_env_opt = target
+            .as_ref()
+            .map(|t| t.env_id.as_deref())
+            .unwrap_or(view.environment_id.as_deref());
+        let raw_env = target_env_opt
+            .filter(|e| !e.is_empty())
+            .unwrap_or(&self.environment.environment_id);
+        let env = super::master_feed::norm_env_id(raw_env);
+        let is_focused = self.is_focused_env(target_env_opt);
+        let existing = target.map(|t| t.thread.id.clone());
         Some((env, is_focused, existing))
     }
 
@@ -4183,7 +4200,7 @@ impl AppState {
             return None;
         }
         let pr = crate::ui::pr_detail_view::view_entry(self, view);
-        crate::ui::pr_detail_view::message_thread(self, view, &pr).cloned()
+        crate::ui::pr_detail_view::message_thread(self, view, &pr).map(|t| t.thread.clone())
     }
 
     pub fn pr_composer_model_selection(&self) -> ModelSelection {

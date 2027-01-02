@@ -1600,3 +1600,122 @@ fn pr_standard_composer_supports_attachments_and_busy_stop_controls() {
     )));
     assert!(active(&rt).message_attachments.is_empty());
 }
+
+#[test]
+fn pr_open_thread_prefers_actual_thread_over_scheduled_automations_and_excludes_hub_feeders() {
+    use crate::protocol::{ScheduledTaskListResult, ScheduledTaskSummary};
+
+    let (mut rt, _) = page(every_method(), 1360.0);
+    let pr = rt
+        .state
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 415)
+        .cloned()
+        .expect("PR 415");
+    let project_id = pr.project_id.clone();
+    let link_hub = test_pr_link(&pr.repository, pr.number);
+    let link_ci = test_pr_link(&pr.repository, pr.number);
+    let link_actual = crate::ui::prs_issues_view::make_resolved_pr_link(&pr);
+
+    rt.update(move |s, _| {
+        s.apply_pr_link_local_only("thr-rune-port", link_actual);
+        if let Some(t) = s.thread_by_id_mut("thr-rune-port") {
+            t.status = "idle".to_owned();
+            t.updated_at = "2027-01-02T09:00:00Z".to_owned();
+        }
+
+        // Hub-feeder automation linking PR #415 (newer & busy) must be excluded entirely.
+        let mut hub_auto = test_thread(
+            "t-hub-feeder",
+            &project_id,
+            "GitHub Hub: CI Checks & Thread Wake",
+        );
+        hub_auto.status = "running".to_owned();
+        hub_auto.updated_at = "2027-01-02T10:05:00Z".to_owned();
+        hub_auto.pull_requests = vec![link_hub];
+        s.threads.push(hub_auto);
+
+        // Non-Hub-feeder scheduled automation linking PR #415 (newer & busy) must rank below the
+        // actual thread `thr-rune-port`.
+        let mut ci_auto = test_thread("t-ci-watcher", &project_id, "CI Watcher");
+        ci_auto.status = "running".to_owned();
+        ci_auto.updated_at = "2027-01-02T10:04:00Z".to_owned();
+        ci_auto.pull_requests = vec![link_ci];
+        s.threads.push(ci_auto);
+
+        s.apply_event(ClientEvent::ScheduledTasksLoaded(ScheduledTaskListResult {
+            tasks: vec![
+                ScheduledTaskSummary {
+                    id: "sched-hub".to_owned(),
+                    title: "GitHub Hub: CI Checks & Thread Wake".to_owned(),
+                    prompt: "Emit ```r3-hub with \"keep_thread_row\":false.".to_owned(),
+                    enabled: true,
+                    project_id: project_id.clone(),
+                    thread_id: Some("t-hub-feeder".to_owned()),
+                    thread_mode: Some("fresh_session".to_owned()),
+                    ..ScheduledTaskSummary::default()
+                },
+                ScheduledTaskSummary {
+                    id: "sched-ci".to_owned(),
+                    title: "CI Watcher".to_owned(),
+                    prompt: "Check CI status and summarize failures.".to_owned(),
+                    enabled: true,
+                    project_id: project_id.clone(),
+                    thread_id: Some("t-ci-watcher".to_owned()),
+                    thread_mode: Some("fresh_session".to_owned()),
+                    ..ScheduledTaskSummary::default()
+                },
+            ],
+            time_zone: None,
+        }));
+    });
+    settle(&mut rt);
+
+    let linked_ids: Vec<String> = rt
+        .state
+        .threads_linked_to_pr_in_env(None, &pr)
+        .into_iter()
+        .map(|t| t.id.clone())
+        .collect();
+    assert_eq!(
+        linked_ids,
+        vec!["thr-rune-port".to_owned(), "t-ci-watcher".to_owned()],
+        "Hub-feeder automation must be excluded and actual thread must precede scheduled automation"
+    );
+    assert!(rt.find("pr-page-thread/t-hub-feeder").is_none());
+    assert!(rt.find("pr-page-thread/thr-rune-port").is_some());
+
+    // Header Open thread jumps to `thr-rune-port`, not `t-ci-watcher` or `t-hub-feeder`.
+    click(&mut rt, "pr-page-open-agent");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-rune-port"));
+
+    // Return on the PR page also opens `thr-rune-port`.
+    rt.update(|s, tx| {
+        s.selected_thread = Some("t-ci-watcher".to_owned());
+        s.composer.focused = false;
+        s.switch_tab(WorkspaceTab::PullRequests);
+        tx.blur();
+    });
+    settle(&mut rt);
+    press(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-rune-port"));
+
+    // When a PR has ONLY a non-Hub-feeder coding automation (no human thread), Open thread still
+    // falls back to that automation.
+    rt.update(|s, _| {
+        if let Some(t) = s.thread_by_id_mut("thr-rune-port") {
+            t.pull_requests.clear();
+            t.linked_pull_request = None;
+            t.branch_pull_request = None;
+            t.branch = None;
+        }
+        s.switch_tab(WorkspaceTab::PullRequests);
+    });
+    settle(&mut rt);
+    click(&mut rt, "pr-page-open-agent");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-ci-watcher"));
+}

@@ -55,6 +55,14 @@ struct PrThreads<'a> {
     quick_fixes: &'a HashMap<(String, u64), String>,
 }
 
+/// A thread linked to a pull request together with the environment that owns it (`None` = focused,
+/// `Some(env_id)` = pooled `OtherServer`).
+#[derive(Clone)]
+pub(crate) struct EnvLinkedThread<'a> {
+    pub env_id: Option<String>,
+    pub thread: &'a ThreadShell,
+}
+
 impl AppState {
     /// Whether `env_id` refers to the currently focused environment slot (including `None` or `""`
     /// used by single-environment fixtures and demo mode).
@@ -652,18 +660,52 @@ impl AppState {
     }
 
     /// Finds listed threads of `env_id` (`None` = focused) associated with a pull request (either
-    /// via explicit PR link, active quick-fix fork link, or matching branch + project).
+    /// via explicit PR link, active quick-fix fork link, or matching branch + project), excluding
+    /// background Hub-feeder automations and ranking non-automation threads ahead of scheduled tasks.
     pub fn threads_linked_to_pr_in_env(
         &self,
         env_id: Option<&str>,
         pr: &PullRequestEntry,
     ) -> Vec<&ThreadShell> {
+        self.threads_linked_to_pr_in_env_inner(env_id, pr, false)
+    }
+
+    fn threads_linked_to_pr_in_env_inner(
+        &self,
+        env_id: Option<&str>,
+        pr: &PullRequestEntry,
+        require_repo_project_for_branch: bool,
+    ) -> Vec<&ThreadShell> {
         let Some(PrThreads { listed, archived, quick_fixes }) = self.pr_threads_for_env(env_id)
         else {
             return Vec::new();
         };
+        let eid = env_id.unwrap_or(&self.environment.environment_id);
+        let repo_lower = pr.repository.trim().to_ascii_lowercase();
+        let repo_project_id = self.project_id_for_repo_in_env(eid, &pr.repository);
+        let project_contradicts_repo = |pid: &str| {
+            !repo_lower.is_empty()
+                && self
+                    .project_for_in_env(env_id, pid)
+                    .and_then(Self::canonical_repo_name_for_project)
+                    .is_some_and(|canon| canon != repo_lower)
+        };
+        let pr_pid_usable = !pr.project_id.is_empty()
+            && !self.is_pr_catch_all_project_id_in_env(eid, &pr.project_id)
+            && !project_contradicts_repo(&pr.project_id);
+        let matches_branch_project = |pid: &str| {
+            if let Some(rpid) = repo_project_id.as_deref() {
+                pid == rpid || (pr_pid_usable && pid == pr.project_id)
+            } else if require_repo_project_for_branch {
+                false
+            } else if pr_pid_usable {
+                pid == pr.project_id
+            } else {
+                pr.project_id.is_empty() && !project_contradicts_repo(pid)
+            }
+        };
         let quick_fix_tid = quick_fixes
-            .get(&(pr.repository.to_ascii_lowercase(), pr.number))
+            .get(&(repo_lower.clone(), pr.number))
             .filter(|_| self.persisted.pr_thread_memory_version >= 2);
         let links_pr = |t: &ThreadShell| {
             t.active_pull_requests().iter().any(|linked| {
@@ -671,30 +713,124 @@ impl AppState {
                     && ((!pr.repository.is_empty()
                         && linked.repository.eq_ignore_ascii_case(&pr.repository))
                         || (!pr.url.is_empty() && linked.url == pr.url)
-                        || (!pr.project_id.is_empty() && linked.project_id == pr.project_id))
+                        || (pr_pid_usable && linked.project_id == pr.project_id)
+                        || (linked.repository.is_empty()
+                            && repo_project_id.as_deref() == Some(linked.project_id.as_str())))
             })
         };
         let is_on_branch = |t: &ThreadShell| {
             !pr.head_branch.is_empty()
                 && t.branch.as_deref() == Some(pr.head_branch.as_str())
-                && (pr.project_id.is_empty() || t.project_id == pr.project_id)
+                && matches_branch_project(&t.project_id)
         };
+        let is_focused = self.is_focused_env(env_id);
         let mut matched: Vec<&ThreadShell> = listed
             .iter()
             .chain(archived)
-            .filter(|t| t.is_listed())
+            .filter(|t| t.is_listed() && !self.is_pr_excluded_automation_thread(eid, t))
             .filter(|t| quick_fix_tid == Some(&t.id) || links_pr(t) || is_on_branch(t))
             .collect();
         matched.sort_by(|a, b| {
-            b.is_working_or_waiting()
-                .cmp(&a.is_working_or_waiting())
+            let a_auto = self.is_scheduled_automation_thread(eid, a);
+            let b_auto = self.is_scheduled_automation_thread(eid, b);
+            let a_qf = is_focused && quick_fix_tid == Some(&a.id);
+            let b_qf = is_focused && quick_fix_tid == Some(&b.id);
+            a_auto
+                .cmp(&b_auto)
+                .then_with(|| b_qf.cmp(&a_qf))
+                .then_with(|| b.is_working_or_waiting().cmp(&a.is_working_or_waiting()))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        if self.is_focused_env(env_id) {
-            matched.sort_by_key(|t| quick_fix_tid != Some(&t.id));
-        }
         matched
+    }
+
+    /// Finds threads linked to `pr`, starting with `preferred_env` (`None` = focused) and then
+    /// checking other live environments so a PR opened from a Hub webhook/automation server or a
+    /// deduplicated multi-server PR list still locates its actual working thread on another server.
+    pub(crate) fn threads_linked_to_pr_across_envs(
+        &self,
+        preferred_env: Option<&str>,
+        pr: &PullRequestEntry,
+    ) -> Vec<EnvLinkedThread<'_>> {
+        let pref_norm = self.normalize_env_id(preferred_env);
+        let mut out: Vec<EnvLinkedThread<'_>> = self
+            .threads_linked_to_pr_in_env(preferred_env, pr)
+            .into_iter()
+            .map(|thread| EnvLinkedThread {
+                env_id: pref_norm.clone(),
+                thread,
+            })
+            .collect();
+        if pr.repository.is_empty() && pr.url.is_empty() {
+            return out;
+        }
+        let probe = PullRequestEntry {
+            project_id: String::new(),
+            host: pr.host.clone(),
+            repository: pr.repository.clone(),
+            number: pr.number,
+            url: pr.url.clone(),
+            head_branch: pr.head_branch.clone(),
+            ..PullRequestEntry::default()
+        };
+        let mut other_envs: Vec<Option<String>> = Vec::new();
+        if !self.is_focused_env(preferred_env) {
+            other_envs.push(None);
+        }
+        for idx in self.sorted_live_pooled_indices() {
+            let server = &self.other_servers.list()[idx];
+            if !self.same_view_env(Some(server.id.as_str()), preferred_env) {
+                other_envs.push(Some(server.id.clone()));
+            }
+        }
+        let initial_len = out.len();
+        for other_env in other_envs {
+            for thread in
+                self.threads_linked_to_pr_in_env_inner(other_env.as_deref(), &probe, true)
+            {
+                let already = out.iter().any(|existing| {
+                    existing.thread.id == thread.id
+                        && self.same_view_env(existing.env_id.as_deref(), other_env.as_deref())
+                });
+                if !already {
+                    out.push(EnvLinkedThread {
+                        env_id: other_env.clone(),
+                        thread,
+                    });
+                }
+            }
+        }
+        if out.len() > initial_len {
+            let repo_lower = pr.repository.trim().to_ascii_lowercase();
+            let focused_qf = self
+                .pr_quick_fix_threads
+                .get(&(repo_lower, pr.number))
+                .filter(|_| self.persisted.pr_thread_memory_version >= 2)
+                .map(String::as_str);
+            out.sort_by(|a, b| {
+                let a_eid = a.env_id.as_deref().unwrap_or(&self.environment.environment_id);
+                let b_eid = b.env_id.as_deref().unwrap_or(&self.environment.environment_id);
+                let a_auto = self.is_scheduled_automation_thread(a_eid, a.thread);
+                let b_auto = self.is_scheduled_automation_thread(b_eid, b.thread);
+                let a_pref = self.same_view_env(a.env_id.as_deref(), pref_norm.as_deref());
+                let b_pref = self.same_view_env(b.env_id.as_deref(), pref_norm.as_deref());
+                let a_qf = a.env_id.is_none() && focused_qf == Some(a.thread.id.as_str());
+                let b_qf = b.env_id.is_none() && focused_qf == Some(b.thread.id.as_str());
+                a_auto
+                    .cmp(&b_auto)
+                    .then_with(|| b_pref.cmp(&a_pref))
+                    .then_with(|| b_qf.cmp(&a_qf))
+                    .then_with(|| {
+                        b.thread
+                            .is_working_or_waiting()
+                            .cmp(&a.thread.is_working_or_waiting())
+                    })
+                    .then_with(|| b.thread.updated_at.cmp(&a.thread.updated_at))
+                    .then_with(|| a.thread.id.cmp(&b.thread.id))
+            });
+        }
+        out
     }
 
     /// Returns ONLY an existing dedicated PR action thread of `env_id` (`None` = focused) for this
@@ -714,13 +850,21 @@ impl AppState {
         pr: &PullRequestEntry,
     ) -> Option<&ThreadShell> {
         let PrThreads { listed, quick_fixes, .. } = self.pr_threads_for_env(env_id)?;
+        let eid = env_id.unwrap_or(&self.environment.environment_id);
         let linked = self.threads_linked_to_pr_in_env(env_id, pr);
-        let is_dedicated = |t: &ThreadShell| Self::is_dedicated_pr_action_thread(t, pr, &linked);
+        let is_dedicated = |t: &ThreadShell| {
+            Self::is_dedicated_pr_action_thread(t, pr, &linked)
+                && !self.is_pr_excluded_automation_thread(eid, t)
+        };
         let is_active = |t: &ThreadShell| t.is_working_or_waiting() || t.needs_attention();
         let remembered = quick_fixes
             .get(&(pr.repository.to_ascii_lowercase(), pr.number))
             .and_then(|tid| {
-                listed.iter().find(|t| t.id == *tid && Self::is_eligible_pr_action_thread(t))
+                listed.iter().find(|t| {
+                    t.id == *tid
+                        && Self::is_eligible_pr_action_thread(t)
+                        && !self.is_pr_excluded_automation_thread(eid, t)
+                })
             })
             .filter(|thr| {
                 // v2 only records threads freshly forked/created by the PR magic button; keep
@@ -736,6 +880,54 @@ impl AppState {
             .or(remembered)
             .or_else(|| dedicated().find(|t| !t.is_settled()))
             .or_else(|| dedicated().next())
+    }
+
+    pub(crate) fn pr_action_thread_for_pr_across_envs(
+        &self,
+        preferred_env: Option<&str>,
+        pr: &PullRequestEntry,
+    ) -> Option<EnvLinkedThread<'_>> {
+        if let Some(thread) = self.pr_action_thread_for_pr_in_env(preferred_env, pr) {
+            return Some(EnvLinkedThread {
+                env_id: self.normalize_env_id(preferred_env),
+                thread,
+            });
+        }
+        if pr.repository.is_empty() && pr.url.is_empty() {
+            return None;
+        }
+        let probe = PullRequestEntry {
+            project_id: String::new(),
+            host: pr.host.clone(),
+            repository: pr.repository.clone(),
+            number: pr.number,
+            url: pr.url.clone(),
+            head_branch: pr.head_branch.clone(),
+            ..PullRequestEntry::default()
+        };
+        if !self.is_focused_env(preferred_env)
+            && let Some(thread) = self.pr_action_thread_for_pr_in_env(None, &probe)
+        {
+            return Some(EnvLinkedThread {
+                env_id: None,
+                thread,
+            });
+        }
+        for idx in self.sorted_live_pooled_indices() {
+            let server = &self.other_servers.list()[idx];
+            if self.same_view_env(Some(server.id.as_str()), preferred_env) {
+                continue;
+            }
+            if let Some(thread) =
+                self.pr_action_thread_for_pr_in_env(Some(server.id.as_str()), &probe)
+            {
+                return Some(EnvLinkedThread {
+                    env_id: Some(server.id.clone()),
+                    thread,
+                });
+            }
+        }
+        None
     }
 
     /// Whether the page lists what the focused environment has (respecting `pr_filter_env_id`).
@@ -1669,9 +1861,22 @@ impl AppState {
             None
         };
 
+        let prev_focused = self.environment.environment_id.clone();
         let ok = self.focus_environment(eid, target_thread_id);
         if stay_on_prs {
-            if let Some(view) = saved_pr_view {
+            if let Some(mut view) = saved_pr_view {
+                if ok {
+                    if view.environment_id.is_none()
+                        && !prev_focused.is_empty()
+                        && prev_focused != self.environment.environment_id
+                    {
+                        view.environment_id = Some(prev_focused.clone());
+                    } else if view.environment_id.as_deref()
+                        == Some(self.environment.environment_id.as_str())
+                    {
+                        view.environment_id = None;
+                    }
+                }
                 self.active_pr_view = Some(view);
             }
             if let Some(key) = saved_pr_page_key {
