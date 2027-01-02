@@ -1495,3 +1495,201 @@ fn toggling_right_panel_deep_inside_tall_turn_keeps_visible_paragraph_anchored()
         "closing right panel deep inside Turn 5 jumped top visible paragraph: {y_before:.1} -> {y_closed:.1}"
     );
 }
+
+fn status_line_text(rt: &Runtime<AppState>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("thread-status-label"))
+        .and_then(|e| e.text)
+}
+
+#[test]
+fn timeline_status_line_settled_shows_relative_time_and_unsettles_on_click() {
+    let (mut state, sent) = live();
+    state.timelines.insert(
+        A.to_owned(),
+        vec![user_msg("u-1", "Hello"), assistant_msg("a-1", "Done.")],
+    );
+    let now = state.clock_now_secs();
+    let now_min = now.div_euclid(60) * 60;
+    let mut rt = runtime(state);
+
+    // 1. Active (unsettled) thread renders no status line.
+    assert!(rt.find("thread-status-line").is_none());
+
+    // 2. Settled thread with timestamp shows relative phrase + inline `Un-settle` button.
+    rt.update(|s, _| {
+        let thr = s.thread_by_id_mut(A).unwrap();
+        thr.settled_override = Some("settled".into());
+        thr.settled_at = Some(crate::protocol::iso8601_utc_from_epoch_secs(now_min - 15 * 60).into());
+    });
+    settle(&mut rt);
+    assert!(rt.find("thread-status-line").is_some());
+    assert_eq!(status_line_text(&rt).as_deref(), Some("Settled 15m ago"));
+    assert!(shows_text(&rt, "Un-settle"));
+
+    // 3. Clicking `Un-settle` immediately unsettles the thread, removes the status line, and sends Unsettle.
+    forget(&sent);
+    rt.click("thread-status-action");
+    settle(&mut rt);
+    assert!(!rt.state.thread_by_id(A).unwrap().is_settled());
+    assert!(rt.find("thread-status-line").is_none());
+    let sent_unsettle = sent.try_iter().any(|cmd| {
+        matches!(
+            cmd,
+            ClientCommand::ChangeThread {
+                thread_id,
+                change: crate::protocol::ThreadChange::Unsettle,
+                ..
+            } if thread_id == A
+        )
+    });
+    assert!(sent_unsettle, "clicking Un-settle must dispatch ThreadChange::Unsettle");
+
+    // 4. Settled thread without `settled_at` falls back to plain `Settled`.
+    rt.update(|s, _| {
+        let thr = s.thread_by_id_mut(A).unwrap();
+        thr.settled_override = Some("settled".into());
+        thr.settled_at = None;
+    });
+    settle(&mut rt);
+    assert_eq!(status_line_text(&rt).as_deref(), Some("Settled"));
+
+    // 5. Empty timeline exercises the memoized `timeline-content` branch across state flips.
+    rt.update(|s, _| {
+        s.timelines.remove(A);
+    });
+    settle(&mut rt);
+    assert_eq!(status_line_text(&rt).as_deref(), Some("Settled"));
+    rt.click("thread-status-action");
+    settle(&mut rt);
+    assert!(rt.find("thread-status-line").is_none());
+}
+
+#[test]
+fn timeline_status_line_snoozed_priority_indefinite_and_wake_on_click() {
+    let (mut state, sent) = live();
+    state.timelines.insert(
+        A.to_owned(),
+        vec![user_msg("u-1", "Check later"), assistant_msg("a-1", "Sure.")],
+    );
+    let now_min = state.clock_now_secs().div_euclid(60) * 60;
+    {
+        let thr = state.thread_by_id_mut(A).unwrap();
+        thr.settled_override = Some("settled".into());
+        thr.settled_at = Some(crate::protocol::iso8601_utc_from_epoch_secs(now_min - 600).into());
+        thr.snoozed_until = Some(crate::protocol::iso8601_utc_from_epoch_secs(now_min + 2 * 3600).into());
+    }
+    let mut rt = runtime(state);
+
+    // 1. Snoozed takes priority over settled and shows remaining countdown.
+    assert_eq!(status_line_text(&rt).as_deref(), Some("Snoozed, 2h left"));
+    assert!(shows_text(&rt, "Wake now"));
+
+    // 2. Indefinite snooze omits countdown and shows plain `Snoozed`.
+    rt.update(|s, _| {
+        s.thread_by_id_mut(A).unwrap().snoozed_until =
+            Some(crate::protocol::INDEFINITE_SNOOZE_UNTIL.into());
+    });
+    settle(&mut rt);
+    assert_eq!(status_line_text(&rt).as_deref(), Some("Snoozed"));
+
+    // 3. Clicking `Wake now` clears snooze and dispatches ThreadChange::Wake (falling back to Settled).
+    forget(&sent);
+    rt.click("thread-status-action");
+    settle(&mut rt);
+    assert!(!rt.state.thread_by_id(A).unwrap().is_snoozed());
+    assert_eq!(status_line_text(&rt).as_deref(), Some("Settled 10m ago"));
+    let sent_wake = sent.try_iter().any(|cmd| {
+        matches!(
+            cmd,
+            ClientCommand::ChangeThread {
+                thread_id,
+                change: crate::protocol::ThreadChange::Wake,
+                ..
+            } if thread_id == A
+        )
+    });
+    assert!(sent_wake, "clicking Wake now must dispatch ThreadChange::Wake");
+}
+
+#[test]
+fn timeline_status_line_woke_from_snooze_dismiss_and_superseded_by_run() {
+    let (mut state, _sent) = live();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.queued_thread_changes.clear();
+    state.persisted.thread_last_visited_at.clear();
+    state.timelines.insert(
+        A.to_owned(),
+        vec![user_msg("u-1", "Remind me"), assistant_msg("a-1", "Will do.")],
+    );
+    let now_secs = state.clock_now_secs();
+    {
+        let thr = state.thread_by_id_mut(A).unwrap();
+        thr.last_visited_at =
+            Some(crate::protocol::iso8601_utc_from_epoch_secs(now_secs - 600).into());
+        thr.latest_run_completed_at =
+            Some(crate::protocol::iso8601_utc_from_epoch_secs(now_secs - 600).into());
+        thr.snoozed_until =
+            Some(crate::protocol::iso8601_utc_from_epoch_secs(now_secs - 60).into());
+    }
+    let mut rt = runtime(state);
+
+    assert_eq!(status_line_text(&rt).as_deref(), Some("Woke from snooze"));
+    assert!(shows_text(&rt, "Dismiss"));
+
+    // Clicking Dismiss records the visit and hides the status line.
+    rt.click("thread-status-action");
+    settle(&mut rt);
+    assert!(rt.find("thread-status-line").is_none());
+
+    // If a run completed after the wake time, `Woke from snooze` is superseded and hidden.
+    rt.update(|s, _| {
+        s.persisted.queued_thread_changes.clear();
+        let thr = s.thread_by_id_mut(A).unwrap();
+        thr.last_visited_at =
+            Some(crate::protocol::iso8601_utc_from_epoch_secs(now_secs - 600).into());
+        thr.snoozed_until =
+            Some(crate::protocol::iso8601_utc_from_epoch_secs(now_secs - 120).into());
+        thr.latest_run_completed_at =
+            Some(crate::protocol::iso8601_utc_from_epoch_secs(now_secs - 30).into());
+    });
+    settle(&mut rt);
+    assert!(rt.find("thread-status-line").is_none());
+}
+
+#[test]
+fn timeline_status_line_disables_action_when_read_only_and_hides_for_archived() {
+    let (mut state, sent) = live();
+    state.timelines.insert(
+        A.to_owned(),
+        vec![user_msg("u-1", "Hi"), assistant_msg("a-1", "Finished.")],
+    );
+    let now_min = state.clock_now_secs().div_euclid(60) * 60;
+    state.auth_session.authenticated = true;
+    state.auth_session.permissions = Some(vec![]);
+    state.auth_session.scopes = Some(vec!["orchestration:read".to_owned()]);
+    assert!(!state.can_organize_threads());
+    {
+        let thr = state.thread_by_id_mut(A).unwrap();
+        thr.settled_override = Some("settled".into());
+        thr.settled_at = Some(crate::protocol::iso8601_utc_from_epoch_secs(now_min - 3600).into());
+    }
+    let mut rt = runtime(state);
+
+    // Status line stays visible in read-only mode, but clicking `Un-settle` is a no-op.
+    assert_eq!(status_line_text(&rt).as_deref(), Some("Settled 1h ago"));
+    forget(&sent);
+    rt.click("thread-status-action");
+    settle(&mut rt);
+    assert!(rt.state.thread_by_id(A).unwrap().is_settled());
+    assert!(sent.try_iter().next().is_none());
+
+    // Archived threads never render the settled/snoozed status line.
+    rt.update(|s, _| {
+        s.thread_by_id_mut(A).unwrap().archived_at =
+            Some(crate::protocol::iso8601_utc_from_epoch_secs(now_min).into());
+    });
+    settle(&mut rt);
+    assert!(rt.find("thread-status-line").is_none());
+}

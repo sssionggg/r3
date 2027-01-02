@@ -795,3 +795,48 @@ fn automation_prompts_are_detected_from_scheduled_task_id_and_legacy_headers() {
         } if text == "[Triggered by schedule task: Fake]\n\nJust quoting it."
     ));
 }
+
+#[test]
+fn relative_time_phrase_and_indefinite_snooze_match_upstream() {
+    let now = parse_iso8601_utc_secs("2027-01-02T12:00:00Z").unwrap();
+
+    assert_eq!(
+        format_relative_time_phrase_at("2027-01-02T11:59:30Z", now).as_deref(),
+        Some("just now")
+    );
+    assert_eq!(
+        format_relative_time_phrase_at("2027-01-02T12:05:00Z", now).as_deref(),
+        Some("just now")
+    );
+    assert_eq!(
+        format_relative_time_phrase_at("2027-01-02T11:59:00Z", now).as_deref(),
+        Some("1m ago")
+    );
+    assert_eq!(
+        format_relative_time_phrase_at("2027-01-02T11:01:00Z", now).as_deref(),
+        Some("59m ago")
+    );
+    assert_eq!(
+        format_relative_time_phrase_at("2027-01-02T11:00:00Z", now).as_deref(),
+        Some("1h ago")
+    );
+    assert_eq!(
+        format_relative_time_phrase_at("2027-01-01T13:00:00Z", now).as_deref(),
+        Some("23h ago")
+    );
+    assert_eq!(
+        format_relative_time_phrase_at("2027-01-01T12:00:00Z", now).as_deref(),
+        Some("1d ago")
+    );
+    assert_eq!(
+        format_relative_time_phrase_at("2026-12-19T12:00:00Z", now).as_deref(),
+        Some("14d ago")
+    );
+    assert_eq!(format_relative_time_phrase_at("not-a-timestamp", now), None);
+
+    assert!(is_indefinite_snooze(INDEFINITE_SNOOZE_UNTIL));
+    assert!(!is_indefinite_snooze("2027-01-02T14:00:00Z"));
+    assert!(!is_indefinite_snooze("not-a-timestamp"));
+    assert_eq!(format_snooze_wake_label_at(INDEFINITE_SNOOZE_UNTIL, now), "∞");
+    assert_eq!(format_snooze_wake_label_at("2027-01-02T14:00:00Z", now), "2h");
+}

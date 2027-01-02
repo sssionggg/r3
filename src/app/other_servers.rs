@@ -3551,7 +3551,8 @@ impl AppState {
 
     /// Settles a thread of another server, or takes it back to the inbox.
     pub fn settle_thread_elsewhere(&mut self, server_id: &str, thread_id: &str, settled: bool) {
-        let Some(server) = self.other_servers.get_mut(server_id).filter(|o| o.can_organize()) else {
+        let env = super::master_feed::norm_env_id(server_id);
+        let Some(server) = self.other_servers.get_mut(&env).filter(|o| o.can_organize()) else {
             return;
         };
         let change = if settled { ThreadChange::Settle } else { ThreadChange::Unsettle };
@@ -3566,6 +3567,7 @@ impl AppState {
                 change,
             });
         }
+        self.master_feed.bump();
         self.sync_dock_badge();
     }
 

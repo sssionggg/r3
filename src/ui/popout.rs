@@ -167,7 +167,10 @@ pub fn popout_thread_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             &k,
         ));
     } else {
-        feed = timeline::popout_turns(s, thread_id, items, &scroll_key, feed_w, &k);
+        feed = feed.child(timeline::popout_turns(s, thread_id, items, &scroll_key, feed_w, &k));
+    }
+    if let Some(status_line) = timeline::render_thread_status_line(s, None, thread_id, &k) {
+        feed = feed.child(status_line);
     }
 
     let scroll_area = scroll_pane(

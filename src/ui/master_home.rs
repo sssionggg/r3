@@ -5738,6 +5738,11 @@ fn render_top_sheet_contents(
                     scroll_col = scroll_col.child(render_needs_you_card(s, att, true, true, k));
                 }
                 scroll_col = scroll_col.child(body);
+                if let Some(status_line) =
+                    timeline::render_thread_status_line(s, Some(env_id), thread_id, k)
+                {
+                    scroll_col = scroll_col.child(status_line);
+                }
                 scroll_pane("master-sheet-scroll-area", "master-sheet-scroll", scroll_col, k)
             };
 

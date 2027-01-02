@@ -10,11 +10,13 @@ mod items;
 pub(crate) mod requests;
 mod draft_hero;
 mod minimap;
+mod status_line;
 mod workspace_card;
 
 pub(crate) use density::{chat_kit, message_gap};
 pub use draft_hero::{mount_draft_hero_base_popover, mount_draft_hero_env_popover};
 pub use minimap::mount_minimap_hover_card;
+pub(crate) use status_line::render_thread_status_line;
 pub(crate) use items::{
     append_timeline_items_plain, approval_title, spinner_rotate_shader, spinner_rotate_shader_spec,
     thinking_shimmer_shader, thinking_shimmer_shader_spec,
@@ -1974,6 +1976,11 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
         if let Some(wt_card) = render_worktree_setup_card(s, k) {
             wrap = wrap.child(wt_card);
         }
+        if let Some(tid) = s.selected_thread.as_deref()
+            && let Some(status_line) = render_thread_status_line(s, None, tid, k)
+        {
+            wrap = wrap.child(status_line);
+        }
         wrap
     } else {
         let mut feed_hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1981,6 +1988,11 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
         s.selected_thread.hash(&mut feed_hasher);
         s.active_thread().is_some().hash(&mut feed_hasher);
         s.threads.is_empty().hash(&mut feed_hasher);
+        let resolved_status_line = s
+            .selected_thread
+            .as_deref()
+            .and_then(|tid| status_line::resolve_thread_status_line(s, None, tid));
+        resolved_status_line.hash(&mut feed_hasher);
         if let Some(wt) = s.active_worktree_setup() {
             wt.sequence.hash(&mut feed_hasher);
             wt.phase.hash(&mut feed_hasher);
@@ -2016,6 +2028,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
         let feed_version = feed_hasher.finish();
 
         memo("timeline-content", feed_version, || {
+            let ui_k = k;
             let k = &*chat_k;
             let mut feed = col()
                 .w_full()
@@ -2134,6 +2147,9 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             feed = feed.child(empty.py(64.0).gap(10.0));
             if let Some(wt_card) = render_worktree_setup_card(s, k) {
                 feed = feed.child(wt_card);
+            }
+            if let Some(resolved) = resolved_status_line.as_ref() {
+                feed = feed.child(status_line::build_thread_status_line(resolved, ui_k));
             }
             feed
         })
