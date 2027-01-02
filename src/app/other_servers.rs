@@ -2790,8 +2790,10 @@ impl AppState {
                     clear_prefetches = true;
                     None
                 } else {
-                    if self.active_tab == super::WorkspaceTab::Master
-                        && !server.live.scheduled_tasks_subscribed
+                    if matches!(
+                        self.active_tab,
+                        super::WorkspaceTab::Master | super::WorkspaceTab::PullRequests
+                    ) && !server.live.scheduled_tasks_subscribed
                         && let Some(bridge) = server.bridge.as_ref()
                     {
                         server.live.scheduled_tasks_subscribed = true;
@@ -2866,8 +2868,10 @@ impl AppState {
                     && !server.live.prs_loaded_once
                     && server.live.pr_refresh_epoch == 0
                     && server.live.pull_requests.is_empty();
-                if self.active_tab == super::WorkspaceTab::Master
-                    && server.reach == Reach::Live
+                if matches!(
+                    self.active_tab,
+                    super::WorkspaceTab::Master | super::WorkspaceTab::PullRequests
+                ) && server.reach == Reach::Live
                     && !server.live.scheduled_tasks_subscribed
                     && let Some(bridge) = server.bridge.as_ref()
                 {

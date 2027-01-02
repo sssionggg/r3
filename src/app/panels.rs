@@ -1928,9 +1928,19 @@ impl AppState {
     ) -> bool {
         let key = pr.key();
         let target_env = self.normalize_env_id(env_id.as_deref());
+        let thread_id = thread_id.filter(|tid| {
+            let eid = target_env
+                .as_deref()
+                .unwrap_or(&self.environment.environment_id);
+            self.thread_in_env(eid, tid)
+                .is_none_or(|thr| !self.is_pr_excluded_automation_thread(eid, thr))
+        });
         if self.active_pr_view.as_ref().is_some_and(|v| {
             v.key == key && self.same_view_env(v.environment_id.as_deref(), target_env.as_deref())
         }) {
+            if let Some(v) = self.active_pr_view.as_mut() {
+                v.thread_id = thread_id;
+            }
             return false;
         }
         // Neither belongs to the pull request that comes into view.
@@ -1953,14 +1963,20 @@ impl AppState {
             && self.same_view_env(cached.environment_id.as_deref(), target_env.as_deref())
         {
             cached.prefetched_only = false;
+            cached.thread_id = thread_id;
             if cached.message_input.text.is_empty() && cached.message_attachments.is_empty() {
                 cached.message_new_thread = false;
             }
             self.active_pr_view = Some(cached);
             return false;
         }
+        let eid = target_env
+            .as_deref()
+            .unwrap_or(&self.environment.environment_id);
         let project_id = if !pr.project_id.is_empty() {
             pr.project_id.clone()
+        } else if let Some(repo_pid) = self.project_id_for_repo_in_env(eid, &pr.repository) {
+            repo_pid
         } else if self.is_focused_env(target_env.as_deref()) {
             self.active_thread()
                 .map(|t| t.project_id.clone())
@@ -4325,6 +4341,7 @@ impl AppState {
             }
             WorkspaceTab::Diff | WorkspaceTab::Files => {}
             WorkspaceTab::PullRequests => {
+                self.ensure_hub_scheduled_tasks_subscribed();
                 self.restore_prs_scroll();
                 self.refresh_prs_and_issues_if_stale();
                 self.sync_pr_page();

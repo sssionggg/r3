@@ -15644,3 +15644,342 @@ fn hub_needs_you_collapse_clears_hover_freeze_shows_mixed_hint_and_expands_from_
     assert!(shows(&rt, "master-ask-approval/env-home/t-appr-mix/req-mix"));
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_custom_event_pr_open_thread_opens_actual_thread_never_automation() {
+    use crate::hub_events::{CustomEventInput, CustomEventLevel};
+    use crate::protocol::{
+        ProjectShell, PullRequestDetail, RepositoryIdentity, ScheduledTaskListResult,
+        ScheduledTaskSummary, ThreadPullRequestLink, epoch_ms_now, iso8601_utc_from_epoch_ms,
+    };
+
+    let (mut state, _rx_home) = live();
+    let now_ms = epoch_ms_now();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.projects.clear();
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-scratch".to_owned(),
+        title: "Scratch".to_owned(),
+        workspace_root: "/tmp/scratch".to_owned(),
+        ..Default::default()
+    });
+    state.projects.push(ProjectShell {
+        id: "proj-r3".to_owned(),
+        title: "r3".to_owned(),
+        workspace_root: "/tmp/r3".to_owned(),
+        repository_identity: Some(Box::new(RepositoryIdentity {
+            canonical_key: "github.com/sssionggg/r3".to_owned(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    state.scratch_workspace_root = Some("/tmp/scratch".to_owned());
+
+    // Actual coding thread lives in `proj-r3` on the PR head branch (older than the automation and
+    // matched via branch + repo project, without needing a pre-cached PR list entry).
+    let mut actual = test_thread(
+        "t-actual",
+        "proj-r3",
+        "PRs: use standard composer card in PR detail view",
+    );
+    actual.branch = Some("t3/pr-view-standard-input".into());
+    actual.updated_at = iso8601_utc_from_epoch_ms(now_ms - 31 * 60_000);
+    actual.latest_user_authored_message_at = Some(iso8601_utc_from_epoch_ms(now_ms - 31 * 60_000).into());
+
+    // Hub-feeder webhook automation lives in Scratch, ran more recently, AND even links PR #118.
+    let mut auto_wake = test_thread(
+        "t-gh-wake",
+        "proj-scratch",
+        "GitHub Hub: CI Checks & Thread Wake (sssionggg)",
+    );
+    auto_wake.updated_at = iso8601_utc_from_epoch_ms(now_ms - 60_000);
+    auto_wake.pull_requests = vec![ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "sssionggg/r3".to_owned(),
+        number: 118,
+        url: "https://github.com/sssionggg/r3/pull/118".to_owned(),
+        source: "linked".to_owned(),
+        ..Default::default()
+    }];
+
+    state.threads.push(actual);
+    state.threads.push(auto_wake);
+    state.apply_event(ClientEvent::ScheduledTasksLoaded(ScheduledTaskListResult {
+        tasks: vec![ScheduledTaskSummary {
+            id: "sched-gh-wake".to_owned(),
+            title: "GitHub Hub: CI Checks & Thread Wake (sssionggg)".to_owned(),
+            prompt: "Handle GitHub webhooks. Emit ```r3-hub with \"keep_thread_row\":false."
+                .to_owned(),
+            enabled: true,
+            project_id: "proj-scratch".to_owned(),
+            thread_id: Some("t-gh-wake".to_owned()),
+            thread_mode: Some("fresh_session".to_owned()),
+            ..ScheduledTaskSummary::default()
+        }],
+        time_zone: None,
+    }));
+
+    // Seed two custom Hub events emitted by `t-gh-wake`: #118 (has `t-actual`) and #999 (no thread).
+    state.push_hub_custom_events(
+        vec![
+            CustomEventInput {
+                key: Some("gh:sssionggg/r3#118:ci".to_owned()),
+                level: CustomEventLevel::Decide,
+                source: Some("github".to_owned()),
+                title: Some("CI running on #118".to_owned()),
+                badge: Some("CI".to_owned()),
+                repo: Some("sssionggg/r3".to_owned()),
+                pr: Some(118),
+                happened_ms: Some(now_ms - 30_000),
+                ..Default::default()
+            },
+            CustomEventInput {
+                key: Some("gh:sssionggg/r3#999:review".to_owned()),
+                level: CustomEventLevel::Unread,
+                source: Some("github".to_owned()),
+                title: Some("Review requested on #999".to_owned()),
+                badge: Some("Review".to_owned()),
+                repo: Some("sssionggg/r3".to_owned()),
+                pr: Some(999),
+                happened_ms: Some(now_ms - 20_000),
+                ..Default::default()
+            },
+        ],
+        Some(crate::app::HubEventOrigin {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-gh-wake".to_owned(),
+            message_id: Some("m-wake-1".to_owned()),
+            run_id: None,
+            default_suppress_thread_row: true,
+            allow_alert: false,
+        }),
+    );
+    let ev118 = state
+        .master_feed
+        .custom_events
+        .iter()
+        .find(|e| e.key.as_deref() == Some("gh:sssionggg/r3#118:ci"))
+        .expect("event #118")
+        .id
+        .clone();
+    let ev999 = state
+        .master_feed
+        .custom_events
+        .iter()
+        .find(|e| e.key.as_deref() == Some("gh:sssionggg/r3#999:review"))
+        .expect("event #999")
+        .id
+        .clone();
+
+    // Add a live pooled remote server where another GitHub Hub automation emits an event for #118.
+    let (remote_bridge, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-vps".to_owned(), "VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(remote_bridge);
+    remote.projects.push(ProjectShell {
+        id: "proj-vps-scratch".to_owned(),
+        title: "Scratch".to_owned(),
+        workspace_root: "/srv/scratch".to_owned(),
+        ..Default::default()
+    });
+    let rem_wake = test_thread(
+        "t-vps-wake",
+        "proj-vps-scratch",
+        "GitHub Hub: CI Checks & Thread Wake (sssionggg)",
+    );
+    remote.threads.push(rem_wake);
+    state.other_servers.list_mut().push(remote);
+    state.hear_other_server(
+        "env-vps",
+        ClientEvent::ScheduledTasksLoaded(ScheduledTaskListResult {
+            tasks: vec![ScheduledTaskSummary {
+                id: "sched-vps-wake".to_owned(),
+                title: "GitHub Hub: CI Checks & Thread Wake (sssionggg)".to_owned(),
+                prompt: "Emit ```r3-hub with \"keep_thread_row\":false.".to_owned(),
+                enabled: true,
+                project_id: "proj-vps-scratch".to_owned(),
+                thread_id: Some("t-vps-wake".to_owned()),
+                thread_mode: Some("fresh_session".to_owned()),
+                ..ScheduledTaskSummary::default()
+            }],
+            time_zone: None,
+        }),
+    );
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            key: Some("gh:sssionggg/r3#118:vps-ci".to_owned()),
+            level: CustomEventLevel::Unread,
+            source: Some("github".to_owned()),
+            title: Some("VPS webhook: CI running on #118".to_owned()),
+            badge: Some("CI".to_owned()),
+            repo: Some("sssionggg/r3".to_owned()),
+            pr: Some(118),
+            happened_ms: Some(now_ms - 10_000),
+            ..Default::default()
+        }],
+        Some(crate::app::HubEventOrigin {
+            env_id: "env-vps".to_owned(),
+            thread_id: "t-vps-wake".to_owned(),
+            message_id: Some("m-vps-1".to_owned()),
+            run_id: None,
+            default_suppress_thread_row: true,
+            allow_alert: false,
+        }),
+    );
+    let ev_vps_118 = state
+        .master_feed
+        .custom_events
+        .iter()
+        .find(|e| e.key.as_deref() == Some("gh:sssionggg/r3#118:vps-ci"))
+        .expect("vps event #118")
+        .id
+        .clone();
+
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = sized(state, 1440.0, 900.0);
+
+    // 1. Open PR #118 from the Hub custom event emitted by `t-gh-wake`.
+    rt.click(&format!("master-custom-hit/{ev118}"));
+    settle_frames(&mut rt, 4);
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::PullRequestDetailLoaded {
+            key: "sssionggg/r3#118".to_owned(),
+            detail: Box::new(PullRequestDetail {
+                project_id: "proj-r3".to_owned(),
+                repository: "sssionggg/r3".to_owned(),
+                number: 118,
+                title: "PRs: use standard composer card in PR detail view".to_owned(),
+                url: "https://github.com/sssionggg/r3/pull/118".to_owned(),
+                state: "open".to_owned(),
+                head_branch: "t3/pr-view-standard-input".to_owned(),
+                base_branch: "main".to_owned(),
+                mergeability: "mergeable".to_owned(),
+                ..Default::default()
+            }),
+        });
+    });
+    settle_frames(&mut rt, 4);
+
+    assert!(
+        rt.find("pr-page-thread/t-gh-wake").is_none(),
+        "GitHub Hub feeder automation must not render in PR status card"
+    );
+    assert!(
+        rt.find("pr-page-thread/t-actual").is_some(),
+        "actual PR thread must render in PR status card even when matched by branch + repo"
+    );
+    assert!(
+        rt.find("pr-page-open-agent").is_some(),
+        "header Open thread button must render for actual PR thread"
+    );
+
+    // Clicking top-right Open thread opens `t-actual`, never `t-gh-wake`.
+    rt.click("pr-page-open-agent");
+    settle_frames(&mut rt, 4);
+    assert!(
+        matches!(
+            rt.state.master_feed.sheet_stack.last().map(|l| &l.kind),
+            Some(MasterSheetKind::Thread { thread_id, .. }) if thread_id == "t-actual"
+        ),
+        "header Open thread must open the actual thread, got {:?}",
+        rt.state.master_feed.sheet_stack.last().map(|l| &l.kind)
+    );
+
+    // Popping back and clicking the bottom composer Open thread also opens `t-actual`.
+    rt.update(|s, _| {
+        s.pop_master_sheet();
+    });
+    settle_frames(&mut rt, 4);
+    rt.click("pr-thread-open");
+    settle_frames(&mut rt, 4);
+    assert!(
+        matches!(
+            rt.state.master_feed.sheet_stack.last().map(|l| &l.kind),
+            Some(MasterSheetKind::Thread { thread_id, .. }) if thread_id == "t-actual"
+        ),
+        "composer Open thread must open the actual thread, got {:?}",
+        rt.state.master_feed.sheet_stack.last().map(|l| &l.kind)
+    );
+
+    // 2. Open PR #999 (emitted by `t-gh-wake`, no real thread exists) -> no Open thread button.
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 4);
+    rt.click(&format!("master-custom-hit/{ev999}"));
+    settle_frames(&mut rt, 4);
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::PullRequestDetailLoaded {
+            key: "sssionggg/r3#999".to_owned(),
+            detail: Box::new(PullRequestDetail {
+                project_id: "proj-r3".to_owned(),
+                repository: "sssionggg/r3".to_owned(),
+                number: 999,
+                title: "External PR without a thread".to_owned(),
+                url: "https://github.com/sssionggg/r3/pull/999".to_owned(),
+                state: "open".to_owned(),
+                head_branch: "external-branch".to_owned(),
+                base_branch: "main".to_owned(),
+                mergeability: "mergeable".to_owned(),
+                ..Default::default()
+            }),
+        });
+    });
+    settle_frames(&mut rt, 4);
+    assert!(
+        rt.find("pr-page-thread/t-gh-wake").is_none(),
+        "automation must not appear on an unlinked PR"
+    );
+    assert!(
+        rt.find("pr-page-open-agent").is_none(),
+        "Open thread must stay hidden instead of falling back to the Hub-feeder automation"
+    );
+
+    // 3. Cross-server: Hub custom event emitted by `t-vps-wake` on `env-vps` still finds `t-actual`
+    //    on `env-home` and opens it on `env-home`.
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 4);
+    rt.click(&format!("master-custom-hit/{ev_vps_118}"));
+    settle_frames(&mut rt, 4);
+    rt.update(|s, _| {
+        s.hear_other_server(
+            "env-vps",
+            ClientEvent::PullRequestDetailLoaded {
+                key: "sssionggg/r3#118".to_owned(),
+                detail: Box::new(PullRequestDetail {
+                    project_id: "proj-vps-scratch".to_owned(),
+                    repository: "sssionggg/r3".to_owned(),
+                    number: 118,
+                    title: "PRs: use standard composer card in PR detail view".to_owned(),
+                    url: "https://github.com/sssionggg/r3/pull/118".to_owned(),
+                    state: "open".to_owned(),
+                    head_branch: "t3/pr-view-standard-input".to_owned(),
+                    base_branch: "main".to_owned(),
+                    mergeability: "mergeable".to_owned(),
+                    ..Default::default()
+                }),
+            },
+        );
+    });
+    settle_frames(&mut rt, 4);
+    assert!(
+        rt.find("pr-page-thread/t-vps-wake").is_none(),
+        "remote Hub-feeder automation must not appear in PR status card"
+    );
+    assert!(
+        rt.find("pr-page-thread/t-actual").is_some(),
+        "actual thread on focused server must be discovered from remote webhook PR sheet"
+    );
+    rt.click("pr-page-open-agent");
+    settle_frames(&mut rt, 4);
+    assert!(
+        matches!(
+            rt.state.master_feed.sheet_stack.last().map(|l| &l.kind),
+            Some(MasterSheetKind::Thread { env_id, thread_id, .. })
+                if env_id == "env-home" && thread_id == "t-actual"
+        ),
+        "cross-server Open thread must open the actual thread on its owning server, got {:?}",
+        rt.state.master_feed.sheet_stack.last().map(|l| &l.kind)
+    );
+}

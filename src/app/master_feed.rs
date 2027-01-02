@@ -1703,6 +1703,25 @@ impl MasterFeedState {
         }
     }
 
+    pub(crate) fn has_suppressed_run(&self, env_id: &str, thread_id: &str) -> bool {
+        self.suppressed_runs
+            .contains_key(&(norm_env_id(env_id), thread_id.to_owned()))
+    }
+
+    pub(crate) fn suppressed_runs_fingerprint(&self, env_id: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let env = norm_env_id(env_id);
+        let mut acc = 0u64;
+        for (k_env, k_tid) in self.suppressed_runs.keys() {
+            if k_env == &env {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                k_tid.hash(&mut h);
+                acc ^= h.finish();
+            }
+        }
+        acc
+    }
+
     pub fn is_pr_known_merged_in_feed(&self, repo: &str, number: u64) -> bool {
         let repo_lower = repo.to_ascii_lowercase();
         if self
@@ -4961,6 +4980,83 @@ impl AppState {
         } else {
             &[]
         }
+    }
+
+    /// Whether `thr` on `env_id` belongs to a scheduled/webhook automation task (either bound to
+    /// the task, an unbound `new_thread` run matching its title/project with no manual prompt, or
+    /// its latest loaded user turn was fired by an automation).
+    pub(crate) fn is_scheduled_automation_thread(&self, env_id: &str, thr: &ThreadShell) -> bool {
+        let env = norm_env_id(env_id);
+        let tasks = self.scheduled_tasks_in_env(&env);
+        if tasks
+            .iter()
+            .any(|t| t.bound_thread_id() == Some(thr.id.as_str()))
+        {
+            return true;
+        }
+        if thr.latest_user_authored_message_at.is_none()
+            && tasks.iter().any(|t| {
+                t.bound_thread_id().is_none()
+                    && t.project_id == thr.project_id
+                    && t.title == thr.title
+            })
+        {
+            return true;
+        }
+        if !self.timeline_slice_is_stale_for_thread(&env, thr) {
+            let slice = self.timeline_slice_in_env(&env, &thr.id);
+            if let Some(TimelineItem::UserMessage { automation, .. }) = slice
+                .iter()
+                .rev()
+                .find(|it| matches!(it, TimelineItem::UserMessage { .. }))
+            {
+                return automation.is_some();
+            }
+        }
+        false
+    }
+
+    /// Whether `thr` on `env_id` is a background `r3-hub` feeder automation that must never be
+    /// linked or opened as a pull request's working thread (even if the user sent a manual
+    /// follow-up in that bound automation thread or before `scheduled_tasks` finishes loading).
+    pub(crate) fn is_pr_excluded_automation_thread(&self, env_id: &str, thr: &ThreadShell) -> bool {
+        let env = norm_env_id(env_id);
+        let tasks = self.scheduled_tasks_in_env(&env);
+        if tasks
+            .iter()
+            .any(|t| t.suppresses_hub_thread_row() && t.bound_thread_id() == Some(thr.id.as_str()))
+        {
+            return true;
+        }
+        if thr.latest_user_authored_message_at.is_none()
+            && tasks.iter().any(|t| {
+                t.suppresses_hub_thread_row()
+                    && t.bound_thread_id().is_none()
+                    && t.project_id == thr.project_id
+                    && t.title == thr.title
+            })
+        {
+            return true;
+        }
+        if !self.timeline_slice_is_stale_for_thread(&env, thr) {
+            let slice = self.timeline_slice_in_env(&env, &thr.id);
+            if slice.iter().rev().any(|it| match it {
+                TimelineItem::UserMessage {
+                    automation: Some(auto),
+                    ..
+                } => auto.scheduled_task_id.as_deref().is_some_and(|tid| {
+                    tasks
+                        .iter()
+                        .any(|t| t.id == tid && t.suppresses_hub_thread_row())
+                }),
+                _ => false,
+            }) {
+                return true;
+            }
+        }
+        self.master_feed.has_suppressed_run(&env, &thr.id)
+            && (thr.latest_user_authored_message_at.is_none()
+                || self.is_scheduled_automation_thread(&env, thr))
     }
 
     /// Whether `thr` on `env_id` is currently acting as a background `r3-hub` feeder automation
@@ -10119,7 +10215,7 @@ impl AppState {
                 .as_deref()
                 .map(norm_env_id)
                 .unwrap_or_else(|| self.home_master_env_id());
-            self.open_pr_from_master_event(&env, repo, num, ev.thread_id.as_deref(), event_id, tx);
+            self.open_pr_from_master_event(&env, repo, num, event_id, tx);
             return;
         }
         self.master_peek_custom_event(event_id);

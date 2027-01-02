@@ -112,6 +112,19 @@ impl PrProjectIndex {
                 .or_insert_with(|| (p.id.clone(), title));
         }
         let mut repo_to_project = HashMap::new();
+        for p in projects {
+            let pid = p.id.trim();
+            if p.archived_at.is_some() || pid.is_empty() || catch_all_ids.contains(pid) {
+                continue;
+            }
+            if let Some(title) = active_projects.get(pid)
+                && let Some(repo) = AppState::canonical_repo_name_for_project(p)
+            {
+                repo_to_project
+                    .entry(repo)
+                    .or_insert_with(|| (pid.to_owned(), title.clone()));
+            }
+        }
         for (pid, repo) in filed() {
             if let Some(title) = active_projects.get(pid) {
                 repo_to_project
@@ -166,7 +179,16 @@ impl AppState {
         self.scratch_root_for_env(Some(env_id)).hash(&mut h);
         projects.len().hash(&mut h);
         for p in projects {
-            (&p.id, &p.title, &p.workspace_root, p.archived_at.is_some()).hash(&mut h);
+            (
+                &p.id,
+                &p.title,
+                &p.workspace_root,
+                p.archived_at.is_some(),
+                p.repository_identity
+                    .as_deref()
+                    .map(|id| id.canonical_key.as_str()),
+            )
+                .hash(&mut h);
         }
         prs.len().hash(&mut h);
         for pr in prs {
@@ -237,6 +259,25 @@ impl AppState {
         pr: &PullRequestEntry,
     ) -> (String, String, bool) {
         self.with_pr_project_index(env_id, |idx| idx.resolve(pr))
+    }
+
+    /// Resolves a tracked, non-catch-all project id for `repository` (`"owner/repo"`) on `env_id`,
+    /// using canonical repository identity, previously seen PRs, or matching project title.
+    pub(crate) fn project_id_for_repo_in_env(
+        &self,
+        env_id: &str,
+        repository: &str,
+    ) -> Option<String> {
+        let repo = repository.trim();
+        if repo.is_empty() {
+            return None;
+        }
+        let probe = PullRequestEntry {
+            repository: repo.to_owned(),
+            ..PullRequestEntry::default()
+        };
+        let (pid, _, tracked) = self.resolved_pr_project_in_env(env_id, &probe);
+        tracked.then_some(pid)
     }
 
     /// The key to group and filter an issue by, and what to call it.
