@@ -567,6 +567,34 @@ impl AppState {
         }
     }
 
+    /// Marks an off-screen cached/hydrated focused-server thread stale when its `ThreadShell`
+    /// reports new timeline activity (including same-run item additions or runtime status shifts).
+    fn note_focused_shell_timeline_staleness(
+        &mut self,
+        prev: Option<&ThreadShell>,
+        next: &ThreadShell,
+    ) {
+        if self.is_conversation_open(&next.id) || self.draft_threads.contains(&next.id) {
+            return;
+        }
+        if !self.timelines.contains_key(&next.id)
+            && !self.cached_thread_pages.contains_key(&next.id)
+        {
+            return;
+        }
+        let shell_changed = prev.is_some_and(|p| thread_shell_timeline_changed(p, next));
+        let slice_stale = self.timeline_slice_is_stale_for_thread(
+            &self.environment.environment_id,
+            next,
+        );
+        if shell_changed || next.is_working_or_waiting() || slice_stale {
+            self.focused_stale_timelines.insert(next.id.clone());
+            if shell_changed && !next.is_working_or_waiting() {
+                self.focused_stale_idle_due.insert(next.id.clone());
+            }
+        }
+    }
+
     /// Refreshes VCS status when the server updates the active thread's branch in place (for
     /// example, renaming a freshly created temporary worktree branch to `t3/<slug>` while
     /// `worktree_path` stays unchanged so `sync_active_workspace` is a no-op).
@@ -1750,6 +1778,8 @@ impl AppState {
                                 .entry(thread_id.clone())
                                 .and_modify(|cur| *cur = (*cur).max(seq))
                                 .or_insert(seq);
+                            self.focused_stale_timelines.remove(&thread_id);
+                            self.focused_stale_idle_due.remove(&thread_id);
                             if is_selected {
                                 if is_empty_timeline && has_items {
                                     self.restore_thread_scroll(&thread_id);
@@ -1798,19 +1828,37 @@ impl AppState {
                                         })
                                     })
                             });
-                        if !self.timelines.contains_key(&thread_id) || needs_waiting_refresh {
-                            if needs_waiting_refresh {
-                                self.timelines.remove(&thread_id);
-                            }
+                        let is_newer = prev_seq.is_none_or(|cur| seq > cur);
+                        let not_older = prev_seq.is_none_or(|cur| seq >= cur);
+                        if !self.timelines.contains_key(&thread_id) {
                             self.store_cached_thread_page(thread_id.clone(), page);
                             self.thread_sequences
                                 .entry(thread_id.clone())
                                 .and_modify(|cur| *cur = (*cur).max(seq))
                                 .or_insert(seq);
+                            if not_older {
+                                self.focused_stale_timelines.remove(&thread_id);
+                                self.focused_stale_idle_due.remove(&thread_id);
+                            }
+                        } else if needs_waiting_refresh
+                            || is_newer
+                            || (not_older && self.focused_stale_timelines.contains(&thread_id))
+                        {
+                            // Upgrade the off-screen hydrated timeline and its `thread_sequences`
+                            // cursor in lockstep (preserving loaded earlier history and optimistic
+                            // `local-*` messages) so opening the thread renders fresh messages on
+                            // frame 0 without delayed catch-up jumps.
+                            self.remove_cached_thread_page(&thread_id);
+                            self.hydrate_cached_page(&thread_id, page);
+                            self.thread_sequences
+                                .entry(thread_id.clone())
+                                .and_modify(|cur| *cur = (*cur).max(seq))
+                                .or_insert(seq);
+                            self.focused_stale_timelines.remove(&thread_id);
+                            self.focused_stale_idle_due.remove(&thread_id);
                         } else {
-                            // Keep hydrated off-screen `timelines` and its `thread_sequences`
-                            // cursor intact for gap-free incremental resume, while still caching
-                            // the newer run's lightweight Hub takeaway.
+                            // Equal or older snapshot for an already-hydrated off-screen thread:
+                            // keep `timelines` and `thread_sequences` intact, just refresh takeaway.
                             self.record_thread_takeaway_from_items(
                                 &finished_env,
                                 &thread_id,
@@ -1858,6 +1906,20 @@ impl AppState {
                     }
                     self.clear_pending_worktree_if_resolved(t);
                 }
+                let prev_shells: HashMap<String, ThreadShell> = if !self.timelines.is_empty()
+                    || !self.cached_thread_pages.is_empty()
+                {
+                    self.threads
+                        .iter()
+                        .filter(|t| {
+                            self.timelines.contains_key(&t.id)
+                                || self.cached_thread_pages.contains_key(&t.id)
+                        })
+                        .map(|t| (t.id.clone(), t.clone()))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
                 let merged_threads = super::other_servers::merge_shell_threads(
                     &self.threads,
                     snap.threads,
@@ -1866,6 +1928,20 @@ impl AppState {
                 );
                 self.projects = snap.projects.into();
                 self.threads = merged_threads.into();
+                if !self.timelines.is_empty() || !self.cached_thread_pages.is_empty() {
+                    let updated_shells: Vec<ThreadShell> = self
+                        .threads
+                        .iter()
+                        .filter(|t| {
+                            self.timelines.contains_key(&t.id)
+                                || self.cached_thread_pages.contains_key(&t.id)
+                        })
+                        .cloned()
+                        .collect();
+                    for next in &updated_shells {
+                        self.note_focused_shell_timeline_staleness(prev_shells.get(&next.id), next);
+                    }
+                }
                 self.reconcile_threads_with_live_prs();
                 for (tid, is_side) in newly_done {
                     self.finish_run(tid, is_side);
@@ -2012,9 +2088,16 @@ impl AppState {
                 let launch_in_flight = self.in_flight_launches.contains_key(&tid);
                 let mut prev_branch: Option<Box<str>> = None;
                 let mut prev_completed_at: Option<Box<str>> = None;
+                let mut prev_shell_for_stale: Option<ThreadShell> = None;
                 let was_active = if let Some(prev) = self.threads.iter().find(|t| t.id == tid) {
                     prev_branch = prev.branch.clone();
                     prev_completed_at = prev.latest_run_completed_at.clone();
+                    if !self.is_conversation_open(&tid)
+                        && (self.timelines.contains_key(&tid)
+                            || self.cached_thread_pages.contains_key(&tid))
+                    {
+                        prev_shell_for_stale = Some(prev.clone());
+                    }
                     if launch_in_flight {
                         // Preserve optimistic PR link / fork lineage while `launchThread` and its
                         // follow-up `thread.pull-request.link` RPC are still in flight.
@@ -2043,6 +2126,7 @@ impl AppState {
                 self.clear_pending_worktree_if_resolved(&thread);
                 let new_branch = thread.branch.clone();
                 let is_side = thread.is_side_chat();
+                self.note_focused_shell_timeline_staleness(prev_shell_for_stale.as_ref(), &thread);
                 if thread.is_archived() {
                     self.threads.retain(|t| t.id != thread.id);
                     upsert_front_by(&mut self.archived_threads, thread, |a, b| a.id == b.id);
@@ -2064,6 +2148,10 @@ impl AppState {
                 let mut new_branch: Option<Box<str>> = None;
                 if let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) {
                     let mut slot = std::mem::take(&mut self.threads[idx]);
+                    let prev_shell_for_stale = (!self.is_conversation_open(&thread_id)
+                        && (self.timelines.contains_key(&thread_id)
+                            || self.cached_thread_pages.contains_key(&thread_id)))
+                    .then(|| slot.clone());
                     prev_branch = slot.branch.clone();
                     let prev_prs = patch
                         .get("pullRequests")
@@ -2089,7 +2177,14 @@ impl AppState {
                     self.clear_pending_worktree_if_resolved(&slot);
                     new_branch = slot.branch.clone();
                     is_side = slot.is_side_chat();
+                    let updated_for_stale = prev_shell_for_stale.is_some().then(|| slot.clone());
                     self.threads[idx] = slot;
+                    if let Some(updated) = updated_for_stale.as_ref() {
+                        self.note_focused_shell_timeline_staleness(
+                            prev_shell_for_stale.as_ref(),
+                            updated,
+                        );
+                    }
                 } else if let Some(slot) = self
                     .archived_threads
                     .iter_mut()
@@ -2125,6 +2220,8 @@ impl AppState {
             ClientEvent::ThreadRemoved(thread_id) => {
                 self.remove_cached_thread_page(&thread_id);
                 self.in_flight_idle_prefetches.remove(&thread_id);
+                self.focused_stale_timelines.remove(&thread_id);
+                self.focused_stale_idle_due.remove(&thread_id);
                 self.clear_draft_thread_meta(&thread_id);
                 self.forked_worktree_pending.remove(&thread_id);
                 self.in_flight_launches.remove(&thread_id);
@@ -2642,6 +2739,8 @@ impl AppState {
                 snapshot_sequence,
             } => {
                 self.loading_threads.remove(&thread_id);
+                self.focused_stale_timelines.remove(&thread_id);
+                self.focused_stale_idle_due.remove(&thread_id);
                 let was_empty = self
                     .timelines
                     .get(&thread_id)
@@ -2795,6 +2894,7 @@ impl AppState {
                     self.pending_scroll_to_bottom = false;
                     self.pending_scroll_to_bottom_instant = false;
                     self.pending_restore_scroll = None;
+                    *self.scroll_bottom_glide_guard.borrow_mut() = None;
                     if let Some(anchor) = visible_turn_anchor {
                         // A mounted UserMessage turn is currently on screen -> lock it pixel-exact.
                         self.pending_keep_on_screen = Some(anchor);
@@ -5497,6 +5597,38 @@ pub(super) fn preserve_merged_pr_links(
             snap.title = prev_snap.title.clone();
         }
     }
+}
+
+/// Returns true when a server `ThreadShell` update indicates the thread's conversation timeline
+/// changed (new items, new run, completion, pending request, or runtime status shift).
+fn thread_shell_timeline_changed(prev: &ThreadShell, next: &ThreadShell) -> bool {
+    let prev_msg = prev
+        .latest_visible_message
+        .as_deref()
+        .map(|m| (m.role.as_str(), m.text.as_str(), m.updated_at.as_str()));
+    let next_msg = next
+        .latest_visible_message
+        .as_deref()
+        .map(|m| (m.role.as_str(), m.text.as_str(), m.updated_at.as_str()));
+    let prev_req = prev
+        .pending_runtime_request
+        .as_deref()
+        .map(|r| (r.request_id.as_str(), r.request_kind.as_deref()));
+    let next_req = next
+        .pending_runtime_request
+        .as_deref()
+        .map(|r| (r.request_id.as_str(), r.request_kind.as_deref()));
+    prev.item_count != next.item_count
+        || prev.visible_item_count != next.visible_item_count
+        || prev.latest_run_id != next.latest_run_id
+        || prev.active_run_id != next.active_run_id
+        || prev.latest_run_started_at != next.latest_run_started_at
+        || prev.latest_run_completed_at != next.latest_run_completed_at
+        || prev.latest_user_message_at != next.latest_user_message_at
+        || prev_msg != next_msg
+        || prev_req != next_req
+        || prev.status != next.status
+        || prev.last_error != next.last_error
 }
 
 /// Mirrors `t3code`'s `isStalePullRequestReply`: a merged PR never regresses to open/closed, a

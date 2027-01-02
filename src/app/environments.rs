@@ -1135,6 +1135,9 @@ impl AppState {
         live.observed_completed_at = std::mem::take(&mut self.observed_completed_at);
         live.thread_completed_unseen = std::mem::take(&mut self.thread_completed_unseen);
         live.seen_thread_runs = std::mem::take(&mut self.seen_thread_runs);
+        self.focused_stale_timelines.clear();
+        self.focused_stale_idle_due.clear();
+        *self.scroll_bottom_glide_guard.borrow_mut() = None;
         live.thread_history = std::mem::take(&mut self.thread_history);
         live.steered_message_ids = std::mem::take(&mut self.steered_message_ids);
         live.fresh_session_armed_threads = std::mem::take(&mut self.fresh_session_armed_threads);
@@ -1274,6 +1277,9 @@ impl AppState {
         self.thread_subagents = live.thread_subagents;
         self.loading_threads = live.loading_threads;
         self.in_flight_idle_prefetches = live.in_flight_idle_prefetches;
+        self.focused_stale_timelines.clear();
+        self.focused_stale_idle_due.clear();
+        *self.scroll_bottom_glide_guard.borrow_mut() = None;
         self.thread_hover_prefetch_pending = None;
         self.thread_hover_prefetch_env = None;
         self.thread_hover_prefetch_source = super::ThreadHoverPrefetchSource::Sidebar;

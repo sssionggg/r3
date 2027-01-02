@@ -11067,8 +11067,15 @@ fn hub_preview_prefetch_recovers_from_failure_running_snapshot_and_stale_offscre
     });
     assert_eq!(
         state.thread_sequences.get("t-recover"),
-        Some(&10),
-        "hydrated off-screen timeline cursor must stay at 10 for gap-free incremental resume"
+        Some(&15),
+        "hydrated off-screen timeline and sequence cursor must advance in lockstep to 15"
+    );
+    assert!(
+        state
+            .timelines
+            .get("t-recover")
+            .is_some_and(|items| items.iter().any(|it| it.id() == "a-1")),
+        "newer off-screen snapshot must replace stale off-screen timeline in place"
     );
     let mut rt = sized(state, 1200.0, 800.0);
     assert!(shows_text(&rt, "Run 1 build is green."));

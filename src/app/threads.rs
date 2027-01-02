@@ -1140,8 +1140,10 @@ impl AppState {
             if switch_to_chat_tab {
                 if was_other_tab {
                     self.mark_thread_opened(&thread_id);
-                    self.record_nav_transition(prev_nav, NavEntry::Thread(thread_id));
+                    self.record_nav_transition(prev_nav, NavEntry::Thread(thread_id.clone()));
+                    self.restore_thread_scroll(&thread_id);
                     self.sync_right_panel_pane();
+                    self.pending_instant_layout = true;
                 }
                 self.request_focus_composer();
             } else {
@@ -1262,7 +1264,11 @@ impl AppState {
         if switch_to_chat_tab {
             self.request_focus_composer();
         }
+        let inspector_was_open = self.inspector.is_open();
         self.sync_right_panel_pane();
+        if switch_to_chat_tab && (was_other_tab || self.inspector.is_open() != inspector_was_open) {
+            self.pending_instant_layout = true;
+        }
         self.item_details.clear_in_diff();
         self.mark_diff_dirty();
         self.ensure_active_workspace_snapshot(false);
@@ -1355,8 +1361,7 @@ impl AppState {
         // Plan mode would only have the agent plan again.
         self.set_thread_interaction_mode(thread_id, "default");
         let composer = if self.selected_thread.as_deref() == Some(thread_id) {
-            self.timeline_away_from_bottom = false;
-            self.pending_scroll_to_bottom = true;
+            self.queue_timeline_scroll_to_bottom();
             ComposerKind::Main
         } else if self.popout_threads.contains_key(thread_id) {
             ComposerKind::Popout

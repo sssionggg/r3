@@ -1693,3 +1693,450 @@ fn timeline_status_line_disables_action_when_read_only_and_hides_for_archived() 
     settle(&mut rt);
     assert!(rt.find("thread-status-line").is_none());
 }
+
+#[test]
+fn thread_switch_has_no_crossfade_or_tab_slide_and_restores_same_thread_scroll() {
+    let make_long_thread = |prefix: &str, turns: usize| {
+        let mut items = Vec::new();
+        for i in 0..turns {
+            items.push(user_msg(
+                &format!("{prefix}-u-{i}"),
+                &format!("Prompt {prefix} #{i}"),
+            ));
+            items.push(assistant_msg(
+                &format!("{prefix}-a-{i}"),
+                &format!("Reply {prefix} #{i}: detailed explanation paragraph.\n\n").repeat(8),
+            ));
+        }
+        items
+    };
+
+    let mut state = harness::connected();
+    let (bridge, _cmd_rx, ev_tx) = crate::client::ServerBridge::recording_and_answering();
+    state.bridge = Some(bridge);
+    state.close_right_panel();
+    state.sidebar.set_open(true);
+    state.timelines.insert(A.to_owned(), make_long_thread("a", 8));
+    state.timelines.insert(B.to_owned(), make_long_thread("b", 8));
+    state.select_thread(A.to_owned());
+    let mut rt = runtime(state);
+    settle(&mut rt);
+
+    // 1. Clicking thread B in the sidebar must immediately unmount thread A's timeline container
+    //    and mount thread B's container at full opacity (zero crossfade ghosting).
+    let (bx, by) = rt.find(&format!("thread/{B}")).expect("sidebar row B");
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.step_headless(1.0 / 60.0);
+    assert!(
+        rt.presented(&format!("timeline-area/{A}")).is_none(),
+        "previous thread timeline-area must exit immediately without crossfading behind the new thread"
+    );
+    let (area_b_rect, area_b_op) = rt
+        .presented(&format!("timeline-area/{B}"))
+        .expect("new thread timeline-area must be presented on frame 0");
+    assert!(
+        (area_b_op - 1.0).abs() < 1e-3,
+        "new thread timeline-area must mount at opacity 1.0, got {area_b_op}"
+    );
+    let rest_x = area_b_rect[0];
+    settle(&mut rt);
+    assert!(
+        (rt.presented(&format!("timeline-area/{B}")).unwrap().0[0] - rest_x).abs() < 0.5,
+        "chat-to-chat switch must not drift horizontally across frames"
+    );
+
+    // 2. Cold open C -> ThreadTimelineLoaded lands at full opacity and bottom-pinned with no pill.
+    let c_id = "thr-ws-backpressure";
+    rt.update(|s, _| {
+        s.timelines.remove(c_id);
+        s.cached_thread_pages.remove(c_id);
+    });
+    rt.step_headless(1.0 / 60.0);
+    let (cx, cy) = rt.find(&format!("thread/{c_id}")).expect("sidebar row C");
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.step_headless(1.0 / 60.0);
+    let _ = ev_tx.send(ClientEvent::ThreadTimelineLoaded {
+        thread_id: c_id.to_owned(),
+        items: make_long_thread("c", 8),
+        run_ids: HashMap::new(),
+        history_cursor: None,
+        has_more_history: false,
+        snapshot_sequence: Some(50),
+    });
+    rt.step_headless(1.0 / 60.0);
+    let (_area_c_rect, area_c_op) = rt
+        .presented(&format!("timeline-area/{c_id}"))
+        .expect("cold-loaded timeline-area");
+    assert!(
+        (area_c_op - 1.0).abs() < 1e-3,
+        "cold-loaded timeline must render at full opacity, got {area_c_op}"
+    );
+    assert_eq!(rt.scroll_at_bottom(&format!("timeline-scroll/{c_id}")), Some(true));
+    assert!(
+        rt.find("scroll-to-bottom-btn").is_none(),
+        "cold-loaded timeline must not flash Scroll to end"
+    );
+
+    // 3. Scroll up in C, switch to Hub (collapsed sidebar), then return to the SAME thread C:
+    //    SplitView must snap (zero horizontal slide across the window) AND C's saved scroll
+    //    position must be restored even though `selected_thread` stayed C.
+    rt.update(|_, tx| tx.scroll_key_to("turn/c-u-2", 40.0));
+    settle(&mut rt);
+    let saved_y_before = rt
+        .scroll_offset_f64(&format!("timeline-scroll/{c_id}"))
+        .expect("scroll offset in C")
+        .1;
+    assert!(saved_y_before > 50.0);
+    assert_eq!(rt.scroll_at_bottom(&format!("timeline-scroll/{c_id}")), Some(false));
+
+    rt.update(|s, tx| {
+        s.open_master_home(tx);
+    });
+    settle(&mut rt);
+    rt.update(|s, tx| {
+        s.select_thread(c_id.to_owned());
+        s.apply_pending_layout_effects(tx);
+    });
+    rt.step_headless(1.0 / 60.0);
+    let (area_c_ret_rect, area_c_ret_op) = rt
+        .presented(&format!("timeline-area/{c_id}"))
+        .expect("returned timeline-area C");
+    assert!(
+        (area_c_ret_op - 1.0).abs() < 1e-3,
+        "returning from Hub to Chat must mount at full opacity, got {area_c_ret_op}"
+    );
+    assert!(
+        (area_c_ret_rect[0] - rest_x).abs() < 1.0,
+        "returning from Hub to Chat must snap sidebar width instead of sliding timeline horizontally (got x={}, expected {})",
+        area_c_ret_rect[0],
+        rest_x
+    );
+    let restored_y = rt
+        .scroll_offset_f64(&format!("timeline-scroll/{c_id}"))
+        .expect("restored scroll offset in C")
+        .1;
+    assert!(
+        (restored_y - saved_y_before).abs() < 40.0,
+        "returning from Hub to same selected thread must restore saved scroll offset (got {restored_y}, expected ~{saved_y_before})"
+    );
+    assert_eq!(
+        rt.scroll_at_bottom(&format!("timeline-scroll/{c_id}")),
+        Some(false),
+        "returning to a scrolled-up thread from Hub must stay scrolled up"
+    );
+
+    // 4. Switching to a thread whose right panel open state differs must snap layout cleanly
+    //    instead of sliding the newly entered timeline across frames.
+    rt.update(|s, tx| {
+        s.open_right_panel_diff();
+        s.apply_pending_layout_effects(tx);
+    });
+    settle(&mut rt);
+    assert!(rt.state.is_right_panel_open());
+    rt.update(|s, tx| {
+        s.select_thread(B.to_owned());
+        s.apply_pending_layout_effects(tx);
+    });
+    rt.step_headless(1.0 / 60.0);
+    assert!(!rt.state.is_right_panel_open());
+    let area_b_w_f0 = rt
+        .presented(&format!("timeline-area/{B}"))
+        .expect("area B frame 0")
+        .0[2];
+    settle(&mut rt);
+    let area_b_w_rest = rt
+        .presented(&format!("timeline-area/{B}"))
+        .expect("area B settled")
+        .0[2];
+    assert!(
+        (area_b_w_f0 - area_b_w_rest).abs() < 1.0,
+        "switching between threads with different right-panel open states must snap width on frame 0 (f0={area_b_w_f0}, rest={area_b_w_rest})"
+    );
+}
+
+#[test]
+fn switching_threads_mid_scroll_to_bottom_glide_preserves_at_bottom() {
+    let make_long_thread = |prefix: &str, turns: usize| {
+        let mut items = Vec::new();
+        for i in 0..turns {
+            items.push(user_msg(
+                &format!("{prefix}-u-{i}"),
+                &format!("Prompt {prefix} #{i}"),
+            ));
+            items.push(assistant_msg(
+                &format!("{prefix}-a-{i}"),
+                &format!("Reply {prefix} #{i}: detailed explanation paragraph.\n\n").repeat(8),
+            ));
+        }
+        items
+    };
+
+    let mut state = harness::connected();
+    let (bridge, _cmd_rx, ev_tx) = crate::client::ServerBridge::recording_and_answering();
+    state.bridge = Some(bridge);
+    state.close_right_panel();
+    state.sidebar.set_open(true);
+    state.timelines.insert(A.to_owned(), make_long_thread("a", 8));
+    state.timelines.insert(B.to_owned(), make_long_thread("b", 8));
+    state.select_thread(B.to_owned());
+    let mut rt = runtime(state);
+    settle(&mut rt);
+
+    // Scroll far up in B so `Scroll to end` is shown and `saved.at_bottom == false`.
+    rt.update(|_, tx| tx.scroll_key_to("turn/b-u-1", 40.0));
+    settle(&mut rt);
+    assert!(rt.state.timeline_away_from_bottom);
+    assert!(
+        rt.state
+            .thread_scroll_positions
+            .borrow()
+            .get(B)
+            .is_some_and(|s| !s.at_bottom)
+    );
+
+    // Submit a prompt in B (starts a smooth glide to bottom) and switch away after 2 frames
+    // while the glide is still mid-flight.
+    rt.update(|s, tx| {
+        s.composer = rune::TextEdit::new("let's do phase 1.");
+        assert!(s.submit_composer());
+        s.request_timeline_scroll_to_bottom(tx);
+    });
+    rt.step_headless(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
+    assert!(
+        rt.state
+            .thread_scroll_positions
+            .borrow()
+            .get(B)
+            .is_some_and(|s| s.at_bottom && s.anchors.is_empty()),
+        "mid-glide scroll frames must not corrupt saved scroll position back to at_bottom=false"
+    );
+
+    // Switch away to A mid-glide.
+    rt.update(|s, tx| {
+        s.select_thread(A.to_owned());
+        s.apply_pending_layout_effects(tx);
+    });
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .thread_scroll_positions
+            .borrow()
+            .get(B)
+            .is_some_and(|s| s.at_bottom && s.anchors.is_empty()),
+        "leaving B mid-glide must keep B anchored at bottom"
+    );
+
+    // Return to B and deliver a tall newer assistant reply: B must land at the bottom with the
+    // newer reply visible and NO `Scroll to end` pill.
+    rt.update(|s, tx| {
+        s.select_thread(B.to_owned());
+        s.apply_pending_layout_effects(tx);
+    });
+    let _ = ev_tx.send(ClientEvent::ThreadItemUpserted {
+        thread_id: B.to_owned(),
+        item: Box::new(assistant_msg(
+            "b-phase1-final",
+            &"Phase 1 verification complete.\n\n".repeat(16),
+        )),
+        run_id: None,
+    });
+    settle(&mut rt);
+    assert_eq!(rt.scroll_at_bottom(&format!("timeline-scroll/{B}")), Some(true));
+    assert_eq!(rt.scroll_pinned(&format!("timeline-scroll/{B}")), Some(true));
+    assert!(!rt.state.timeline_away_from_bottom);
+    assert!(rt.find("scroll-to-bottom-btn").is_none());
+    assert!(
+        rt.presented("item/b-phase1-final").is_some(),
+        "newer assistant reply must be on screen at bottom after returning to B"
+    );
+
+    // Also verify clicking `Scroll to end` and switching away mid-glide preserves `at_bottom`.
+    rt.update(|_, tx| tx.scroll_key_to("turn/b-u-1", 40.0));
+    settle(&mut rt);
+    assert!(rt.find("scroll-to-bottom-btn").is_some());
+    rt.click("scroll-to-bottom-btn");
+    rt.step_headless(1.0 / 60.0);
+    rt.update(|s, tx| {
+        s.select_thread(A.to_owned());
+        s.apply_pending_layout_effects(tx);
+    });
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .thread_scroll_positions
+            .borrow()
+            .get(B)
+            .is_some_and(|s| s.at_bottom),
+        "leaving mid Scroll-to-end glide must preserve at_bottom=true"
+    );
+
+    // And verify that direct user wheel-up mid-glide cancels the guard so user scroll wins.
+    rt.update(|s, tx| {
+        s.select_thread(B.to_owned());
+        s.apply_pending_layout_effects(tx);
+    });
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_key_to("turn/b-u-1", 40.0));
+    settle(&mut rt);
+    rt.click("scroll-to-bottom-btn");
+    rt.step_headless(1.0 / 60.0);
+    let (sx, sy) = rt.find(&format!("timeline-scroll/{B}")).expect("scroll viewport");
+    rt.wheel(sx, sy, 240.0);
+    settle(&mut rt);
+    assert!(
+        rt.state.scroll_bottom_glide_guard.borrow().is_none(),
+        "direct user wheel scroll must clear bottom-glide guard"
+    );
+    assert!(
+        rt.state
+            .thread_scroll_positions
+            .borrow()
+            .get(B)
+            .is_some_and(|s| !s.at_bottom),
+        "user scroll away from bottom mid-glide must be persisted"
+    );
+}
+
+#[test]
+fn offscreen_hydrated_thread_refreshes_on_idle_hover_and_snapshot_without_jump_in() {
+    use crate::client::ClientCommand;
+    use crate::protocol::CachedThreadPage;
+
+    let (mut state, cmd_rx) = harness::live();
+    state.environment.environment_id = "env-fresh".to_owned();
+    state.close_right_panel();
+    state.sidebar.set_open(true);
+    state.timelines.insert(
+        A.to_owned(),
+        vec![user_msg("a-u-0", "Working in A"), assistant_msg("a-a-0", "Reply A")],
+    );
+    state.timelines.insert(
+        B.to_owned(),
+        vec![
+            user_msg("b-u-0", "let's do phase 1."),
+            assistant_msg("b-a-old", "Fixed the borrow error; waiting for checks."),
+        ],
+    );
+    state.thread_sequences.insert(B.to_owned(), 10);
+    if let Some(t) = state.thread_by_id_mut(B) {
+        t.status = "running".to_owned();
+        t.active_run_id = Some("run-phase-1".into());
+        t.latest_run_id = Some("run-phase-1".into());
+        t.item_count = 2;
+    }
+    state.select_thread(A.to_owned());
+    // Seed `seen_thread_runs` while B is running.
+    state.detect_and_prefetch_idle_threads();
+    while cmd_rx.try_recv().is_ok() {}
+
+    // 1. While B is still running off-screen and gets a same-run update, hover/press preloading
+    //    must consider B stale even though B is already hydrated in `timelines`.
+    state.apply_event(ClientEvent::ThreadPatched {
+        thread_id: B.to_owned(),
+        patch: serde_json::json!({ "itemCount": 4 }),
+    });
+    assert!(
+        state.should_prefetch_thread(B),
+        "hydrated off-screen thread with newer server activity must be eligible for hover/press prefetch"
+    );
+
+    // 2. When B finishes running (`running -> idle`), `detect_and_prefetch_idle_threads` must
+    //    automatically prefetch B even though B is already hydrated in `timelines`.
+    let mut done_b = state.thread_by_id(B).unwrap().clone();
+    done_b.status = "idle".to_owned();
+    done_b.active_run_id = None;
+    done_b.latest_run_completed_at = Some("2027-01-01T00:05:00Z".into());
+    done_b.item_count = 5;
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(done_b)));
+    let cmds: Vec<ClientCommand> = cmd_rx.try_iter().collect();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::PrefetchIdleThreadSnapshots(ids) if ids.iter().any(|id| id == B)
+        )),
+        "finished off-screen thread already in timelines must be background-prefetched, got {cmds:?}"
+    );
+
+    // 3. When the fresher IdleThreadSnapshotCached arrives (`seq = 20 > 10`), `timelines[B]` and
+    //    `thread_sequences[B]` upgrade in lockstep so clicking B shows the newer message on frame 0.
+    state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+        environment_id: "env-fresh".to_owned(),
+        thread_id: B.to_owned(),
+        page: Arc::new(CachedThreadPage {
+            snapshot_sequence: 20,
+            items: vec![
+                user_msg("b-u-0", "let's do phase 1."),
+                assistant_msg("b-a-old", "Fixed the borrow error; waiting for checks."),
+                assistant_msg(
+                    "b-a-final",
+                    &"Phase 1 complete — all checks passed.\n\n".repeat(12),
+                ),
+            ],
+            ..CachedThreadPage::default()
+        }),
+    });
+    assert_eq!(state.thread_sequences.get(B), Some(&20));
+    assert!(
+        !state.should_prefetch_thread(B),
+        "freshly hydrated idle thread must clear staleness and stop redundant hover prefetches"
+    );
+
+    // 4. Same-run update on an already-idle hydrated off-screen thread also triggers a one-shot
+    //    background refresh and re-marks staleness for hover prefetch if it fails.
+    while cmd_rx.try_recv().is_ok() {}
+    state.apply_event(ClientEvent::ThreadPatched {
+        thread_id: B.to_owned(),
+        patch: serde_json::json!({
+            "itemCount": 6,
+            "latestVisibleMessage": {
+                "role": "assistant",
+                "text": "Follow-up summary",
+                "updatedAt": "2027-01-01T00:06:00Z"
+            }
+        }),
+    });
+    let idle_cmds: Vec<ClientCommand> = cmd_rx.try_iter().collect();
+    assert!(
+        idle_cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::PrefetchIdleThreadSnapshots(ids) if ids.iter().any(|id| id == B)
+        )),
+        "same-run update on idle hydrated off-screen thread must queue background refresh, got {idle_cmds:?}"
+    );
+    state.apply_event(ClientEvent::ThreadPrefetchFailed(B.to_owned()));
+    assert!(
+        state.should_prefetch_thread(B),
+        "failed background refresh must leave thread marked stale so hover/press retries"
+    );
+    // An unrelated update to another thread must not loop failed idle prefetches.
+    while cmd_rx.try_recv().is_ok() {}
+    state.detect_and_prefetch_idle_threads();
+    assert!(
+        cmd_rx.try_iter().next().is_none(),
+        "failed same-run idle refresh must not retry-loop on unrelated updates"
+    );
+
+    // 5. Clicking B renders `b-a-final` immediately on frame 0 at opacity 1.0, pinned at bottom.
+    let mut rt = runtime(state);
+    settle(&mut rt);
+    let (bx, by) = rt.find(&format!("thread/{B}")).expect("sidebar row B");
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.step_headless(1.0 / 60.0);
+    let (_area_b_rect, area_b_op) = rt
+        .presented(&format!("timeline-area/{B}"))
+        .expect("timeline-area B on frame 0");
+    assert!((area_b_op - 1.0).abs() < 1e-3);
+    assert!(
+        rt.presented("item/b-a-final").is_some(),
+        "background-refreshed newer message must be presented on frame 0 without waiting for catch-up"
+    );
+    assert_eq!(rt.scroll_at_bottom(&format!("timeline-scroll/{B}")), Some(true));
+    assert!(rt.find("scroll-to-bottom-btn").is_none());
+}

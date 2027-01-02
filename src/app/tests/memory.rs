@@ -685,8 +685,10 @@ fn timeline_and_cache_eviction_drop_thread_sequences_and_idle_cache_never_skips_
     );
     assert_eq!(state.thread_sequences.get("thr-seq-0"), Some(&100));
 
-    // 2. An off-screen IdleThreadSnapshotCached for a thread STILL hydrated in `timelines` must
-    //    not advance `thread_sequences` when `page` is not applied into `timelines`.
+    // 2. A newer off-screen IdleThreadSnapshotCached for a thread STILL hydrated in `timelines`
+    //    must upgrade `timelines` and `thread_sequences` in lockstep so opening it renders fresh
+    //    messages immediately without a catch-up jump, while an older/equal snapshot must never
+    //    regress `timelines` or `thread_sequences`.
     let newer_offscreen = Arc::new(CachedThreadPage {
         snapshot_sequence: 999,
         items: vec![
@@ -702,8 +704,37 @@ fn timeline_and_cache_eviction_drop_thread_sequences_and_idle_cache_never_skips_
     });
     assert_eq!(
         state.thread_sequences.get("thr-seq-26"),
-        Some(&126),
-        "dropped off-screen cached page must not advance thread_sequences past hydrated timeline"
+        Some(&999),
+        "newer off-screen cached page must advance thread_sequences in lockstep with hydrated timeline"
+    );
+    assert!(
+        state
+            .timelines
+            .get("thr-seq-26")
+            .is_some_and(|items| items.iter().any(|it| it.id() == "a-26-new")),
+        "newer off-screen cached page must hydrate into off-screen timelines"
+    );
+    let older_offscreen = Arc::new(CachedThreadPage {
+        snapshot_sequence: 500,
+        items: vec![user_msg("u-26", "stale")],
+        ..CachedThreadPage::default()
+    });
+    state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+        environment_id: "env-mem-seq".to_owned(),
+        thread_id: "thr-seq-26".to_owned(),
+        page: older_offscreen,
+    });
+    assert_eq!(
+        state.thread_sequences.get("thr-seq-26"),
+        Some(&999),
+        "older off-screen cached page must never regress thread_sequences"
+    );
+    assert!(
+        state
+            .timelines
+            .get("thr-seq-26")
+            .is_some_and(|items| items.iter().any(|it| it.id() == "a-26-new")),
+        "older off-screen cached page must never overwrite fresher hydrated timeline"
     );
 
     // 3. Memory warning drops unpinned timelines, cached pages, and their thread_sequences while

@@ -1972,6 +1972,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             .w_full()
             .max_w(crate::ui::custom::chat_column_w())
             .gap(message_gap(s))
+            .transition(rune::Transition::none())
             .child(turns_list);
         if let Some(wt_card) = render_worktree_setup_card(s, k) {
             wrap = wrap.child(wt_card);
@@ -2033,7 +2034,8 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             let mut feed = col()
                 .w_full()
                 .max_w(crate::ui::custom::chat_column_w())
-                .gap(message_gap(s));
+                .gap(message_gap(s))
+                .transition(rune::Transition::none());
             let has_thread = s.active_thread().is_some();
             let empty = if let ConnectionState::Connecting(msg) = &s.connection {
                 centered_status(
@@ -2167,6 +2169,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     let active_tid_for_scroll = s.selected_thread.clone().unwrap_or_default();
     let saved_map = std::rc::Rc::clone(&s.thread_scroll_positions);
     let guard_ref = std::rc::Rc::clone(&s.scroll_restore_guard);
+    let glide_guard_ref = std::rc::Rc::clone(&s.scroll_bottom_glide_guard);
     let scroll_rev_ref = std::rc::Rc::clone(&s.scroll_offset_rev);
     let scroll_viewport = col()
         .key(scroll_key.clone())
@@ -2191,6 +2194,38 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             let tail_gap = (pos.max[1] - pos.offset[1]).max(0.0);
             let content_h = (pos.max[1] + pos.viewport[1] - 48.0).max(0.0);
             let at_bottom = tail_gap <= 24.0;
+            let user_scroll = matches!(
+                pos.source,
+                rune::ScrollSource::Direct
+                    | rune::ScrollSource::Momentum
+                    | rune::ScrollSource::EdgeReturn
+            );
+            if user_scroll {
+                if glide_guard_ref.borrow().as_deref() == Some(active_tid_for_scroll.as_str()) {
+                    *glide_guard_ref.borrow_mut() = None;
+                }
+            } else if glide_guard_ref.borrow().as_deref() == Some(active_tid_for_scroll.as_str()) {
+                if at_bottom {
+                    *glide_guard_ref.borrow_mut() = None;
+                } else {
+                    let mut map = saved_map.borrow_mut();
+                    let entry = map
+                        .entry(active_tid_for_scroll.clone())
+                        .or_insert_with(|| SavedThreadScroll {
+                            offset_y: pos.max[1],
+                            max_y: pos.max[1],
+                            content_h,
+                            at_bottom: true,
+                            anchors: Vec::new(),
+                        });
+                    entry.offset_y = pos.max[1];
+                    entry.max_y = pos.max[1];
+                    entry.content_h = content_h;
+                    entry.at_bottom = true;
+                    entry.anchors.clear();
+                    return;
+                }
+            }
             let mut map = saved_map.borrow_mut();
             let entry = map
                 .entry(active_tid_for_scroll.clone())
@@ -2215,6 +2250,13 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             s.maybe_auto_load_earlier_messages()
         })
         .on_scroll_tail_gap_if(120.0, |s: &mut AppState, far: bool| {
+            if far
+                && s.selected_thread.as_deref().is_some_and(|tid| {
+                    s.scroll_bottom_glide_guard.borrow().as_deref() == Some(tid)
+                })
+            {
+                return false;
+            }
             let changed = s.timeline_away_from_bottom != far;
             s.timeline_away_from_bottom = far;
             if far {
@@ -2231,7 +2273,12 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
         })
         .child(feed);
 
-    let scroll_with_bar = scroll_pane(&area_key, &scroll_key, scroll_viewport, k);
+    // Disable implicit crossfade transitions on the per-thread scroll container so switching
+    // threads replaces the previous conversation crisply without overlapping opacity ghosts or
+    // mid-fade catch-up pop-ins.
+    let scroll_with_bar = scroll_pane(&area_key, &scroll_key, scroll_viewport, k)
+        .transition(rune::Transition::none())
+        .mount_whole();
 
     let mut timeline_stage = col()
         .key("timeline-stage")
@@ -2265,7 +2312,6 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
         let thread_busy = s
             .active_thread()
             .is_some_and(ThreadShell::is_busy);
-        let sk_jump = scroll_key.clone();
         let mut jump_btn = row()
             .key("scroll-to-bottom-btn")
             .role("button")
@@ -2282,11 +2328,8 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             .hover_fill(c.layer_02)
             .wheel_passes_below()
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                s.timeline_away_from_bottom = false;
-                s.timeline_at_bottom = true;
                 s.minimap_active_turn_id = None;
-                *s.scroll_restore_guard.borrow_mut() = None;
-                tx.scroll_to_bottom(&sk_jump);
+                s.request_timeline_scroll_to_bottom(tx);
                 if s.can("orchestration:operate") {
                     s.composer.focused = true;
                     tx.focus("composer-input", false);
@@ -2714,6 +2757,8 @@ fn virtual_turns(
         .gap(message_gap(s))
         .growth(GrowthSpec::default())
         .instant_changes()
+        .transition(rune::Transition::none())
+        .mount_whole()
         .virtual_rows_version(key_ver);
     let turns_list = if popout.is_some() {
         turns_list
