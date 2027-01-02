@@ -577,18 +577,41 @@ impl AppState {
         self.edited_task_bound_thread_id().and_then(|tid| self.thread_by_id(tid))
     }
 
+    /// Updates the runtime mode on the thread bound to the scheduled task currently being edited.
+    pub fn set_bound_task_thread_runtime_mode(&mut self, thread_id: &str, mode: &str) {
+        if !self.can("orchestration:operate") || self.new_task.saving {
+            return;
+        }
+        if self.edited_task_bound_thread_id() != Some(thread_id) {
+            return;
+        }
+        self.set_thread_runtime_mode(thread_id, mode);
+        let label = crate::ui::theme::runtime_mode_label(mode);
+        self.set_notice_banner(format!("Bound thread access set to {label}"));
+    }
+
     /// What the task's agent may do without asking.
     pub fn new_task_access(&self) -> &str {
         self.new_task.access.as_deref().unwrap_or_else(|| self.default_task_access())
     }
 
     fn default_task_access(&self) -> &str {
-        self.new_task
+        if let Some(mode) = self
+            .new_task
             .editing
             .as_deref()
             .map(|task| task.runtime_mode.as_str())
             .filter(|mode| !mode.is_empty())
-            .unwrap_or(&self.new_thread_runtime_mode)
+        {
+            return mode;
+        }
+        if self.persisted.scheduled_tasks_allow_full_access {
+            "full-access"
+        } else if self.new_thread_runtime_mode == "full-access" {
+            "auto"
+        } else {
+            &self.new_thread_runtime_mode
+        }
     }
 
     /// Picks the access. For a new task it holds even when the setting for new threads changes.

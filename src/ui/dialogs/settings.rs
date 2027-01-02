@@ -852,6 +852,7 @@ fn setting_matches(s: &AppState) -> Vec<SettingMatch> {
         (General, "Fold background updates", "timeline chat subagent pull request monitor wake collapse", "settings-fold-bg-updates"),
         (General, "Start in", "new threads project folder worktree branch default", "settings-default-worktree"),
         (General, "Permissions", "new threads full access supervised commands edits default", "settings-default-runtime"),
+        (General, "Allow full access for scheduled tasks", "scheduled tasks automations github full access permissions unattended webhook", "settings-scheduled-tasks-full-access"),
         (Customize, "Change r3", "ask agent interface ui", "custom-ask-input"),
         (Customize, "Theme", "appearance new themes font colors", "settings-section/Theme"),
         (Customize, "Light or dark", "appearance theme system follow mac", appearance),
@@ -1150,6 +1151,26 @@ pub(super) fn mount_settings(
                 k,
             );
 
+            let scheduled_tasks = settings_card(
+                vec![settings_row(
+                    "Allow full access",
+                    if s.persisted.scheduled_tasks_allow_full_access {
+                        "GitHub automation setup and new scheduled tasks run unattended with full access, without asking before running commands or editing files."
+                    } else {
+                        "GitHub automation setup uses restricted access by default. Turn on so GitHub and new scheduled tasks can run commands unattended with full access."
+                    },
+                    toggle(
+                        "settings-scheduled-tasks-full-access",
+                        "Allow full access for scheduled tasks",
+                        s.persisted.scheduled_tasks_allow_full_access,
+                        AppState::toggle_scheduled_tasks_allow_full_access,
+                        k,
+                    ),
+                    k,
+                )],
+                k,
+            );
+
             col()
                 .w_full()
                 .gap(22.0)
@@ -1162,6 +1183,13 @@ pub(super) fn mount_settings(
                     Some("Changing these on a draft changes them here too."),
                     None,
                     new_threads,
+                    k,
+                ))
+                .child(settings_section(
+                    "Scheduled tasks",
+                    Some("Permissions for unattended automations, including GitHub → Hub."),
+                    None,
+                    scheduled_tasks,
                     k,
                 ))
         }

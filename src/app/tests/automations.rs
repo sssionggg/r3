@@ -289,7 +289,7 @@ fn nothing_in_the_form_changes_while_it_is_on_its_way() {
         "sched-day/2",
         "sched-repeat/daily",
         "sched-workspace/worktree",
-        "sched-access/auto",
+        "sched-access/full-access",
         "sched-new-project-trigger",
         "sched-new-model-trigger",
     ] {
@@ -508,7 +508,7 @@ fn run_now_says_so_until_the_server_answers() {
 
 #[test]
 fn editing_a_bound_task_shows_its_bound_threads_effective_access() {
-    let (mut rt, _) = page(|s| {
+    let (mut rt, sent) = page(|s| {
         if let Some(t) = s.threads.first_mut() {
             t.runtime_mode = "full-access".to_owned();
         }
@@ -519,6 +519,7 @@ fn editing_a_bound_task_shows_its_bound_threads_effective_access() {
             task.thread_mode = Some("continue".to_owned());
         }
     });
+    let bound_tid = rt.state.threads.first().unwrap().id.clone();
     click(&mut rt, "sched-edit/sched-1");
     assert!(
         rt.find("sched-access-warning").is_some(),
@@ -528,6 +529,60 @@ fn editing_a_bound_task_shows_its_bound_threads_effective_access() {
         rt.find("sched-access/approval-required").is_none(),
         "bound task must not pretend approval-required choices override the bound thread"
     );
+    assert!(rt.find("sched-new-access/bound-restrict").is_some());
+    assert!(rt.find("sched-new-access/bound-open-thread").is_some());
+
+    // Switching the bound thread down to least-privilege mode sends SetThreadRuntimeMode and clears the warning.
+    click(&mut rt, "sched-new-access/bound-restrict");
+    let restrict_cmd = commands(&sent).into_iter().find_map(|c| match c {
+        ClientCommand::SetThreadRuntimeMode { thread_id, runtime_mode } => {
+            Some((thread_id, runtime_mode))
+        }
+        _ => None,
+    });
+    assert_eq!(restrict_cmd, Some((bound_tid.clone(), "auto".to_owned())));
+    assert!(rt.find("sched-access-warning").is_none());
+    assert!(rt.find("sched-new-access/bound-full-access").is_some());
+
+    // Granting full access directly on the bound thread sends SetThreadRuntimeMode("full-access").
+    click(&mut rt, "sched-new-access/bound-full-access");
+    let grant_cmd = commands(&sent).into_iter().find_map(|c| match c {
+        ClientCommand::SetThreadRuntimeMode { thread_id, runtime_mode } => {
+            Some((thread_id, runtime_mode))
+        }
+        _ => None,
+    });
+    assert_eq!(grant_cmd, Some((bound_tid.clone(), "full-access".to_owned())));
+    assert!(rt.find("sched-access-warning").is_some());
+
+    // "Open thread" jumps straight to the bound thread in Chat.
+    click(&mut rt, "sched-new-access/bound-open-thread");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some(bound_tid.as_str()));
+}
+
+#[test]
+fn new_task_default_access_respects_scheduled_task_full_access_setting() {
+    let (mut rt, _sent) = page(|s| {
+        s.new_thread_runtime_mode = "full-access".to_owned();
+        s.persisted.scheduled_tasks_allow_full_access = false;
+    });
+    write_new(&mut rt);
+    assert_eq!(
+        rt.state.new_task_access(),
+        "auto",
+        "without scheduled-task full access enabled, new tasks default to auto even when new threads are full-access"
+    );
+    assert!(rt.find("sched-access-warning").is_none());
+
+    // Enabling the setting switches unpicked new tasks to full-access even if new threads are supervised.
+    rt.update(|s, _| {
+        s.new_thread_runtime_mode = "approval-required".to_owned();
+        s.set_scheduled_tasks_allow_full_access(true);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.new_task_access(), "full-access");
+    assert!(rt.find("sched-access-warning").is_some());
 }
 
 #[test]

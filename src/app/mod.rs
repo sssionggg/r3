@@ -2632,6 +2632,15 @@ impl AppState {
         self.save_persisted();
     }
 
+    pub fn set_scheduled_tasks_allow_full_access(&mut self, allow: bool) {
+        self.persisted.scheduled_tasks_allow_full_access = allow;
+        self.save_persisted();
+    }
+
+    pub fn toggle_scheduled_tasks_allow_full_access(&mut self) {
+        self.set_scheduled_tasks_allow_full_access(!self.persisted.scheduled_tasks_allow_full_access);
+    }
+
     pub fn toggle_auto_connect_on_startup(&mut self) {
         self.persisted.auto_connect_on_startup = !self.persisted.auto_connect_on_startup;
         self.save_persisted();

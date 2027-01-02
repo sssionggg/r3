@@ -4,7 +4,8 @@
 //!
 //! Instead of maintaining a rigid multi-step onboarding form and embedded shell-script generator,
 //! r3 hands the connected server's GitHub context and `r3-hub` event contract to a dedicated
-//! agent thread in Scratch (at least-privilege `auto` / `auto-accept-edits` mode) so the agent
+//! agent thread in Scratch (least-privilege `auto` / `auto-accept-edits` by default, or
+//! `full-access` when "Allow full access" for scheduled tasks is enabled in Settings) so the agent
 //! can inspect repo permissions, ask concise questions, and configure native T3 Automations.
 
 use std::collections::HashSet;
@@ -110,10 +111,28 @@ impl AppState {
         self.save_persisted();
     }
 
-    /// Least-privilege runtime mode for the setup thread so any webhook automation it creates via
-    /// `schedule_task` inherits safe unattended access (`auto` / `auto-accept-edits`, never
-    /// `full-access`).
-    pub(crate) fn github_setup_runtime_mode(&self, model: Option<&ModelSelection>) -> &'static str {
+    /// Whether the provider for `model` supports `mode` (or advertises no restrictions).
+    pub(crate) fn provider_supports_runtime_mode(
+        &self,
+        model: Option<&ModelSelection>,
+        mode: &str,
+    ) -> bool {
+        let provider = model.and_then(|sel| {
+            let label = sel.provider_label();
+            self.providers
+                .iter()
+                .find(|p| p.instance_id == label)
+                .or_else(|| self.providers.iter().find(|p| p.driver == label))
+        });
+        provider.is_none_or(|p| p.supports_runtime_mode(mode))
+    }
+
+    /// Least-privilege non-full-access runtime mode supported by `model`'s provider (`auto` ->
+    /// `auto-accept-edits` -> `approval-required`).
+    pub(crate) fn least_privilege_automation_mode(
+        &self,
+        model: Option<&ModelSelection>,
+    ) -> &'static str {
         let provider = model.and_then(|sel| {
             let label = sel.provider_label();
             self.providers
@@ -127,6 +146,21 @@ impl AppState {
             Some(p) if p.supports_runtime_mode("auto-accept-edits") => "auto-accept-edits",
             Some(_) => "approval-required",
         }
+    }
+
+    /// Runtime mode for the GitHub → Hub setup thread.
+    ///
+    /// Uses `full-access` when "Allow full access" for scheduled tasks is enabled in Settings (and
+    /// supported by the provider) so the agent and any scheduled tasks it creates via
+    /// `schedule_task` can run GitHub commands unattended. Otherwise defaults to least-privilege
+    /// `auto` / `auto-accept-edits` / `approval-required`.
+    pub(crate) fn github_setup_runtime_mode(&self, model: Option<&ModelSelection>) -> &'static str {
+        if self.persisted.scheduled_tasks_allow_full_access
+            && self.provider_supports_runtime_mode(model, "full-access")
+        {
+            return "full-access";
+        }
+        self.least_privilege_automation_mode(model)
     }
 
     fn github_setup_target_project(&self) -> Option<ProjectShell> {
@@ -165,6 +199,11 @@ impl AppState {
         } else {
             "remote server (deliver events via ```r3-hub reply blocks over WebSocket)"
         };
+        let access_line = if self.persisted.scheduled_tasks_allow_full_access {
+            "full-access (allowed in Settings › General › Scheduled tasks)"
+        } else {
+            "restricted (least-privilege; the user can enable “Allow full access” under Settings › General › Scheduled tasks if unattended `gh` or webhook commands need full access)"
+        };
 
         let mut out = String::new();
         let _ = write!(
@@ -174,6 +213,7 @@ impl AppState {
              Context from r3:\n\
              - GitHub repos on this server: {repos_line}{viewer_line}\n\
              - Server connection: {locality}\n\
+             - Scheduled task permissions: {access_line}\n\
              \n\
              Steps:\n\
              1. Check existing automations (`list_scheduled_tasks`) and verify GitHub access (`gh auth status`, plus repo admin permissions where webhooks might be used).\n\
@@ -192,8 +232,9 @@ impl AppState {
         out
     }
 
-    /// Launches and opens a dedicated agent thread in Scratch (least-privilege mode) so the agent
-    /// can ask setup questions and configure GitHub → Hub automations directly.
+    /// Launches and opens a dedicated agent thread in Scratch (with `full-access` when allowed for
+    /// scheduled tasks in Settings, or least-privilege mode otherwise) so the agent can ask setup
+    /// questions and configure GitHub → Hub automations directly.
     pub fn start_github_hub_setup(&mut self) -> bool {
         self.nav_server_menu_open = false;
         self.close_modals();

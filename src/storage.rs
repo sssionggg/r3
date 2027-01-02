@@ -505,6 +505,10 @@ pub struct PersistedState {
     /// New threads ask before running commands or editing files.
     #[serde(default)]
     pub new_thread_supervised: bool,
+    /// Scheduled tasks and r3-launched automation setups (such as GitHub → Hub) may run
+    /// unattended with `full-access`.
+    #[serde(default)]
+    pub scheduled_tasks_allow_full_access: bool,
     /// What the panels of a customized r3 may do without asking.
     #[serde(default)]
     pub panel_permissions: crate::custom::permission::Permissions,
@@ -653,6 +657,7 @@ impl Default for PersistedState {
             pr_thread_memory_version: 2,
             new_thread_worktree: false,
             new_thread_supervised: false,
+            scheduled_tasks_allow_full_access: false,
             panel_permissions: Default::default(),
             pr_sort_order: PrSortOrder::Status,
             alert_when: AlertWhen::Always,
@@ -2039,6 +2044,7 @@ mod tests {
             pr_thread_memory_version: 2,
             new_thread_worktree: true,
             new_thread_supervised: true,
+            scheduled_tasks_allow_full_access: true,
             panel_permissions: serde_json::from_str(
                 r#"{"always":{"weather":["https://api.weather.gov"]},"code":{"weather":"c0de"}}"#,
             )
@@ -2078,6 +2084,7 @@ mod tests {
         assert_eq!(loaded.hub_dock_width, Some(520.0));
         assert!(!loaded.hub_compact_read_rows);
         assert_eq!(loaded.pr_thread_memory_version, 2);
+        assert!(loaded.scheduled_tasks_allow_full_access);
         assert!(loaded.github_onboarding_done);
         assert_eq!(loaded.hub_source_routes, state.hub_source_routes);
         assert_eq!(loaded.saved_environments.len(), 1);
