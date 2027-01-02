@@ -240,6 +240,163 @@ fn a_cost_says_how_many_models_it_leaves_out() {
 }
 
 #[test]
+fn usage_hero_summary_stays_clear_of_chart_axis() {
+    let (mut rt, _sent) = usage_page();
+    let bounds = rt.state.usage_bounds.clone();
+    let mut summary = UsageSummary {
+        since_day: bounds.since_day.clone(),
+        until_day: bounds.until_day.clone(),
+        time_zone: bounds.time_zone.clone(),
+        buckets: vec![
+            UsageBucket {
+                day: bounds.until_day.clone(),
+                provider: "antigravity".to_owned(),
+                model: "gemini-4".to_owned(),
+                cost_usd: 1_970.69,
+                t3_cost_usd: Some(1_950.00),
+                records: 10,
+                sessions: 302,
+                totals: crate::protocol::UsageTokenTotals {
+                    cached_input_tokens: 5_000_000_000,
+                    output_tokens: 510_000_000,
+                    ..Default::default()
+                },
+                ..UsageBucket::default()
+            },
+            UsageBucket {
+                day: bounds.until_day.clone(),
+                provider: "antigravity".to_owned(),
+                model: "gemini-unpriced".to_owned(),
+                cost_usd: 0.0,
+                records: 2,
+                unpriced_records: 2,
+                totals: crate::protocol::UsageTokenTotals {
+                    output_tokens: 100_000,
+                    ..Default::default()
+                },
+                ..UsageBucket::default()
+            },
+            UsageBucket {
+                day: bounds.until_day.clone(),
+                provider: "claude".to_owned(),
+                model: "claude-opus".to_owned(),
+                cost_usd: 805.38,
+                t3_cost_usd: Some(800.00),
+                records: 5,
+                sessions: 104,
+                totals: crate::protocol::UsageTokenTotals {
+                    cached_input_tokens: 1_000_000_000,
+                    ..Default::default()
+                },
+                ..UsageBucket::default()
+            },
+            UsageBucket {
+                day: bounds.until_day.clone(),
+                provider: "codex".to_owned(),
+                model: "gpt-6".to_owned(),
+                cost_usd: 424.69,
+                t3_cost_usd: Some(411.98),
+                records: 4,
+                sessions: 103,
+                totals: crate::protocol::UsageTokenTotals {
+                    cached_input_tokens: 543_000_000,
+                    ..Default::default()
+                },
+                ..UsageBucket::default()
+            },
+            UsageBucket {
+                day: bounds.until_day.clone(),
+                provider: "githubCopilot".to_owned(),
+                model: "gpt-5".to_owned(),
+                cost_usd: 12_345.67,
+                t3_cost_usd: Some(12_000.00),
+                records: 4,
+                sessions: 12_345,
+                totals: crate::protocol::UsageTokenTotals {
+                    cached_input_tokens: 123_000_000_000,
+                    ..Default::default()
+                },
+                ..UsageBucket::default()
+            },
+        ],
+        ..UsageSummary::default()
+    };
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(summary.clone())));
+
+    assert!(reads(&rt, "$15,546.43"));
+    assert!(reads(&rt, "12,854 sessions · estimated at API prices"));
+    assert!(reads(&rt, "$15,161.98 in T3 Code"));
+    assert!(reads(&rt, "Priced only · 1 unpriced"));
+
+    let assert_no_overlap = |rt: &Runtime<AppState>, label: &str| {
+        let left = super::harness::rect_of(rt, "usage-hero-left")
+            .unwrap_or_else(|| panic!("{label}: usage-hero-left mounted"));
+        let left_right = left.0 + left.2;
+        let left_bottom = left.1 + left.3;
+        let ticks: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("usage-y-tick/"))
+            })
+            .collect();
+        assert!(!ticks.is_empty(), "{label}: chart y-axis ticks should be mounted");
+
+        let hero_texts: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.text.is_some()
+                    && e.rect[0] >= left.0 - 0.5
+                    && e.rect[0] < left_right
+                    && e.rect[1] >= left.1 - 0.5
+                    && e.rect[1] < left_bottom + 0.5
+            })
+            .collect();
+        assert!(!hero_texts.is_empty(), "{label}: hero summary texts should be mounted");
+
+        for el in &hero_texts {
+            let right = el.rect[0] + el.rect[2];
+            assert!(
+                right <= left_right + 0.5,
+                "{label}: hero text {:?} overflows usage-hero-left ({right} > {left_right})",
+                el.text
+            );
+            for tick in &ticks {
+                let h_overlap = el.rect[0] < tick.rect[0] + tick.rect[2]
+                    && right > tick.rect[0];
+                let v_overlap = el.rect[1] < tick.rect[1] + tick.rect[3]
+                    && el.rect[1] + el.rect[3] > tick.rect[1];
+                assert!(
+                    !(h_overlap && v_overlap),
+                    "{label}: hero text {:?} ({:?}) overlaps y-tick {:?} ({:?})",
+                    el.text,
+                    el.rect,
+                    tick.text,
+                    tick.rect,
+                );
+            }
+        }
+    };
+
+    assert_no_overlap(&rt, "cost");
+
+    // Tokens mode has provider sublines with share + cost + unpriced count.
+    click(&mut rt, "usage-metric-tokens");
+    assert_no_overlap(&rt, "tokens");
+
+    // Very large session counts still wrap inside the fixed hero summary width.
+    click(&mut rt, "usage-metric-cost");
+    summary.buckets[0].sessions = 999_999;
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(summary)));
+    assert_no_overlap(&rt, "large-sessions");
+}
+
+#[test]
 fn a_range_picked_offline_is_not_shown_with_another_ones_numbers() {
     let (mut rt, _sent) = usage_page();
     let month = usage_for(&rt.state, 30.0);

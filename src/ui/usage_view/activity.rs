@@ -5,8 +5,8 @@ use rune_kit::Kit;
 
 use super::chart::ChartSeries;
 use super::{
-    NARROW_STAGE_W, format_duration, format_ratio, hero_chart_w, minimal_metric, num_cell,
-    render_chart, table_divider,
+    HERO_GAP, HERO_SUMMARY_W, NARROW_STAGE_W, format_duration, format_ratio, hero_chart_w,
+    minimal_metric, num_cell, render_chart, table_divider,
 };
 use crate::app::{AppState, UsageActivity, WorkStats};
 use crate::ui::theme::{centered_status, count_label, group_digits, usage_colors};
@@ -104,16 +104,17 @@ fn hero(s: &AppState, activity: &UsageActivity, stage_w: f32, dark: bool, k: &Ki
     };
     let narrow = stage_w < NARROW_STAGE_W;
     let summary = if narrow {
-        col().w_full().gap(14.0)
+        col().w_full().min_w(0.0).gap(14.0)
     } else {
-        col().w(276.0).gap(20.0)
+        col().w(HERO_SUMMARY_W).gap(20.0)
     };
     let summary = summary.shrink_by(0.0)
-        .child(col().gap(3.0)
+        .child(col().w_full().min_w(0.0).gap(3.0)
             .child(text(headline).key("activity-headline").font(font.lh(42.0)).color(c.text_base))
-            .child(text(subtitle).font(k.ty.small).color(c.text_muted)))
+            .child(text(subtitle).w_full().font(k.ty.small).color(c.text_muted).wrap()))
         .children(time_meters(total, dark, k))
         .child(text("Human time includes gaps of up to 15 minutes between prompts. Agent time includes waits and counts parallel runs separately.")
+            .w_full()
             .font(k.ty.small.lh(16.0)).color(c.text_muted).wrap());
     let chart = if total.human_ms > 0 || total.agent_ms > 0 {
         let series = vec![
@@ -152,7 +153,7 @@ fn hero(s: &AppState, activity: &UsageActivity, stage_w: f32, dark: bool, k: &Ki
     layout
         .key("activity-hero")
         .w_full()
-        .gap(28.0)
+        .gap(HERO_GAP)
         .child(summary)
         .child(chart)
 }
