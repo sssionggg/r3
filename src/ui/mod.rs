@@ -1189,7 +1189,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let rail_div_w = if show_rail_div { 1.0 } else { 0.0 };
     // Fit a copy so the saved width returns when the window grows. Above 1000pt,
     // give the list the extra room while keeping 700pt for the rail and workspace.
-    let mut sidebar = s.sidebar;
+    let mut sidebar = *s.active_sidebar_pane();
     let limit = (win_w * 0.30).max(220.0).max(win_w - 700.0);
     sidebar.set_width(sidebar.width().min(limit));
     let list_w = if show_sidebar && s.is_thread_list_visible() {
@@ -1303,13 +1303,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 &sidebar,
                 move |s: &mut AppState| {
                     // Start the resize gesture at the visible edge.
-                    if s.sidebar.width() > limit {
-                        s.sidebar.set_width(limit);
+                    let pane = s.active_sidebar_pane_mut();
+                    if pane.width() > limit {
+                        pane.set_width(limit);
                     }
-                    &mut s.sidebar
+                    pane
                 },
                 sidebar::sidebar(s, sidebar.width(), page_h, &k),
-            );
+            )
+            .on_sidebar_width_change(|s: &mut AppState, width: f32| {
+                s.sync_sidebar_width(width);
+            });
     } else {
         s.rename_field_shown.set(false);
     }

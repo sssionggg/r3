@@ -512,6 +512,7 @@ fn rules_reach_every_part_of_the_window() {
     click(&mut rt, "nav-automations");
     assert_eq!(rt.state.active_tab, WorkspaceTab::Automations);
     click(&mut rt, "nav-hub");
+    click(&mut rt, "sidebar-toggle");
     click(&mut rt, &format!("thread/{B}"));
     assert_eq!(rt.state.selected_thread.as_deref(), Some(B));
 }
