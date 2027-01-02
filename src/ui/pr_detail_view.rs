@@ -3,20 +3,29 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, Cursor, El, FileDialogOptions, Key, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffView, FileStatus, FoldRow};
 use rune_kit::{
     Badge, BadgeVariant, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
     Markdown, Placement, Popover, TextArea,
 };
 
-use crate::app::{AppState, OpenPullRequestView, PrReviews, PrViewTab, open_external_url};
+use crate::app::{
+    ActiveModal, AppState, ComposerAttachment, OpenPullRequestView,
+    PR_COMPOSER_ATTACHMENT_TARGET, PR_COMPOSER_INPUT_KEY, PR_COMPOSER_MODEL_TARGET, PrReviews,
+    PrViewTab, WorkspaceTab, open_external_url,
+};
 use crate::protocol::{
-    CheckOutcome, PullRequestCheck, PullRequestComment, PullRequestEntry,
+    ChatAttachmentSummary, CheckOutcome, PullRequestCheck, PullRequestComment, PullRequestEntry,
     PullRequestMergeQueueEntry, PullRequestReviewThread, ResolvedThreadPr, ReviewVerdict,
     ThreadShell, auto_merge_badge_label, format_relative_time, parse_iso8601_utc_ms,
 };
 use crate::ui::comment_box::CommentBox;
+use crate::ui::composer::{
+    ICON_TOOL, PLAN_ROOM, ROUND_ACTION, Rim, RoundAction, drop_hint, flush_textarea_kit,
+    model_button, model_button_room_for_target, plan_button, pr_composer_model_picker_popover,
+    render_attachment_chip, round_action_icon_btn, typing_card,
+};
 use crate::ui::pr_review::{line_comment_card, more_button, reopen_button, review_button};
 use crate::ui::prs_issues_view::{
     PrFacts, PrLane, classify_pr_lane_in_env, folded, make_resolved_pr_link,
@@ -25,11 +34,12 @@ use crate::ui::sidebar::format_elapsed_since;
 use crate::ui::theme::{
     AccentBadge as _, Button, ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN,
     ICON_CHEVRON_RIGHT, ICON_CIRCLE_DOT_DASHED, ICON_CLOCK_HISTORY, ICON_CLOSE, ICON_COMPOSE,
-    ICON_COPY, ICON_FILE, ICON_PLUS, ICON_PR_MERGED, SCROLL_FADE, TabStop as _, centered_status, check_box, count_label,
-    diff_kit, diff_stat, faint_meta, group_digits, group_label, h_hairline, h_rule, icon_tooltip,
-    is_dark, loading_spinner, meta_font, meta_medium_font, mono_tiny, num, pr_look, pressable,
+    ICON_COPY, ICON_FILE, ICON_MIC, ICON_PAPERCLIP, ICON_PLUS, ICON_PR_MERGED, ICON_SEND,
+    ICON_STOP, SCROLL_FADE, TabStop as _, centered_status, check_box, count_label, diff_kit,
+    diff_stat, faint_meta, group_digits, group_label, h_hairline, h_rule, icon_tooltip, is_dark,
+    loading_spinner, meta_font, meta_medium_font, mono_tiny, num, pr_look, pressable,
     provider_badge_mark, refresh_icon_button, sentence_case, small_button, status_dot,
-    status_label,
+    status_label, voice_listening_pill,
 };
 
 /// Below this width a pull request's action buttons stack under its title and use compact sizing.
@@ -3180,7 +3190,13 @@ fn set_message_new_thread(
     tx.focus("pr-thread-input", false);
 }
 
-fn send_message(s: &mut AppState, key: &str, env: Option<&str>, target: Option<&str>) {
+fn send_message(
+    s: &mut AppState,
+    key: &str,
+    env: Option<&str>,
+    target: Option<&str>,
+    tx: &mut Tx,
+) {
     let Some(view) = s
         .active_pr_view
         .as_ref()
@@ -3188,11 +3204,25 @@ fn send_message(s: &mut AppState, key: &str, env: Option<&str>, target: Option<&
     else {
         return;
     };
+    if s.has_uploading_pr_attachments() || s.has_failed_pr_attachments() {
+        return;
+    }
     let message = crate::composer_md::to_markdown(&view.message_input);
-    if message.trim().is_empty() || !s.env_can(env, "orchestration:operate") {
+    let ready_attachments: Vec<ChatAttachmentSummary> = view
+        .message_attachments
+        .iter()
+        .filter_map(ComposerAttachment::to_summary)
+        .collect();
+    if (message.trim().is_empty() && ready_attachments.is_empty())
+        || !s.env_can(env, "orchestration:operate")
+    {
         return;
     }
     let pr = view_entry(s, view);
+    let creating_new = target.is_none();
+    if creating_new && pr.head_branch.trim().is_empty() {
+        return;
+    }
     let live_target = if view.message_new_thread {
         None
     } else {
@@ -3202,8 +3232,22 @@ fn send_message(s: &mut AppState, key: &str, env: Option<&str>, target: Option<&
         s.set_notice_banner("The linked thread changed. Check the destination and send again.");
         return;
     }
+    let model_override = creating_new
+        .then(|| view.message_model.clone())
+        .flatten();
+    let interaction_mode_override = creating_new
+        .then(|| view.message_interaction_mode.clone())
+        .flatten();
+    let runtime_mode_override = creating_new
+        .then(|| view.message_runtime_mode.clone())
+        .flatten();
+    let sent_local_ids: Vec<String> = view
+        .message_attachments
+        .iter()
+        .map(|a| a.local_id.clone())
+        .collect();
     let mut link = make_resolved_pr_link(&pr);
-    if target.is_none() {
+    if creating_new {
         let eid = env.unwrap_or(&s.environment.environment_id);
         let (project, _, tracked) = s.resolved_pr_project_in_env(eid, &pr);
         if tracked {
@@ -3218,14 +3262,40 @@ fn send_message(s: &mut AppState, key: &str, env: Option<&str>, target: Option<&
         );
         return;
     }
-    if s.send_pr_message(target.map(str::to_owned), link, message)
-        && s.active_pr_view
+    if s.dictating_pr() {
+        s.stop_dictation();
+    }
+    if s.is_pr_composer_model_picker_open() {
+        s.side_chat_model_picker_thread = None;
+        s.model_picker_search.focused = false;
+        s.model_picker_permissions_open = false;
+    }
+    if s.send_pr_message_with_options(
+        target.map(str::to_owned),
+        link,
+        message,
+        ready_attachments,
+        model_override,
+        interaction_mode_override,
+        runtime_mode_override,
+    ) {
+        for local_id in &sent_local_ids {
+            s.master_feed.attachment_envs.remove(local_id);
+        }
+        if s.active_pr_view
             .as_ref()
             .is_some_and(|v| v.key == key && s.same_view_env(v.environment_id.as_deref(), env))
-        && let Some(view) = s.active_pr_view.as_mut()
-    {
-        view.message_input = crate::composer_md::new_edit("");
-        view.message_new_thread = false;
+            && let Some(view) = s.active_pr_view.as_mut()
+        {
+            view.message_input = crate::composer_md::new_edit("");
+            view.message_attachments.clear();
+            view.message_drop_hover = false;
+            view.message_new_thread = false;
+            view.message_model = None;
+            view.message_interaction_mode = None;
+            view.message_runtime_mode = None;
+        }
+        tx.focus(PR_COMPOSER_INPUT_KEY, false);
     }
 }
 
@@ -3234,13 +3304,19 @@ fn thread_bar(
     view: &OpenPullRequestView,
     pr: &PullRequestEntry,
     thread: Option<&ThreadShell>,
-    pad: f32,
+    host: PrDetailHost,
+    (w, pad): (f32, f32),
     k: &Kit,
 ) -> El {
     let c = &k.c;
     let key = view.key.clone();
     let env = view.environment_id.clone();
     let can_operate = s.env_can(env.as_deref(), "orchestration:operate");
+    let is_offline = if s.is_focused_env(env.as_deref()) {
+        s.is_connection_offline()
+    } else {
+        !s.env_is_live(env.as_deref())
+    };
     let creating_new = thread.is_none() || view.message_new_thread;
     let mut header = row().w_full().center_y().gap(7.0);
     if let Some(t) = thread {
@@ -3359,87 +3435,439 @@ fn thread_bar(
                 .shrink(),
         );
     }
+
     let target = (!creating_new).then(|| thread.map(|t| t.id.clone())).flatten();
-    let disabled = view.message_input.text.trim().is_empty()
-        || !can_operate
-        || (creating_new && pr.head_branch.trim().is_empty());
-    let input_key = key.clone();
-    let input_env = env.clone();
+    let is_busy = !creating_new && thread.is_some_and(ThreadShell::is_busy);
+    let has_text = !view.message_input.text.trim().is_empty();
+    let has_uploading = s.has_uploading_pr_attachments();
+    let has_failed = s.has_failed_pr_attachments();
+    let has_ready = s.has_ready_pr_attachments();
+    let has_draft_content = has_text || !view.message_attachments.is_empty();
+    let missing_head = creating_new && pr.head_branch.trim().is_empty();
+    let can_send = can_operate
+        && !is_offline
+        && !has_uploading
+        && !has_failed
+        && !missing_head
+        && (has_text || has_ready);
+    let stop_only = can_operate && !is_offline && is_busy && !can_send && !has_draft_content;
+    let show_run_controls = can_operate && !is_offline && is_busy && !stop_only;
+
+    let plan_mode = s.pr_composer_interaction_mode() == "plan";
+    let synthetic = s.pr_composer_synthetic_shell();
+
+    let input_k = flush_textarea_kit(k);
+    let input_decos = crate::composer_md::composer_decorations(&view.message_input, &input_k);
+    let input_strikes = input_decos.strikes;
+
+    let edit_key = key.clone();
+    let edit_env = env.clone();
+    let paste_key = key.clone();
+    let paste_env = env.clone();
+    let md_key = key.clone();
+    let md_env = env.clone();
+    let preview_key = key.clone();
+    let preview_env = env.clone();
+    let preview_target = target.clone();
+    let submit_key = key.clone();
+    let submit_env = env.clone();
+    let submit_target = target.clone();
+
+    let input = TextArea::new(&view.message_input)
+        .plain()
+        .width(None)
+        .label(if creating_new {
+            "Start a new PR thread"
+        } else {
+            "Message the PR thread"
+        })
+        .placeholder(if plan_mode {
+            "Describe what you want to plan…"
+        } else if creating_new {
+            "Start a new thread…"
+        } else {
+            "Message the thread…"
+        })
+        .auto_grow(1, 6)
+        .max_height(180.0)
+        .scroll_bar(true)
+        .decorations(input_decos.spans)
+        .on_edit_opt(move |s: &mut AppState| {
+            let matches = s.active_pr_view.as_ref().is_some_and(|v| {
+                v.key == edit_key
+                    && s.same_view_env(v.environment_id.as_deref(), edit_env.as_deref())
+            });
+            matches
+                .then(|| s.active_pr_view.as_mut().map(|v| &mut v.message_input))
+                .flatten()
+        })
+        .on_input_paste(move |s: &mut AppState, content, _| {
+            if !s.env_can(paste_env.as_deref(), "orchestration:operate") {
+                return false;
+            }
+            if let Some(img) = content.image() {
+                s.attach_pasted_png_to_pr(img.png());
+                return true;
+            }
+            if !content.files().is_empty() {
+                let paths: Vec<std::path::PathBuf> = content.files().to_vec();
+                s.attach_files_to_pr(&paths);
+                return true;
+            }
+            if s.active_pr_view.as_ref().is_some_and(|v| {
+                v.key == paste_key
+                    && s.same_view_env(v.environment_id.as_deref(), paste_env.as_deref())
+            }) && let Some(view) = s.active_pr_view.as_mut()
+            {
+                return crate::composer_md::try_paste_html_fallback(
+                    &mut view.message_input,
+                    content.text(),
+                    content.html(),
+                );
+            }
+            false
+        })
+        .on_key_preview(move |s: &mut AppState, ev, tx| {
+            let no_preedit = s
+                .active_pr_view
+                .as_ref()
+                .is_none_or(|v| v.message_input.preedit().is_none());
+            if ev.key == Key::Escape && no_preedit {
+                if s.is_pr_composer_model_picker_open() {
+                    s.close_model_picker(tx);
+                    return true;
+                }
+                if s.speech_listening && s.dictating_pr() {
+                    s.stop_dictation();
+                    return true;
+                }
+                if s.is_master_page_active() && s.master_top_sheet_pr().is_some() {
+                    return crate::app::handle_key(s, ev, tx);
+                }
+            }
+            if ev.is_command('[') && !ev.mods.shift && !ev.mods.alt {
+                s.navigate_back_in_window(tx);
+                return true;
+            }
+            if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
+                s.navigate_forward_in_window(tx);
+                return true;
+            }
+            if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
+                if !tx.key_repeat() {
+                    s.toggle_pr_composer_model_picker();
+                    s.apply_pending_layout_effects(tx);
+                }
+                return true;
+            }
+            if ev.mods.shift && !ev.mods.alt && ev.is_command('a') {
+                if !tx.key_repeat() {
+                    s.toggle_pr_composer_interaction_mode();
+                }
+                return true;
+            }
+            if cfg!(target_os = "macos")
+                && ev.mods.shift
+                && !ev.mods.alt
+                && ev.is_command('d')
+            {
+                if !tx.key_repeat() && s.env_can(preview_env.as_deref(), "orchestration:operate") {
+                    s.toggle_pr_composer_speech_dictation();
+                }
+                return true;
+            }
+            if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
+                send_message(
+                    s,
+                    &preview_key,
+                    preview_env.as_deref(),
+                    preview_target.as_deref(),
+                    tx,
+                );
+                return true;
+            }
+            false
+        })
+        .on_key(move |s: &mut AppState, ev, _| {
+            if s.active_pr_view.as_ref().is_some_and(|v| {
+                v.key == md_key && s.same_view_env(v.environment_id.as_deref(), md_env.as_deref())
+            }) && let Some(view) = s.active_pr_view.as_mut()
+            {
+                crate::composer_md::handle_markdown_key(&mut view.message_input, ev)
+            } else {
+                false
+            }
+        })
+        .on_submit(move |s: &mut AppState, tx: &mut Tx| {
+            send_message(
+                s,
+                &submit_key,
+                submit_env.as_deref(),
+                submit_target.as_deref(),
+                tx,
+            );
+        })
+        .build(&input_k);
+    let input = crate::composer_md::apply_composer_textarea_decorations(input, input_strikes)
+        .w_full()
+        .py(4.0)
+        .key(PR_COMPOSER_INPUT_KEY);
+
+    let (send_icon, send_label) = if stop_only {
+        (&ICON_STOP, "Stop generation")
+    } else if !can_operate {
+        (&ICON_SEND, "Read-only session — write access required")
+    } else if is_offline {
+        (&ICON_SEND, "Server is offline")
+    } else if missing_head {
+        (&ICON_SEND, "Waiting for the head branch")
+    } else if has_uploading {
+        (&ICON_SEND, "Waiting for attachments to upload")
+    } else if has_failed {
+        (&ICON_SEND, "Retry or remove failed attachments before sending")
+    } else if creating_new {
+        (&ICON_SEND, "Start thread on PR branch")
+    } else if is_busy {
+        (&ICON_SEND, "Send now to steer the current run")
+    } else {
+        (&ICON_SEND, "Send message")
+    };
+    let send_key = key.clone();
+    let send_env = env.clone();
+    let send_target = target.clone();
+    let stop_env_for_send = env.clone();
+    let stop_tid_for_send = target.clone();
+    let send_btn = round_action_icon_btn(
+        "pr-thread-send",
+        RoundAction::of(can_send, stop_only),
+        send_icon,
+        (send_label, if stop_only { None } else { can_send.then_some("↩") }),
+        !can_send && !stop_only,
+        move |s: &mut AppState, tx: &mut Tx| {
+            if stop_only {
+                if let Some(tid) = stop_tid_for_send.as_deref() {
+                    let eid = stop_env_for_send
+                        .as_deref()
+                        .unwrap_or(&s.environment.environment_id)
+                        .to_owned();
+                    s.stop_thread_from_master(&eid, tid);
+                }
+            } else {
+                send_message(s, &send_key, send_env.as_deref(), send_target.as_deref(), tx);
+            }
+        },
+        k,
+    );
+
+    let attach_btn = icon_tooltip(
+        IconButton::new(&ICON_PAPERCLIP)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Large)
+            .label("Attach files or images")
+            .disabled(!can_operate)
+            .on_press(|_: &mut AppState, tx: &mut Tx| {
+                let options = FileDialogOptions {
+                    title: "Attach images or files".into(),
+                    ..Default::default()
+                };
+                tx.open_files(options, |s: &mut AppState, result, tx| match result {
+                    Ok(Some(paths)) if !paths.is_empty() => {
+                        s.attach_files_to_pr(&paths);
+                        if let Some(view) = s.active_pr_view.as_mut() {
+                            view.message_input.focused = true;
+                        }
+                        tx.focus(PR_COMPOSER_INPUT_KEY, false);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        s.error_banner = Some(format!("Could not open file picker: {err}"));
+                    }
+                });
+            })
+            .build(k),
+        "pr-thread-attach",
+        "Attach files or images",
+        None,
+        Placement::Top,
+    );
+
+    let card_w = (w - 2.0 * pad).max(200.0);
+    let scale = k.ty.ui.size / 13.0;
+    let dictating_here = cfg!(target_os = "macos") && s.speech_listening && s.dictating_pr();
+    let min_inline_width = 28.0
+        + 2.0 * ICON_TOOL
+        + 2.0
+        + PLAN_ROOM * scale
+        + if dictating_here { 90.0 } else { 0.0 }
+        + model_button_room_for_target(s, Some(PR_COMPOSER_MODEL_TARGET), Some(&synthetic), k)
+        + if show_run_controls { ROUND_ACTION + 6.0 } else { 0.0 }
+        + ROUND_ACTION
+        + 6.0;
+    let split_tools = card_w < min_inline_width;
+    let compact_model = !split_tools && card_w < min_inline_width + 50.0;
+
+    let mut tools = row()
+        .key("pr-thread-tools")
+        .gap(4.0)
+        .center_y()
+        .child(attach_btn);
+    if dictating_here {
+        tools = tools.child(voice_listening_pill(
+            "pr-thread-mic",
+            s.speech_level,
+            card_w >= 460.0,
+            k,
+        ));
+    } else if cfg!(target_os = "macos") {
+        tools = tools.child(icon_tooltip(
+            IconButton::new(&ICON_MIC)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Large)
+                .label("Dictate with macOS Speech")
+                .disabled(!can_operate)
+                .on_press(|s: &mut AppState| s.toggle_pr_composer_speech_dictation())
+                .build(k),
+            "pr-thread-mic",
+            "Voice dictation (macOS Speech)",
+            Some("⇧⌘D"),
+            Placement::Top,
+        ));
+    }
+    tools = tools.child(plan_button(Some(PR_COMPOSER_MODEL_TARGET), plan_mode, k));
+
+    let model_trigger = model_button(s, Some(PR_COMPOSER_MODEL_TARGET), compact_model, k);
+    let mut actions = row().key("pr-thread-actions").gap(6.0).center_y();
+    if split_tools {
+        actions = actions.w_full().child(model_trigger).child(el().grow(1.0));
+    } else {
+        actions = actions
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(el().grow(1.0))
+            .child(model_trigger);
+    }
+    if show_run_controls && let Some(stop_tid) = target.clone() {
+        let stop_env = env.clone();
+        actions = actions.child(round_action_icon_btn(
+            "pr-thread-stop",
+            RoundAction::Stop,
+            &ICON_STOP,
+            ("Stop generation", None),
+            false,
+            move |s: &mut AppState| {
+                let eid = stop_env
+                    .as_deref()
+                    .unwrap_or(&s.environment.environment_id)
+                    .to_owned();
+                s.stop_thread_from_master(&eid, &stop_tid);
+            },
+            k,
+        ));
+    }
+    actions = actions.child(send_btn);
+
+    let toolbar = if split_tools {
+        col().w_full().gap(6.0).child(tools.w_full()).child(actions)
+    } else {
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(tools)
+            .child(actions)
+    };
+
+    let two_composers = host == PrDetailHost::RightPanel
+        && s.active_tab == WorkspaceTab::Chat
+        && s.is_chat_composer_mounted();
+    let has_keyboard = view.message_input.focused
+        && s.active_modal == ActiveModal::None
+        && !s.is_master_new_work_popup_visible();
+    let drop_env = env.clone();
+    let mut card = typing_card("pr-thread-card", Rim::of(has_keyboard, two_composers), k)
+        .on_drop_hover(|s: &mut AppState, hovered, _| {
+            if let Some(view) = s.active_pr_view.as_mut() {
+                view.message_drop_hover = hovered;
+            }
+        })
+        .on_drop_files(move |s: &mut AppState, paths, tx| {
+            if s.env_can(drop_env.as_deref(), "orchestration:operate") {
+                s.attach_files_to_pr(paths);
+                if let Some(view) = s.active_pr_view.as_mut() {
+                    view.message_input.focused = true;
+                }
+                tx.focus(PR_COMPOSER_INPUT_KEY, false);
+            } else if let Some(view) = s.active_pr_view.as_mut() {
+                view.message_drop_hover = false;
+            }
+        });
+    if view.message_drop_hover {
+        card = card
+            .fill(c.layer_02)
+            .border(1.5, c.bg_accent)
+            .child(drop_hint("pr-thread-drop-hint", k));
+    }
+    if !view.message_attachments.is_empty() {
+        let mut att_strip = row()
+            .key("pr-thread-attachments")
+            .w_full()
+            .gap(6.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .scroll_edge_fade(SCROLL_FADE);
+        for att in &view.message_attachments {
+            att_strip = att_strip.child(render_attachment_chip(
+                att,
+                can_operate,
+                Some(PR_COMPOSER_ATTACHMENT_TARGET),
+                k,
+            ));
+        }
+        att_strip = att_strip.child(el().grow(1.0));
+        card = card.child(att_strip);
+    }
+    card = card.child(input).child(toolbar);
+
     col()
         .key("pr-thread-bar")
         .w_full()
         .shrink_by(0.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak)
         .px(pad)
-        .py(10.0)
-        .gap(6.0)
+        .pt(10.0)
+        .pb(12.0)
+        .gap(7.0)
         .child(header)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .px(10.0)
-                        .py(7.0)
-                        .radius(k.radius.md)
-                        .fill(c.bg_base)
-                        .border(
-                            1.0,
-                            if view.message_input.focused {
-                                c.border_focus
-                            } else {
-                                c.border_base
-                            },
-                        )
-                        .child(
-                            TextArea::new(&view.message_input)
-                                .plain()
-                                .width(None)
-                                .label(if creating_new {
-                                    "Start a new PR thread"
-                                } else {
-                                    "Message the PR thread"
-                                })
-                                .placeholder(if creating_new {
-                                    "Start a new thread…"
-                                } else {
-                                    "Message the thread…"
-                                })
-                                .auto_grow(1, 4)
-                                .return_inserts_newline(true)
-                                .on_edit_opt(move |s: &mut AppState| {
-                                    let matches = s.active_pr_view.as_ref().is_some_and(|v| {
-                                        v.key == input_key
-                                            && s.same_view_env(
-                                                v.environment_id.as_deref(),
-                                                input_env.as_deref(),
-                                            )
-                                    });
-                                    matches
-                                        .then(|| {
-                                            s.active_pr_view.as_mut().map(|v| &mut v.message_input)
-                                        })
-                                        .flatten()
-                                })
-                                .build(k)
-                                .grow(1.0)
-                                .key("pr-thread-input"),
-                        ),
-                )
-                .child(
-                    small_button("pr-thread-send", "Send", ButtonVariant::Contrast)
-                        .disabled(disabled)
-                        .on_press(move |s: &mut AppState| {
-                            send_message(s, &key, env.as_deref(), target.as_deref());
-                        })
-                        .build(k),
-                ),
-        )
+        .child(card)
+}
+
+/// 3-pane Model + Reasoning Effort + Speed + Permissions popover anchored to the PR composer card.
+pub fn mount_pr_model_popover(
+    s: &AppState,
+    win_size: (f32, f32),
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    if !s.is_active_pr_on_screen()
+        || !s.is_pr_composer_model_picker_open()
+        || s.active_modal != ActiveModal::None
+        || s.is_master_new_work_popup_visible()
+    {
+        return;
+    }
+    let pop_w = (win_size.0 - 32.0).clamp(260.0, 640.0);
+    let picker = pr_composer_model_picker_popover(s, pop_w < 580.0, k);
+    layer.push(
+        col()
+            .key("pr-thread-model-popover")
+            .w(pop_w)
+            .min_h(0.0)
+            .items_end()
+            .child(picker.shrink().min_h(0.0))
+            .anchored_fit("pr-thread-card", rune::Side::Top, rune::Align::End, 6.0)
+            .anchored_round(),
+    );
 }
 
 fn merge_buttons(
@@ -4081,7 +4509,7 @@ pub(crate) fn pr_detail_view(
         )
         .child(h_hairline(k))
         .child(body)
-        .child(thread_bar(s, view, &pr, thread, pad, k))
+        .child(thread_bar(s, view, &pr, thread, host, (w, pad), k))
 }
 
 #[cfg(test)]

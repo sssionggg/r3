@@ -769,8 +769,10 @@ fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .or_else(|| tip.anchor_key.strip_prefix("side-chat-delete/"))
         && s.active_right_panel_side_chat_id() != Some(tid)
         && !(tip.anchor_key.starts_with("side-chat-model-trigger/")
-            && s.is_master_surface_visible()
-            && s.is_master_thread(tid))
+            && ((s.is_master_surface_visible() && s.is_master_thread(tid))
+                || (tid == crate::app::MASTER_NEW_WORK_MODEL_TARGET
+                    && s.is_master_new_work_popup_visible())
+                || (tid == crate::app::PR_COMPOSER_MODEL_TARGET && s.is_active_pr_on_screen())))
     {
         return;
     }
@@ -1507,6 +1509,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .build(&k, &mut layer);
     }
     pr_detail_view::mount_merge_menu(s, &solid, &mut layer);
+    pr_detail_view::mount_pr_model_popover(s, (win_w, win_h), &solid, &mut layer);
     dialogs::mount_dialogs(s, &solid, (win_w, win_h), &mut layer);
     usage_view::recaps::mount(s, &k, &mut layer);
     annotate::mount_annotate_modal(s, (win_w, win_h), &k, &mut layer);
@@ -1596,6 +1599,44 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 }
                 s.master_feed.new_work.input.focused = true;
                 tx.focus(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+            }
+            return;
+        }
+        if !s.is_chat_composer_on_screen() && s.is_active_pr_on_screen() {
+            let env = s
+                .active_pr_view
+                .as_ref()
+                .and_then(|v| v.environment_id.as_deref());
+            if !s.env_can(env, "orchestration:operate") {
+                return;
+            }
+            if let Some(img) = content.image() {
+                s.attach_pasted_png_to_pr(img.png());
+                if let Some(view) = s.active_pr_view.as_mut() {
+                    view.message_input.focused = true;
+                }
+                tx.focus(crate::app::PR_COMPOSER_INPUT_KEY, false);
+            } else if !content.files().is_empty() {
+                let paths: Vec<std::path::PathBuf> = content.files().to_vec();
+                s.attach_files_to_pr(&paths);
+                if let Some(view) = s.active_pr_view.as_mut() {
+                    view.message_input.focused = true;
+                }
+                tx.focus(crate::app::PR_COMPOSER_INPUT_KEY, false);
+            } else if !s.is_any_text_input_focused()
+                && (!content.text().is_empty()
+                    || content.html().is_some_and(|h| !h.is_empty()))
+                && let Some(view) = s.active_pr_view.as_mut()
+            {
+                if !crate::composer_md::try_paste_html_fallback(
+                    &mut view.message_input,
+                    content.text(),
+                    content.html(),
+                ) {
+                    view.message_input.paste(content.text());
+                }
+                view.message_input.focused = true;
+                tx.focus(crate::app::PR_COMPOSER_INPUT_KEY, false);
             }
             return;
         }

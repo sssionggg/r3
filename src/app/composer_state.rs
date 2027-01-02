@@ -147,6 +147,10 @@ impl AppState {
         self.toggle_speech_dictation_for(Some(SpeechDestination::MasterNewWork));
     }
 
+    pub fn toggle_pr_composer_speech_dictation(&mut self) {
+        self.toggle_speech_dictation_for(Some(SpeechDestination::PrComposer));
+    }
+
     fn toggle_speech_dictation_for(&mut self, forced: Option<SpeechDestination>) {
         if self.speech_listening {
             let switching_target = forced.is_some_and(|want| {
@@ -191,6 +195,14 @@ impl AppState {
                 SpeechDestination::MasterNewWork
             } else if self.is_master_surface_visible() && self.master.input.focused {
                 SpeechDestination::MasterComposer
+            } else if self.is_active_pr_on_screen()
+                && (self
+                    .active_pr_view
+                    .as_ref()
+                    .is_some_and(|v| v.message_input.focused)
+                    || !self.is_chat_composer_on_screen())
+            {
+                SpeechDestination::PrComposer
             } else {
                 SpeechDestination::MainComposer
             }
@@ -199,6 +211,10 @@ impl AppState {
             self.master.input.focused = true;
         } else if destination == SpeechDestination::MasterNewWork {
             self.master_feed.new_work.input.focused = true;
+        } else if destination == SpeechDestination::PrComposer
+            && let Some(view) = self.active_pr_view.as_mut()
+        {
+            view.message_input.focused = true;
         }
         self.dictation = Some(DictationSession {
             id,
@@ -219,6 +235,12 @@ impl AppState {
         self.dictation
             .as_ref()
             .is_some_and(|s| s.destination == SpeechDestination::MasterNewWork)
+    }
+
+    pub fn dictating_pr(&self) -> bool {
+        self.dictation
+            .as_ref()
+            .is_some_and(|s| s.destination == SpeechDestination::PrComposer)
     }
 
     /// Sending, saving or abandoning the destination invalidates even a pending final result.
@@ -245,7 +267,9 @@ impl AppState {
         let destination = session.destination;
         if !matches!(
             destination,
-            SpeechDestination::MasterComposer | SpeechDestination::MasterNewWork
+            SpeechDestination::MasterComposer
+                | SpeechDestination::MasterNewWork
+                | SpeechDestination::PrComposer
         ) && session.thread != self.selected_thread
         {
             return;
@@ -262,6 +286,12 @@ impl AppState {
             }
             SpeechDestination::MasterComposer => &self.master.input.text,
             SpeechDestination::MasterNewWork => &self.master_feed.new_work.input.text,
+            SpeechDestination::PrComposer => {
+                let Some(view) = self.active_pr_view.as_ref() else {
+                    return;
+                };
+                &view.message_input.text
+            }
             SpeechDestination::MainComposer => &self.composer.text,
         };
         let (start, tail) = self.speech_written_at;
@@ -283,6 +313,12 @@ impl AppState {
             SpeechDestination::CitationEditor => &mut self.citation_comment_input,
             SpeechDestination::MasterComposer => &mut self.master.input,
             SpeechDestination::MasterNewWork => &mut self.master_feed.new_work.input,
+            SpeechDestination::PrComposer => {
+                let Some(view) = self.active_pr_view.as_mut() else {
+                    return;
+                };
+                &mut view.message_input
+            }
             SpeechDestination::MainComposer => &mut self.composer,
         };
         self.speech_written_at = write_speech_into_edit(edit, place, &spoken);
@@ -327,6 +363,8 @@ impl AppState {
             .composer_attachments
             .iter()
             .chain(self.master.attachments.iter())
+            .chain(self.master_feed.new_work.attachments.iter())
+            .chain(self.active_pr_view.iter().flat_map(|v| &v.message_attachments))
             .find(|a| a.local_id == local_id && a.is_image()
                 && a.status != ComposerAttachmentStatus::Uploading)
         else {
@@ -416,6 +454,10 @@ impl AppState {
         for att in self
             .composer_attachments
             .iter()
+            .chain(self.master.attachments.iter())
+            .chain(self.master_feed.new_work.attachments.iter())
+            .chain(self.active_pr_view.iter().flat_map(|v| &v.message_attachments))
+            .chain(self.cached_pr_views.values().flat_map(|v| &v.message_attachments))
             .chain(self.composer_aside.iter().flat_map(|c| &c.attachments))
             .chain(self.composer_drafts.values().flat_map(|c| &c.attachments))
             .chain(self.returned_messages.values().flat_map(|c| &c.attachments))
@@ -526,10 +568,16 @@ impl AppState {
     }
 
     pub fn open_image_lightbox(&mut self, cache_key: &str, title: &str) -> bool {
-        let attachment = self.composer_attachments.iter().find(|a| {
-            a.local_id == cache_key
-                || matches!(&a.status, ComposerAttachmentStatus::Ready(id) if id == cache_key)
-        });
+        let attachment = self
+            .composer_attachments
+            .iter()
+            .chain(self.master.attachments.iter())
+            .chain(self.master_feed.new_work.attachments.iter())
+            .chain(self.active_pr_view.iter().flat_map(|v| &v.message_attachments))
+            .find(|a| {
+                a.local_id == cache_key
+                    || matches!(&a.status, ComposerAttachmentStatus::Ready(id) if id == cache_key)
+            });
         let hi_res = self
             .attachment_raw_bytes
             .get(cache_key)
@@ -651,11 +699,23 @@ impl AppState {
             }
         };
         let old_local_id = sess.local_id.clone();
-        let Some(att) = self
+        let owner_env = self.master_feed.attachment_envs.get(&old_local_id).cloned();
+        let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
+        let remote_target = owner_env.as_deref().filter(|env| *env != focused_env).map(str::to_owned);
+        let Some((att_name, old_server_id)) = self
             .composer_attachments
-            .iter_mut()
-            .chain(self.master.attachments.iter_mut())
+            .iter()
+            .chain(self.master.attachments.iter())
+            .chain(self.master_feed.new_work.attachments.iter())
+            .chain(self.active_pr_view.iter().flat_map(|v| &v.message_attachments))
             .find(|a| a.local_id == old_local_id)
+            .map(|att| {
+                let old_server_id = match &att.status {
+                    ComposerAttachmentStatus::Ready(id) => Some(id.clone()),
+                    _ => None,
+                };
+                (att.name.clone(), old_server_id)
+            })
         else {
             self.set_error_banner("The original attachment is no longer in the composer.");
             return false;
@@ -663,41 +723,69 @@ impl AppState {
         // local_id is the upload correlation token echoed by the worker. Rotate it for
         // each replacement so a delayed completion cannot update this image or its cache.
         let local_id = format!("annotated-{}", Uuid::new_v4());
-        let old_server_id = match &att.status {
-            ComposerAttachmentStatus::Ready(id) => Some(id.clone()),
-            _ => None,
+        let (connected, socket_live) = if let Some(ref rem) = remote_target {
+            let live = self.can_operate_in_env(rem) && self.bridge_for_env(rem).is_some();
+            (live, live)
+        } else {
+            let conn = self.connection.is_live() && self.bridge.is_some();
+            (conn, conn && !self.connection.is_offline_or_reconnecting())
         };
-        let connected = self.connection.is_live() && self.bridge.is_some();
-        let socket_live = connected && !self.connection.is_offline_or_reconnecting();
-        if socket_live && let Some(bridge) = self.bridge.as_ref() {
-            if !bridge.try_send(ClientCommand::UploadAttachment {
+        if socket_live {
+            let upload = ClientCommand::UploadAttachment {
                 local_id: local_id.clone(),
                 kind: "image".to_owned(),
-                name: att.name.clone(),
+                name: att_name,
                 mime_type: "image/png".to_owned(),
                 bytes: Arc::clone(&baked),
-            }) {
-                self.set_error_banner("Could not upload the annotation. Reconnect and try again.");
-                return false;
-            }
-            if let Some(old_server_id) = old_server_id.as_ref() {
-                bridge.send(ClientCommand::DeletePendingAttachment(old_server_id.clone()));
+            };
+            if let Some(ref rem) = remote_target {
+                if !self.send_to_env(rem, upload) {
+                    self.set_error_banner("Could not upload the annotation. Reconnect and try again.");
+                    return false;
+                }
+                if let Some(old_server_id) = old_server_id.as_ref() {
+                    let _ = self.send_to_env(
+                        rem,
+                        ClientCommand::DeletePendingAttachment(old_server_id.clone()),
+                    );
+                }
+            } else if let Some(bridge) = self.bridge.as_ref() {
+                if !bridge.try_send(upload) {
+                    self.set_error_banner("Could not upload the annotation. Reconnect and try again.");
+                    return false;
+                }
+                if let Some(old_server_id) = old_server_id.as_ref() {
+                    bridge.send(ClientCommand::DeletePendingAttachment(old_server_id.clone()));
+                }
             }
         }
         let preview = self.image_cache.load_scaled(Arc::clone(&baked), 96.0, 2.0);
         self.annotating_image = None;
-        att.local_id = local_id.clone();
-        att.size_bytes = baked.len() as u64;
-        att.mime_type = "image/png".to_owned();
-        att.preview = Some(preview.clone());
-        att.raw_bytes = Some(Arc::clone(&baked));
-        att.status = if socket_live {
-            ComposerAttachmentStatus::Uploading
-        } else if connected {
-            ComposerAttachmentStatus::Waiting
-        } else {
-            ComposerAttachmentStatus::Ready(local_id.clone())
-        };
+        if let Some(env) = owner_env {
+            self.master_feed.attachment_envs.remove(&old_local_id);
+            self.master_feed.attachment_envs.insert(local_id.clone(), env);
+        }
+        if let Some(att) = self
+            .composer_attachments
+            .iter_mut()
+            .chain(self.master.attachments.iter_mut())
+            .chain(self.master_feed.new_work.attachments.iter_mut())
+            .chain(self.active_pr_view.iter_mut().flat_map(|v| &mut v.message_attachments))
+            .find(|a| a.local_id == old_local_id)
+        {
+            att.local_id = local_id.clone();
+            att.size_bytes = baked.len() as u64;
+            att.mime_type = "image/png".to_owned();
+            att.preview = Some(preview.clone());
+            att.raw_bytes = Some(Arc::clone(&baked));
+            att.status = if socket_live {
+                ComposerAttachmentStatus::Uploading
+            } else if connected {
+                ComposerAttachmentStatus::Waiting
+            } else {
+                ComposerAttachmentStatus::Ready(local_id.clone())
+            };
+        }
         self.evict_attachment_cache_key(&old_local_id);
         self.hide_attachment_tooltips(&old_local_id);
         if let Some(old_server_id) = old_server_id.as_deref() {
@@ -2263,6 +2351,44 @@ impl AppState {
         self.attach_png_to(Some(super::MASTER_NEW_WORK_ATTACHMENT_TARGET), png_bytes);
     }
 
+    pub fn attach_files_to_pr(&mut self, paths: &[PathBuf]) {
+        if let Some(view) = self.active_pr_view.as_mut() {
+            view.message_drop_hover = false;
+        }
+        self.attach_paths_to(Some(super::PR_COMPOSER_ATTACHMENT_TARGET), paths);
+    }
+
+    pub fn attach_pasted_png_to_pr(&mut self, png_bytes: &[u8]) {
+        self.attach_png_to(Some(super::PR_COMPOSER_ATTACHMENT_TARGET), png_bytes);
+    }
+
+    pub fn has_uploading_pr_attachments(&self) -> bool {
+        self.active_pr_view.as_ref().is_some_and(|v| {
+            v.message_attachments.iter().any(|a| {
+                matches!(
+                    a.status,
+                    ComposerAttachmentStatus::Uploading | ComposerAttachmentStatus::Waiting
+                )
+            })
+        })
+    }
+
+    pub fn has_failed_pr_attachments(&self) -> bool {
+        self.active_pr_view.as_ref().is_some_and(|v| {
+            v.message_attachments
+                .iter()
+                .any(|a| matches!(a.status, ComposerAttachmentStatus::Failed(_)))
+        })
+    }
+
+    pub fn has_ready_pr_attachments(&self) -> bool {
+        self.active_pr_view.as_ref().is_some_and(|v| {
+            v.message_attachments
+                .iter()
+                .any(|a| matches!(a.status, ComposerAttachmentStatus::Ready(_)))
+        })
+    }
+
     pub fn attach_files_from_paths(&mut self, paths: &[PathBuf]) {
         self.composer_drop_hover = false;
         self.attach_paths_to(None, paths);
@@ -2348,7 +2474,14 @@ impl AppState {
 
         let is_master = popout == Some(super::MASTER_ATTACHMENT_TARGET);
         let is_new_work = popout == Some(super::MASTER_NEW_WORK_ATTACHMENT_TARGET);
-        let target_env = if is_new_work {
+        let is_pr = popout == Some(super::PR_COMPOSER_ATTACHMENT_TARGET);
+        if is_pr && self.active_pr_view.is_none() {
+            self.evict_attachment_cache_key(&local_id);
+            return;
+        }
+        let target_env = if is_pr {
+            Some(self.active_pr_composer_env_id())
+        } else if is_new_work {
             Some(self.master_new_work_env_id())
         } else if is_master {
             Some(self.master_active_target_env())
@@ -2411,6 +2544,13 @@ impl AppState {
             Some(id) if id == super::MASTER_NEW_WORK_ATTACHMENT_TARGET => {
                 &mut self.master_feed.new_work.attachments
             }
+            Some(id) if id == super::PR_COMPOSER_ATTACHMENT_TARGET => {
+                let Some(view) = self.active_pr_view.as_mut() else {
+                    self.evict_attachment_cache_key(&local_id);
+                    return;
+                };
+                &mut view.message_attachments
+            }
             Some(id) => self.popout_attachments_mut(id),
             None => &mut self.composer_attachments,
         };
@@ -2427,7 +2567,11 @@ impl AppState {
         if let Some(cmd) = upload {
             if let Some(rem) = remote_target {
                 if !self.send_to_env(rem, cmd) {
-                    if is_new_work {
+                    if is_pr {
+                        if let Some(view) = self.active_pr_view.as_mut() {
+                            view.message_attachments.retain(|a| a.local_id != local_id);
+                        }
+                    } else if is_new_work {
                         self.master_feed
                             .new_work
                             .attachments
@@ -2489,6 +2633,8 @@ impl AppState {
             .attachments
             .iter()
             .chain(self.master_feed.new_work.attachments.iter())
+            .chain(self.active_pr_view.iter().flat_map(|v| &v.message_attachments))
+            .chain(self.cached_pr_views.values().flat_map(|v| &v.message_attachments))
             .any(|a| a.local_id == local_id);
         let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
         let owner_env = self.master_feed.attachment_envs.get(local_id).cloned();
@@ -2568,12 +2714,22 @@ impl AppState {
     pub fn remove_attachment_from(&mut self, popout: Option<&str>, local_id: &str) {
         let is_master_scoped = matches!(
             popout,
-            Some(super::MASTER_ATTACHMENT_TARGET | super::MASTER_NEW_WORK_ATTACHMENT_TARGET)
+            Some(
+                super::MASTER_ATTACHMENT_TARGET
+                    | super::MASTER_NEW_WORK_ATTACHMENT_TARGET
+                    | super::PR_COMPOSER_ATTACHMENT_TARGET
+            )
         );
         let attachments = match popout {
             Some(id) if id == super::MASTER_ATTACHMENT_TARGET => &mut self.master.attachments,
             Some(id) if id == super::MASTER_NEW_WORK_ATTACHMENT_TARGET => {
                 &mut self.master_feed.new_work.attachments
+            }
+            Some(id) if id == super::PR_COMPOSER_ATTACHMENT_TARGET => {
+                let Some(view) = self.active_pr_view.as_mut() else {
+                    return;
+                };
+                &mut view.message_attachments
             }
             Some(id) => self.popout_attachments_mut(id),
             None => &mut self.composer_attachments,
@@ -3525,6 +3681,11 @@ impl AppState {
             if let Some(tid) = side_thread_id {
                 if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
                     self.request_focus_master_new_work_input();
+                } else if tid == super::PR_COMPOSER_MODEL_TARGET {
+                    if let Some(view) = self.active_pr_view.as_mut() {
+                        view.message_input.focused = true;
+                    }
+                    self.pending_focus_key = Some(super::PR_COMPOSER_INPUT_KEY.to_owned());
                 } else if self.is_master_model_picker_target(tid) {
                     if self.is_master_surface_visible() {
                         self.master.input.focused = true;
@@ -3574,6 +3735,11 @@ impl AppState {
             if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
                 self.master_feed.new_work.input.focused = true;
                 self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
+            } else if tid == super::PR_COMPOSER_MODEL_TARGET {
+                if let Some(view) = self.active_pr_view.as_mut() {
+                    view.message_input.focused = true;
+                }
+                self.pending_focus_key = Some(super::PR_COMPOSER_INPUT_KEY.to_owned());
             } else if self.is_master_model_picker_target(&tid) {
                 self.master.input.focused = true;
                 if self.is_master_surface_visible() {
@@ -3595,6 +3761,9 @@ impl AppState {
         let active_prov = match thread_id {
             Some(tid) if tid == super::MASTER_NEW_WORK_MODEL_TARGET => {
                 Some(self.master_new_work_model_selection().provider_label().to_owned())
+            }
+            Some(tid) if tid == super::PR_COMPOSER_MODEL_TARGET => {
+                Some(self.pr_composer_model_selection().provider_label().to_owned())
             }
             Some(tid) if tid == super::MASTER_MODEL_TARGET => {
                 Some(self.master_model_selection().provider_label().to_owned())
@@ -3701,6 +3870,10 @@ impl AppState {
             let env = self.master_new_work_env_id();
             return self.model_option_descriptors_for_selection_in_env(&env, &active.model_selection);
         }
+        if target_tid == Some(super::PR_COMPOSER_MODEL_TARGET) {
+            let env = self.active_pr_composer_env_id();
+            return self.model_option_descriptors_for_selection_in_env(&env, &active.model_selection);
+        }
         self.model_option_descriptors_for_selection(&active.model_selection)
     }
 
@@ -3740,6 +3913,10 @@ impl AppState {
             self.master_feed.bump();
             return;
         }
+        if tid == super::PR_COMPOSER_MODEL_TARGET {
+            self.set_pr_composer_model_option_str(option_id, value);
+            return;
+        }
         if tid == super::MASTER_MODEL_TARGET {
             let mut sel = self.master_model_selection();
             sel.set_option_value(option_id, serde_json::Value::String(value));
@@ -3773,6 +3950,10 @@ impl AppState {
                 d.model_selection = Some(sel);
             }
             self.master_feed.bump();
+            return;
+        }
+        if tid == super::PR_COMPOSER_MODEL_TARGET {
+            self.toggle_pr_composer_model_option_bool(option_id, default_val);
             return;
         }
         if tid == super::MASTER_MODEL_TARGET {
@@ -3814,6 +3995,10 @@ impl AppState {
             }
             self.ensure_master_new_work_workspace_snapshot(false);
             self.master_feed.bump();
+            return;
+        }
+        if tid == super::PR_COMPOSER_MODEL_TARGET {
+            self.set_pr_composer_model(selection);
             return;
         }
         if tid == super::MASTER_MODEL_TARGET {
@@ -3863,6 +4048,10 @@ impl AppState {
             self.master_feed.bump();
             return;
         }
+        if tid == super::PR_COMPOSER_MODEL_TARGET {
+            self.set_pr_composer_runtime_mode(next);
+            return;
+        }
         if tid == super::MASTER_MODEL_TARGET {
             self.master.pending_runtime_mode = Some(next);
             return;
@@ -3892,6 +4081,10 @@ impl AppState {
                 d.interaction_mode = Some(next);
             }
             self.master_feed.bump();
+            return;
+        }
+        if tid == super::PR_COMPOSER_MODEL_TARGET {
+            self.set_pr_composer_interaction_mode(next);
             return;
         }
         if tid == super::MASTER_MODEL_TARGET {
@@ -3926,6 +4119,15 @@ impl AppState {
             self.set_thread_interaction_mode(tid, next);
             return;
         }
+        if tid == super::PR_COMPOSER_MODEL_TARGET {
+            let next = if self.pr_composer_interaction_mode() == "plan" {
+                "default"
+            } else {
+                "plan"
+            };
+            self.set_thread_interaction_mode(tid, next);
+            return;
+        }
         if tid == super::MASTER_MODEL_TARGET {
             let next = if self.master.pending_interaction_mode == "plan" {
                 "default"
@@ -3949,6 +4151,326 @@ impl AppState {
     pub fn toggle_interaction_mode(&mut self) {
         if let Some(tid) = self.selected_thread.clone() {
             self.toggle_thread_interaction_mode(&tid);
+        }
+    }
+
+    pub fn active_pr_composer_env_id(&self) -> String {
+        let raw = self
+            .active_pr_view
+            .as_ref()
+            .and_then(|v| v.environment_id.as_deref())
+            .filter(|e| !e.is_empty())
+            .unwrap_or(&self.environment.environment_id);
+        super::master_feed::norm_env_id(raw)
+    }
+
+    fn pr_composer_route(&self) -> Option<(String, bool, Option<String>)> {
+        let view = self.active_pr_view.as_ref()?;
+        let env = self.active_pr_composer_env_id();
+        let is_focused = self.is_focused_env(view.environment_id.as_deref());
+        let existing = (!view.message_new_thread)
+            .then(|| {
+                let pr = crate::ui::pr_detail_view::view_entry(self, view);
+                crate::ui::pr_detail_view::message_thread(self, view, &pr).map(|t| t.id.clone())
+            })
+            .flatten();
+        Some((env, is_focused, existing))
+    }
+
+    pub(crate) fn active_pr_message_target_thread(&self) -> Option<ThreadShell> {
+        let view = self.active_pr_view.as_ref()?;
+        if view.message_new_thread {
+            return None;
+        }
+        let pr = crate::ui::pr_detail_view::view_entry(self, view);
+        crate::ui::pr_detail_view::message_thread(self, view, &pr).cloned()
+    }
+
+    pub fn pr_composer_model_selection(&self) -> ModelSelection {
+        if let Some(thr) = self.active_pr_message_target_thread()
+            && !thr.model_selection.model.trim().is_empty()
+        {
+            return (*thr.model_selection).clone();
+        }
+        if let Some(sel) = self
+            .active_pr_view
+            .as_ref()
+            .and_then(|v| v.message_model.as_ref())
+            .filter(|m| !m.model.trim().is_empty())
+        {
+            return sel.clone();
+        }
+        let env = self.active_pr_composer_env_id();
+        let proj = self.active_pr_view.as_ref().and_then(|view| {
+            let pr = crate::ui::pr_detail_view::view_entry(self, view);
+            let (pid, _, tracked) = self.resolved_pr_project_in_env(&env, &pr);
+            tracked.then(|| {
+                self.projects_for_env(view.environment_id.as_deref())
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .cloned()
+            })?
+        });
+        self.preferred_new_thread_model_in_env(&env, proj.as_ref())
+    }
+
+    pub fn pr_composer_interaction_mode(&self) -> String {
+        if let Some(thr) = self.active_pr_message_target_thread() {
+            return thr.interaction_mode;
+        }
+        self.active_pr_view
+            .as_ref()
+            .and_then(|v| v.message_interaction_mode.as_deref())
+            .filter(|m| !m.is_empty())
+            .unwrap_or("default")
+            .to_owned()
+    }
+
+    pub fn pr_composer_runtime_mode(&self) -> String {
+        if let Some(thr) = self.active_pr_message_target_thread() {
+            return thr.runtime_mode;
+        }
+        self.active_pr_view
+            .as_ref()
+            .and_then(|v| v.message_runtime_mode.as_deref())
+            .filter(|m| !m.is_empty())
+            .unwrap_or(self.new_thread_runtime_mode.as_str())
+            .to_owned()
+    }
+
+    pub fn pr_composer_synthetic_shell(&self) -> ThreadShell {
+        ThreadShell {
+            id: super::PR_COMPOSER_MODEL_TARGET.to_owned(),
+            title: "Pull request".to_owned(),
+            model_selection: Box::new(self.pr_composer_model_selection()),
+            runtime_mode: self.pr_composer_runtime_mode(),
+            interaction_mode: self.pr_composer_interaction_mode(),
+            ..ThreadShell::default()
+        }
+    }
+
+    pub fn is_pr_composer_model_picker_open(&self) -> bool {
+        self.side_chat_model_picker_thread.as_deref() == Some(super::PR_COMPOSER_MODEL_TARGET)
+    }
+
+    pub fn toggle_pr_composer_model_picker(&mut self) {
+        self.toggle_side_chat_model_picker(super::PR_COMPOSER_MODEL_TARGET);
+    }
+
+    pub fn toggle_pr_composer_interaction_mode(&mut self) {
+        self.toggle_thread_interaction_mode(super::PR_COMPOSER_MODEL_TARGET);
+    }
+
+    fn set_pr_composer_model(&mut self, selection: ModelSelection) {
+        let Some((env, is_focused, existing)) = self.pr_composer_route() else {
+            return;
+        };
+        if !self.env_can(if is_focused { None } else { Some(env.as_str()) }, "orchestration:operate")
+        {
+            return;
+        }
+        if let Some(existing_tid) = existing {
+            if is_focused {
+                self.set_thread_model(&existing_tid, selection);
+                return;
+            }
+            let current = self.thread_in_env(&env, &existing_tid).cloned();
+            if current.as_ref().is_some_and(|thr| {
+                thr.is_busy()
+                    && !thr.model_selection.provider_label().is_empty()
+                    && thr.model_selection.provider_label() != selection.provider_label()
+            }) {
+                self.set_error_banner(
+                    "Wait for the current turn to finish before switching providers.",
+                );
+                return;
+            }
+            let resolved = self.resolve_sticky_model_selection(
+                selection,
+                current.as_ref().map(|t| t.model_selection.as_ref()),
+            );
+            self.remember_model_selection(&resolved);
+            if let Some(other) = self.other_servers.get_mut_pub(&env)
+                && let Some(thr) = other
+                    .threads
+                    .iter_mut()
+                    .chain(other.live.archived_threads.iter_mut())
+                    .find(|t| t.id == existing_tid)
+            {
+                *thr.model_selection = resolved.clone();
+            }
+            let _ = self.send_to_env(
+                &env,
+                ClientCommand::SetThreadModel {
+                    thread_id: existing_tid,
+                    model_selection: resolved,
+                },
+            );
+            return;
+        }
+        let current_sel = self.pr_composer_model_selection();
+        let resolved = self.resolve_sticky_model_selection(selection, Some(&current_sel));
+        self.remember_model_selection(&resolved);
+        if let Some(view) = self.active_pr_view.as_mut() {
+            view.message_model = Some(resolved);
+        }
+    }
+
+    fn set_pr_composer_model_option_str(&mut self, option_id: &str, value: String) {
+        let Some((env, is_focused, existing)) = self.pr_composer_route() else {
+            return;
+        };
+        if !self.env_can(if is_focused { None } else { Some(env.as_str()) }, "orchestration:operate")
+        {
+            return;
+        }
+        if let Some(existing_tid) = existing {
+            if is_focused {
+                self.set_thread_model_option_str(&existing_tid, option_id, value);
+                return;
+            }
+            let mut sel = self.pr_composer_model_selection();
+            sel.set_option_value(option_id, serde_json::Value::String(value));
+            self.remember_model_selection(&sel);
+            if let Some(other) = self.other_servers.get_mut_pub(&env)
+                && let Some(thr) = other
+                    .threads
+                    .iter_mut()
+                    .chain(other.live.archived_threads.iter_mut())
+                    .find(|t| t.id == existing_tid)
+            {
+                *thr.model_selection = sel.clone();
+            }
+            let _ = self.send_to_env(
+                &env,
+                ClientCommand::SetThreadModel {
+                    thread_id: existing_tid,
+                    model_selection: sel,
+                },
+            );
+            return;
+        }
+        let mut sel = self.pr_composer_model_selection();
+        sel.set_option_value(option_id, serde_json::Value::String(value));
+        self.remember_model_selection(&sel);
+        if let Some(view) = self.active_pr_view.as_mut() {
+            view.message_model = Some(sel);
+        }
+    }
+
+    fn toggle_pr_composer_model_option_bool(&mut self, option_id: &str, default_val: bool) {
+        let Some((env, is_focused, existing)) = self.pr_composer_route() else {
+            return;
+        };
+        if !self.env_can(if is_focused { None } else { Some(env.as_str()) }, "orchestration:operate")
+        {
+            return;
+        }
+        if let Some(existing_tid) = existing {
+            if is_focused {
+                self.toggle_thread_model_option_bool(&existing_tid, option_id, default_val);
+                return;
+            }
+            let mut sel = self.pr_composer_model_selection();
+            let cur = sel.option_bool(option_id).unwrap_or(default_val);
+            sel.set_option_value(option_id, serde_json::Value::Bool(!cur));
+            self.remember_model_selection(&sel);
+            if let Some(other) = self.other_servers.get_mut_pub(&env)
+                && let Some(thr) = other
+                    .threads
+                    .iter_mut()
+                    .chain(other.live.archived_threads.iter_mut())
+                    .find(|t| t.id == existing_tid)
+            {
+                *thr.model_selection = sel.clone();
+            }
+            let _ = self.send_to_env(
+                &env,
+                ClientCommand::SetThreadModel {
+                    thread_id: existing_tid,
+                    model_selection: sel,
+                },
+            );
+            return;
+        }
+        let mut sel = self.pr_composer_model_selection();
+        let cur = sel.option_bool(option_id).unwrap_or(default_val);
+        sel.set_option_value(option_id, serde_json::Value::Bool(!cur));
+        self.remember_model_selection(&sel);
+        if let Some(view) = self.active_pr_view.as_mut() {
+            view.message_model = Some(sel);
+        }
+    }
+
+    fn set_pr_composer_runtime_mode(&mut self, next: String) {
+        let Some((env, is_focused, existing)) = self.pr_composer_route() else {
+            return;
+        };
+        if !self.env_can(if is_focused { None } else { Some(env.as_str()) }, "orchestration:operate")
+        {
+            return;
+        }
+        if let Some(existing_tid) = existing {
+            if is_focused {
+                self.set_thread_runtime_mode(&existing_tid, &next);
+                return;
+            }
+            if let Some(other) = self.other_servers.get_mut_pub(&env)
+                && let Some(thr) = other
+                    .threads
+                    .iter_mut()
+                    .chain(other.live.archived_threads.iter_mut())
+                    .find(|t| t.id == existing_tid)
+            {
+                thr.runtime_mode = next.clone();
+            }
+            let _ = self.send_to_env(
+                &env,
+                ClientCommand::SetThreadRuntimeMode {
+                    thread_id: existing_tid,
+                    runtime_mode: next,
+                },
+            );
+            return;
+        }
+        if let Some(view) = self.active_pr_view.as_mut() {
+            view.message_runtime_mode = Some(next);
+        }
+    }
+
+    fn set_pr_composer_interaction_mode(&mut self, next: String) {
+        let Some((env, is_focused, existing)) = self.pr_composer_route() else {
+            return;
+        };
+        if !self.env_can(if is_focused { None } else { Some(env.as_str()) }, "orchestration:operate")
+        {
+            return;
+        }
+        if let Some(existing_tid) = existing {
+            if is_focused {
+                self.set_thread_interaction_mode(&existing_tid, &next);
+                return;
+            }
+            if let Some(other) = self.other_servers.get_mut_pub(&env)
+                && let Some(thr) = other
+                    .threads
+                    .iter_mut()
+                    .chain(other.live.archived_threads.iter_mut())
+                    .find(|t| t.id == existing_tid)
+            {
+                thr.interaction_mode = next.clone();
+            }
+            let _ = self.send_to_env(
+                &env,
+                ClientCommand::SetThreadInteractionMode {
+                    thread_id: existing_tid,
+                    interaction_mode: next,
+                },
+            );
+            return;
+        }
+        if let Some(view) = self.active_pr_view.as_mut() {
+            view.message_interaction_mode = Some(next);
         }
     }
 }

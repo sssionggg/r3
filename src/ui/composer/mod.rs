@@ -6,7 +6,7 @@ mod popovers;
 
 pub use model_picker::{
     handle_model_picker_shortcut, master_new_work_model_picker_popover,
-    side_chat_model_picker_popover,
+    pr_composer_model_picker_popover, side_chat_model_picker_popover,
 };
 pub(crate) use command_menu::CommandMenu;
 pub(crate) use popovers::{render_run_stop, subagent_row};
@@ -100,10 +100,10 @@ impl RoundAction {
 }
 
 /// The size of a composer's round buttons.
-const ROUND_ACTION: f32 = 30.0;
+pub(crate) const ROUND_ACTION: f32 = 30.0;
 /// The room a tool takes in a composer's bar, with the gap after it.
-const ICON_TOOL: f32 = 32.0;
-const PLAN_ROOM: f32 = 64.0;
+pub(crate) const ICON_TOOL: f32 = 32.0;
+pub(crate) const PLAN_ROOM: f32 = 64.0;
 const PERMISSION_ROOM: f32 = 102.0;
 
 pub(crate) fn round_action_icon_btn<M>(
@@ -320,14 +320,20 @@ fn with_disabled_hint(input: El, hint: Option<&'static str>, k: &Kit) -> El {
     )
 }
 
-/// Whether the main chat and a chat in the right panel or Master drawer can both be typed into,
-/// so that which one has the keyboard has to be plain to see.
+/// Whether the main chat and a chat or PR composer in the right panel or Master drawer can both be
+/// typed into, so that which one has the keyboard has to be plain to see.
 fn has_two_composers(s: &AppState) -> bool {
     s.active_tab == crate::app::WorkspaceTab::Chat
         && s.is_chat_composer_mounted()
         && (s.is_master_chatbox_visible()
             || s.active_right_panel_thread_id()
-                .is_some_and(|id| s.is_editable_side_chat_thread(id)))
+                .is_some_and(|id| s.is_editable_side_chat_thread(id))
+            || (s.is_right_panel_open()
+                && matches!(
+                    s.active_right_panel_surface().map(|surf| &surf.kind),
+                    Some(crate::app::RightPanelSurfaceKind::PullRequest(_))
+                )
+                && s.active_pr_view.is_some()))
 }
 
 /// How a composer's card says that it has the keyboard.
@@ -383,13 +389,22 @@ pub(crate) fn typing_card(key: impl Into<String>, rim: Rim, k: &Kit) -> El {
 /// How wide the model button has to be for its name to be recognized: all of a short name, and
 /// a good part of a long one. The effort beside it isn't counted, since it can go.
 fn model_button_room(s: &AppState, thread: Option<&ThreadShell>, k: &Kit) -> f32 {
+    model_button_room_for_target(s, None, thread, k)
+}
+
+pub(crate) fn model_button_room_for_target(
+    s: &AppState,
+    target: Option<&str>,
+    thread: Option<&ThreadShell>,
+    k: &Kit,
+) -> f32 {
     const READABLE: f32 = 140.0;
     // Padding, the provider's mark, the chevron, and the gaps between them.
     const REST: f32 = 16.0 + 16.0 + 12.0 + 2.0 * 6.0;
     let Some(thread) = thread else {
         return READABLE;
     };
-    let name = s.model_name(&thread.model_selection);
+    let name = s.model_name_for_target(target, &thread.model_selection);
     let scale = k.ty.ui.size / 13.0;
     REST + (name.chars().count() as f32 * 6.9).min(READABLE) * scale
 }
@@ -432,6 +447,7 @@ pub(crate) fn render_attachment_chip(
             Some(
                 crate::app::MASTER_ATTACHMENT_TARGET
                     | crate::app::MASTER_NEW_WORK_ATTACHMENT_TARGET
+                    | crate::app::PR_COMPOSER_ATTACHMENT_TARGET
             )
         );
     if show_thumb_tile && att.is_image()
@@ -927,6 +943,7 @@ pub(crate) fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &
     let synthetic_master = match side {
         Some(crate::app::MASTER_MODEL_TARGET) => Some(s.master_synthetic_shell()),
         Some(crate::app::MASTER_NEW_WORK_MODEL_TARGET) => Some(s.master_new_work_synthetic_shell()),
+        Some(crate::app::PR_COMPOSER_MODEL_TARGET) => Some(s.pr_composer_synthetic_shell()),
         _ => None,
     };
     let active = synthetic_master.as_ref().or_else(|| match side {
@@ -1096,6 +1113,11 @@ pub(crate) fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
                     if id == crate::app::MASTER_NEW_WORK_MODEL_TARGET {
                         s.master_feed.new_work.input.focused = true;
                         tx.focus(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+                    } else if id == crate::app::PR_COMPOSER_MODEL_TARGET {
+                        if let Some(view) = s.active_pr_view.as_mut() {
+                            view.message_input.focused = true;
+                        }
+                        tx.focus(crate::app::PR_COMPOSER_INPUT_KEY, false);
                     } else if s.is_master_model_picker_target(id) {
                         s.master.input.focused = true;
                         tx.focus(crate::app::MASTER_INPUT_KEY, false);
@@ -1497,6 +1519,8 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         has_text.hash(&mut vh);
         s.speech_listening.hash(&mut vh);
         s.dictating_master().hash(&mut vh);
+        s.dictating_master_new_work().hash(&mut vh);
+        s.dictating_pr().hash(&mut vh);
         if s.speech_listening {
             s.speech_level.to_bits().hash(&mut vh);
         }
@@ -1600,7 +1624,12 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             .center_y()
             .child(attach_btn);
 
-        if cfg!(target_os = "macos") && s.speech_listening && !s.dictating_master() {
+        if cfg!(target_os = "macos")
+            && s.speech_listening
+            && !s.dictating_master()
+            && !s.dictating_master_new_work()
+            && !s.dictating_pr()
+        {
             tools = tools.child(voice_listening_pill(
                 "composer-mic-btn",
                 s.speech_level,

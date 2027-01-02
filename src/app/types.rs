@@ -8,7 +8,8 @@ use rune_kit::diff::{Annotation, DiffMode, DiffState, LineRef, Side};
 
 use crate::client::MessageDraft;
 use crate::protocol::{
-    AssistantCitation, ChatAttachmentSummary, IssueEntry, PullRequestActivity, PullRequestDetail,
+    AssistantCitation, ChatAttachmentSummary, IssueEntry, ModelSelection, PullRequestActivity,
+    PullRequestDetail,
     PullRequestEntry, PullRequestStack, PullRequestStackHead,
     PullRequestStackLayer, PullRequestStackMembership, ResolvedThreadPr, ThreadShell, TimelineItem,
     assistant_citations_to_plain_text, has_line_notes, line_notes_to_plain_text,
@@ -43,6 +44,7 @@ pub enum SpeechDestination {
     CitationEditor,
     MasterComposer,
     MasterNewWork,
+    PrComposer,
 }
 
 pub struct DictationSession {
@@ -410,6 +412,11 @@ pub struct PrDiffMeta {
 #[derive(Debug)]
 pub struct OpenPullRequestView {
     pub message_input: rune::TextEdit,
+    pub message_attachments: Vec<ComposerAttachment>,
+    pub message_drop_hover: bool,
+    pub message_model: Option<ModelSelection>,
+    pub message_interaction_mode: Option<String>,
+    pub message_runtime_mode: Option<String>,
     /// When `true` and a linked thread exists, Send starts a new worktree thread on the PR head
     /// branch instead of messaging the existing linked thread.
     pub message_new_thread: bool,
@@ -491,6 +498,11 @@ impl OpenPullRequestView {
     ) -> Self {
         Self {
             message_input: crate::composer_md::new_edit(""),
+            message_attachments: Vec::new(),
+            message_drop_hover: false,
+            message_model: None,
+            message_interaction_mode: None,
+            message_runtime_mode: None,
             message_new_thread: false,
             key: crate::protocol::pr_identity_key(host.as_deref(), &repository, number),
             environment_id: None,

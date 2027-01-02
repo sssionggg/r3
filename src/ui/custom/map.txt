@@ -328,9 +328,19 @@ rail-shell
                 label
                pr-thread-open
                 label
-               pr-thread-input
-                scroll
-                 input
+               pr-thread-card
+                pr-thread-input
+                 scroll-scroll-area
+                  scroll
+                   input
+                pr-thread-tools
+                 pr-thread-attach
+                  icon
+                 pr-thread-mic
+                  icon
+                 side-chat-plan/*
+                pr-thread-actions
+                 side-chat-model-trigger/*
            chat-workspace
             new-thread-hero
              draft-hero-top
@@ -797,9 +807,19 @@ rail-shell
                   label
                  pr-thread-open
                   label
-                 pr-thread-input
-                  scroll
-                   input
+                 pr-thread-card
+                  pr-thread-input
+                   scroll-scroll-area
+                    scroll
+                     input
+                  pr-thread-tools
+                   pr-thread-attach
+                    icon
+                   pr-thread-mic
+                    icon
+                   side-chat-plan/*
+                  pr-thread-actions
+                   side-chat-model-trigger/*
           pane-open
           pane-open-main
           inspector-grip

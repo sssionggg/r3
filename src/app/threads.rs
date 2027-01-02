@@ -2346,13 +2346,31 @@ impl AppState {
     }
 
     /// Send only the contents of the PR editor. Leave the chat composer and its drafts alone.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn send_pr_message(
         &mut self,
         thread_id: Option<String>,
         pr: ResolvedThreadPr,
         message: String,
     ) -> bool {
-        if message.trim().is_empty()
+        self.send_pr_message_with_options(thread_id, pr, message, Vec::new(), None, None, None)
+    }
+
+    /// Send only the contents of the PR composer (text, ready attachments, and optional
+    /// model/interaction/runtime overrides for newly launched threads). Leave the chat composer
+    /// and its drafts alone.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_pr_message_with_options(
+        &mut self,
+        thread_id: Option<String>,
+        pr: ResolvedThreadPr,
+        message: String,
+        attachments: Vec<ChatAttachmentSummary>,
+        model_selection: Option<ModelSelection>,
+        interaction_mode: Option<String>,
+        runtime_mode: Option<String>,
+    ) -> bool {
+        if (message.trim().is_empty() && attachments.is_empty())
             || !self.can("orchestration:operate")
             || self.needs_server_to_send()
         {
@@ -2376,7 +2394,16 @@ impl AppState {
                 pr.title.as_deref().unwrap_or_default(),
             );
             let number = pr.number;
-            let tid = self.launch_background_thread(project, title, message, Some(pr));
+            let tid = self.launch_background_thread_with_options(
+                project,
+                title,
+                message,
+                attachments,
+                model_selection,
+                interaction_mode,
+                runtime_mode,
+                Some(pr),
+            );
             let env_id = self.environment.environment_id.clone();
             let env_label = (!self.environment.label.trim().is_empty())
                 .then(|| self.environment.label.clone());
@@ -2405,7 +2432,7 @@ impl AppState {
         let now = now_iso8601_utc();
         let waiting = self.take_waiting_launch(&thread_id, true, Some(pr));
         let is_draft = waiting.as_ref().is_some_and(|w| w.was_draft);
-        let title_seed = super::composer_state::derive_title_seed(&message, &[], 60);
+        let title_seed = super::composer_state::derive_title_seed(&message, &attachments, 60);
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             if is_draft
@@ -2431,11 +2458,14 @@ impl AppState {
             .push(Self::local_user_message(
                 msg_id.clone(),
                 message.clone(),
-                Vec::new(),
+                attachments.clone(),
             ));
 
         if self.connection.is_live() {
-            let draft = MessageDraft::text_only(ComposerKind::Main, message);
+            let draft = MessageDraft {
+                attachments,
+                ..MessageDraft::text_only(ComposerKind::Main, message)
+            };
             if let Some(launch) = waiting {
                 self.background_launched_threads.insert(thread_id.clone());
                 self.launch_waiting_thread(thr_snapshot, launch, msg_id, draft, title_seed, None);
@@ -2472,7 +2502,39 @@ impl AppState {
         message: String,
         pr_link: Option<ResolvedThreadPr>,
     ) -> String {
-        let model_selection = self.preferred_new_thread_model(&project);
+        self.launch_background_thread_with_options(
+            project,
+            title,
+            message,
+            Vec::new(),
+            None,
+            None,
+            None,
+            pr_link,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_background_thread_with_options(
+        &mut self,
+        project: ProjectShell,
+        title: String,
+        message: String,
+        attachments: Vec<ChatAttachmentSummary>,
+        model_override: Option<ModelSelection>,
+        interaction_mode_override: Option<String>,
+        runtime_mode_override: Option<String>,
+        pr_link: Option<ResolvedThreadPr>,
+    ) -> String {
+        let model_selection = model_override
+            .filter(|m| !m.model.trim().is_empty())
+            .unwrap_or_else(|| self.preferred_new_thread_model(&project));
+        let interaction_mode = interaction_mode_override
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "default".to_owned());
+        let runtime_mode = runtime_mode_override
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| self.new_thread_runtime_mode.clone());
         let use_worktree =
             pr_link.is_some() || (self.new_thread_worktree && !self.is_project_scratch(&project));
         let live = self.connection.is_live();
@@ -2488,7 +2550,7 @@ impl AppState {
         let launch_title = if has_explicit_title {
             title.trim().to_owned()
         } else {
-            super::composer_state::derive_title_seed(&message, &[], 60)
+            super::composer_state::derive_title_seed(&message, &attachments, 60)
                 .unwrap_or_else(|| "New thread".to_owned())
         };
 
@@ -2498,8 +2560,8 @@ impl AppState {
             title: launch_title,
             generate_title: !has_explicit_title,
             model_selection,
-            runtime_mode: self.new_thread_runtime_mode.clone(),
-            interaction_mode: "default".to_owned(),
+            runtime_mode,
+            interaction_mode,
             use_worktree,
             worktree_base_ref,
             branch: (!live).then(|| {
@@ -2523,7 +2585,10 @@ impl AppState {
             link_pr: pr_link.clone(),
             msg_id,
             shown_prompt: message.clone(),
-            draft: MessageDraft::text_only(ComposerKind::Main, message),
+            draft: MessageDraft {
+                attachments,
+                ..MessageDraft::text_only(ComposerKind::Main, message)
+            },
             background: true,
         });
         if let Some(pr) = pr_link.as_ref() {
