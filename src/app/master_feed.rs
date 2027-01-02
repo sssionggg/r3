@@ -7091,10 +7091,24 @@ impl AppState {
     /// Settles a thread from its row or sheet. The news on the row is done with too, or it would
     /// come back as rows of its own.
     pub fn settle_with_folded_events(&mut self, env_id: &str, thread_id: &str) {
+        let mut resolved = Vec::new();
         for id in self.folded_hub_event_ids(env_id, thread_id) {
+            let can_reopen = self.master_feed.custom_events.iter().any(|e| {
+                e.id == id && !e.resolved && e.level != CustomEventLevel::Receipt
+            });
             self.resolve_custom_hub_event(&id);
+            if can_reopen {
+                resolved.push(id);
+            }
         }
+        let prev_top_id = self.sidebar_group_undo_stack.last().map(|e| e.id);
         self.settle_from_master(env_id, thread_id);
+        if !resolved.is_empty()
+            && let Some(top) = self.sidebar_group_undo_stack.last_mut()
+            && Some(top.id) != prev_top_id
+        {
+            top.resolved_hub_events = resolved;
+        }
     }
 
     /// Default width of the docked Hub stream beside an open sheet for a given `stage_w`.
@@ -8937,6 +8951,9 @@ impl AppState {
                 return false;
             }
             self.settle_with_folded_events(&env, &tid);
+            if self.master.input.focused && self.master.input.history_len() != (0, 0) {
+                self.blur_master_composers_in_window(tx);
+            }
         }
         if was_focused {
             self.master_feed.focused_row_key = next_focus;

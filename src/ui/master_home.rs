@@ -3061,7 +3061,10 @@ fn render_thread_row(
             ))
             .children(snooze_pill)
             .child(parts.done_pill("settle", "Settle", "✓ Settle").on_press(
-                move |s: &mut AppState| s.settle_with_folded_events(&s_env, &s_tid),
+                move |s: &mut AppState, tx: &mut Tx| {
+                    s.settle_with_folded_events(&s_env, &s_tid);
+                    s.blur_for_sidebar_action(tx);
+                },
             ))
             .child(
                 parts
@@ -5933,6 +5936,13 @@ fn render_top_sheet_contents(
                     }
                     if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
                         s.navigate_forward_in_window(tx);
+                        return true;
+                    }
+                    if s.master_feed.sheet_stack.last().is_some_and(|layer| {
+                        layer.reply_input.history_len() == (0, 0)
+                            && layer.reply_input.preedit().is_none()
+                    }) && s.handle_sidebar_group_undo_key(ev, tx)
+                    {
                         return true;
                     }
                     if ev.key == Key::Escape

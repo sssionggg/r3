@@ -223,8 +223,9 @@ pub(super) fn hover_action_slot(
                 .hover_fill(c.layer_03);
             icon_tooltip(
                 btn.on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    let prev_selected = s.selected_thread.clone();
                     s.set_thread_settled(&tid_settle, true);
-                    s.apply_pending_layout_effects(tx);
+                    s.finish_park_action_in_window(prev_selected, true, tx);
                 }),
                 format!("row-settle/{}", thread.id),
                 "Settle thread",

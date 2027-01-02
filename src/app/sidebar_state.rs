@@ -1973,11 +1973,17 @@ impl AppState {
 
     /// Removes stale settle/archive undo entries for `thread_ids` once the user manually reversed
     /// or overrode their state, so clicking Undo never skips to an unrelated earlier thread.
-    fn invalidate_park_undo_for_threads(&mut self, thread_ids: &[String]) {
+    pub(super) fn invalidate_park_undo_for_env_threads(
+        &mut self,
+        server_id: Option<&str>,
+        thread_ids: &[String],
+    ) {
         let mut invalidated_ids = HashSet::new();
         for entry in &mut self.sidebar_group_undo_stack {
             let had = !entry.park_moves.is_empty();
-            entry.park_moves.retain(|mv| !thread_ids.contains(&mv.thread_id));
+            entry.park_moves.retain(|mv| {
+                !(mv.server_id.as_deref() == server_id && thread_ids.contains(&mv.thread_id))
+            });
             if had
                 && entry.moves.is_empty()
                 && entry.placement_moves.is_empty()
@@ -1996,6 +2002,10 @@ impl AppState {
         }
     }
 
+    fn invalidate_park_undo_for_threads(&mut self, thread_ids: &[String]) {
+        self.invalidate_park_undo_for_env_threads(None, thread_ids);
+    }
+
     fn push_sidebar_group_undo(&mut self, moves: Vec<crate::app::SidebarGroupMove>) {
         if moves.is_empty() {
             return;
@@ -2006,7 +2016,7 @@ impl AppState {
         });
     }
 
-    fn parking_of(thread: &ThreadShell) -> crate::app::SidebarParking {
+    pub(super) fn parking_of(thread: &ThreadShell) -> crate::app::SidebarParking {
         crate::app::SidebarParking {
             settled_override: thread.settled_override.as_deref().map(str::to_owned),
             settled_at: thread.settled_at.as_deref().map(str::to_owned),
@@ -2016,7 +2026,11 @@ impl AppState {
     }
 
     /// Records that threads were settled or archived, and offers to take it back.
-    fn push_park_undo(&mut self, park_moves: Vec<crate::app::SidebarParkMove>, label: String) {
+    pub(super) fn push_park_undo(
+        &mut self,
+        park_moves: Vec<crate::app::SidebarParkMove>,
+        label: String,
+    ) {
         if park_moves.is_empty() {
             return;
         }
@@ -2064,11 +2078,30 @@ impl AppState {
         undo: bool,
     ) -> Vec<crate::app::SidebarParkMove> {
         let live = self.connection.is_live();
-        moves
+        let applied: Vec<crate::app::SidebarParkMove> = moves
             .into_iter()
             .filter(|mv| {
                 let (target, left) =
                     if undo { (&mv.before, &mv.after) } else { (&mv.after, &mv.before) };
+                if let Some(ref server_id) = mv.server_id {
+                    let known = self
+                        .other_servers
+                        .get(server_id)
+                        .filter(|o| o.can_organize())
+                        .and_then(|o| {
+                            o.threads
+                                .iter()
+                                .find(|t| t.id == mv.thread_id && t.deleted_at.is_none())
+                                .map(Self::parking_of)
+                        });
+                    let Some(current) = known else {
+                        return false;
+                    };
+                    return self.apply_parking_elsewhere(server_id, &mv.thread_id, &current, target);
+                }
+                if !self.can_organize_threads() {
+                    return false;
+                }
                 let known = self
                     .threads
                     .iter()
@@ -2086,7 +2119,49 @@ impl AppState {
                 };
                 self.apply_parking(&mv.thread_id, &current, target)
             })
-            .collect()
+            .collect();
+        if !applied.is_empty() {
+            self.master_feed.bump();
+            self.sync_dock_badge();
+        }
+        applied
+    }
+
+    fn apply_parking_elsewhere(
+        &mut self,
+        server_id: &str,
+        thread_id: &str,
+        current: &crate::app::SidebarParking,
+        target: &crate::app::SidebarParking,
+    ) -> bool {
+        let settled = |p: &crate::app::SidebarParking| match p.settled_override.as_deref() {
+            Some("settled") => true,
+            Some("active") => false,
+            _ => p.settled_at.is_some(),
+        };
+        let mut changed = false;
+        if settled(current) != settled(target)
+            && self
+                .apply_thread_settled_elsewhere(server_id, thread_id, settled(target))
+                .is_some()
+        {
+            changed = true;
+        }
+        let snooze = target.snoozed_until.clone().filter(|until| {
+            parse_iso8601_utc_ms(until).is_some_and(|at| at > self.adjusted_epoch_ms())
+        });
+        if !settled(target)
+            && let Some(until) = snooze
+            && self
+                .other_servers
+                .get(server_id)
+                .and_then(|o| o.thread(thread_id))
+                .is_some_and(|t| t.snoozed_until.as_deref() != Some(until.as_str()))
+            && self.apply_snooze_elsewhere_silent(server_id, thread_id, until)
+        {
+            changed = true;
+        }
+        changed
     }
 
     /// Whether anything about the thread changed.
@@ -2222,22 +2297,66 @@ impl AppState {
         self.pending_focus_composer_passes = 0;
         self.composer.focused = false;
         self.search.focused = false;
+        self.master.input.focused = false;
+        for layer in &mut self.master_feed.sheet_stack {
+            layer.reply_input.focused = false;
+        }
+        for ed in self.side_chat_composers.values_mut() {
+            ed.focused = false;
+        }
+        if matches!(
+            self.pending_focus_key.as_deref(),
+            Some(
+                super::MASTER_INPUT_KEY
+                    | "composer-input"
+                    | "master-sheet-reply-input"
+                    | "thread-search"
+            )
+        ) {
+            self.pending_focus_key = None;
+        }
         tx.blur();
     }
 
+    /// After settling or archiving a thread/group in the main window, blurs active text inputs if
+    /// selection did not advance to a different thread (so `⌘Z` immediately undoes the action
+    /// instead of hitting composer text history) and applies pending layout/focus effects.
+    pub fn finish_park_action_in_window(
+        &mut self,
+        prev_selected: Option<String>,
+        parked: bool,
+        tx: &mut Tx,
+    ) {
+        if parked && self.selected_thread == prev_selected {
+            self.blur_for_sidebar_action(tx);
+        }
+        self.apply_pending_layout_effects(tx);
+    }
+
+    fn can_apply_sidebar_undo_entry(&self, entry: &crate::app::SidebarGroupUndoEntry) -> bool {
+        let can_group = self.can("orchestration:operate")
+            && (!entry.moves.is_empty() || !entry.placement_moves.is_empty());
+        let can_park = entry.park_moves.iter().any(|mv| match mv.server_id.as_deref() {
+            None => self.can_organize_threads(),
+            Some(env) => self.other_servers.get(env).is_some_and(|o| o.can_organize()),
+        });
+        can_group || can_park
+    }
+
     pub fn can_undo_sidebar_group(&self) -> bool {
-        self.can("orchestration:operate") && !self.sidebar_group_undo_stack.is_empty()
+        self.sidebar_group_undo_stack
+            .iter()
+            .any(|e| self.can_apply_sidebar_undo_entry(e))
     }
 
     pub fn can_undo_sidebar_entry(&self, entry_id: u64) -> bool {
-        self.can("orchestration:operate")
-            && self.sidebar_group_undo_stack.iter().any(|e| e.id == entry_id)
+        self.sidebar_group_undo_stack
+            .iter()
+            .find(|e| e.id == entry_id)
+            .is_some_and(|e| self.can_apply_sidebar_undo_entry(e))
     }
 
     pub fn undo_sidebar_entry_by_id(&mut self, entry_id: u64) -> bool {
-        if !self.can("orchestration:operate") {
-            return false;
-        }
         let Some(pos) = self
             .sidebar_group_undo_stack
             .iter()
@@ -2247,12 +2366,17 @@ impl AppState {
             self.notice_banner_undo_for = None;
             return false;
         };
+        if !self.can_apply_sidebar_undo_entry(&self.sidebar_group_undo_stack[pos]) {
+            return false;
+        }
         let entry = self.sidebar_group_undo_stack.remove(pos);
         self.apply_sidebar_undo_entry(entry)
     }
 
     pub fn can_redo_sidebar_group(&self) -> bool {
-        self.can("orchestration:operate") && !self.sidebar_group_redo_stack.is_empty()
+        self.sidebar_group_redo_stack
+            .iter()
+            .any(|e| self.can_apply_sidebar_undo_entry(e))
     }
 
     fn expand_group_sections(&mut self, group_id: &str) {
@@ -2310,10 +2434,12 @@ impl AppState {
     }
 
     pub fn undo_sidebar_group_change(&mut self) -> bool {
-        if !self.can("orchestration:operate") {
-            return false;
-        }
-        while let Some(entry) = self.sidebar_group_undo_stack.pop() {
+        while let Some(pos) = self
+            .sidebar_group_undo_stack
+            .iter()
+            .rposition(|entry| self.can_apply_sidebar_undo_entry(entry))
+        {
+            let entry = self.sidebar_group_undo_stack.remove(pos);
             if self.apply_sidebar_undo_entry(entry) {
                 return true;
             }
@@ -2322,31 +2448,38 @@ impl AppState {
     }
 
     fn apply_sidebar_undo_entry(&mut self, entry: crate::app::SidebarGroupUndoEntry) -> bool {
-        let applied = self.replay_group_moves(entry.moves, true);
+        let can_group = self.can("orchestration:operate");
+        let applied = if can_group {
+            self.replay_group_moves(entry.moves, true)
+        } else {
+            Vec::new()
+        };
         let mut applied_placements = Vec::new();
         let mut needs_pin_order_sync = false;
         let mut pre_undo_pin_keys: HashMap<String, Option<String>> = HashMap::new();
-        for pm in entry.placement_moves {
-            let Some(current) = self.capture_thread_placement(&pm.thread_id) else {
-                continue;
-            };
-            if pm.before.pinned_at.is_some()
-                && current.pinned_at.is_some()
-                && pm.before.pin_order_key.is_none()
-                && current.pin_order_key.is_some()
-            {
-                needs_pin_order_sync = true;
+        if can_group {
+            for pm in entry.placement_moves {
+                let Some(current) = self.capture_thread_placement(&pm.thread_id) else {
+                    continue;
+                };
+                if pm.before.pinned_at.is_some()
+                    && current.pinned_at.is_some()
+                    && pm.before.pin_order_key.is_none()
+                    && current.pin_order_key.is_some()
+                {
+                    needs_pin_order_sync = true;
+                }
+                pre_undo_pin_keys.insert(pm.thread_id.clone(), current.pin_order_key.clone());
+                if let Some(ref dest) = pm.before.group {
+                    self.expand_group_sections(&dest.id);
+                }
+                self.apply_thread_placement_no_history(&pm.thread_id, &pm.before);
+                applied_placements.push(crate::app::SidebarPlacementMove {
+                    thread_id: pm.thread_id,
+                    before: pm.before,
+                    after: current,
+                });
             }
-            pre_undo_pin_keys.insert(pm.thread_id.clone(), current.pin_order_key.clone());
-            if let Some(ref dest) = pm.before.group {
-                self.expand_group_sections(&dest.id);
-            }
-            self.apply_thread_placement_no_history(&pm.thread_id, &pm.before);
-            applied_placements.push(crate::app::SidebarPlacementMove {
-                thread_id: pm.thread_id,
-                before: pm.before,
-                after: current,
-            });
         }
         // Restoring previously keyless pinned threads puts them back in their original local
         // order, but the server still holds the explicit keys from the move we just undid.
@@ -2395,6 +2528,11 @@ impl AppState {
         if applied.is_empty() && applied_placements.is_empty() && applied_parks.is_empty() {
             return false;
         }
+        if !applied_parks.is_empty() {
+            for ev_id in &entry.resolved_hub_events {
+                self.reopen_custom_hub_event(ev_id);
+            }
+        }
         let notice = if let Some(ref lbl) = entry.label {
             format!("Undid: {lbl}")
         } else if applied.len() == 1 {
@@ -2415,38 +2553,54 @@ impl AppState {
                 moves: applied,
                 placement_moves: applied_placements,
                 park_moves: applied_parks,
+                resolved_hub_events: entry.resolved_hub_events,
                 label: entry.label,
             },
             MAX_GROUP_UNDO_STEPS,
         );
+        self.dismiss_undo_sidebar_toast(entry.id);
         self.set_notice_banner(notice);
         true
     }
 
     pub fn redo_sidebar_group_change(&mut self) -> bool {
-        if !self.can("orchestration:operate") {
-            return false;
-        }
-        while let Some(entry) = self.sidebar_group_redo_stack.pop() {
-            let applied = self.replay_group_moves(entry.moves, false);
+        let can_group = self.can("orchestration:operate");
+        while let Some(pos) = self
+            .sidebar_group_redo_stack
+            .iter()
+            .rposition(|entry| self.can_apply_sidebar_undo_entry(entry))
+        {
+            let entry = self.sidebar_group_redo_stack.remove(pos);
+            let applied = if can_group {
+                self.replay_group_moves(entry.moves, false)
+            } else {
+                Vec::new()
+            };
             let mut applied_placements = Vec::new();
-            for pm in entry.placement_moves {
-                let Some(current) = self.capture_thread_placement(&pm.thread_id) else {
-                    continue;
-                };
-                if let Some(ref dest) = pm.after.group {
-                    self.expand_group_sections(&dest.id);
+            if can_group {
+                for pm in entry.placement_moves {
+                    let Some(current) = self.capture_thread_placement(&pm.thread_id) else {
+                        continue;
+                    };
+                    if let Some(ref dest) = pm.after.group {
+                        self.expand_group_sections(&dest.id);
+                    }
+                    self.apply_thread_placement_no_history(&pm.thread_id, &pm.after);
+                    applied_placements.push(crate::app::SidebarPlacementMove {
+                        thread_id: pm.thread_id,
+                        before: current,
+                        after: pm.after,
+                    });
                 }
-                self.apply_thread_placement_no_history(&pm.thread_id, &pm.after);
-                applied_placements.push(crate::app::SidebarPlacementMove {
-                    thread_id: pm.thread_id,
-                    before: current,
-                    after: pm.after,
-                });
             }
             let applied_parks = self.replay_park_moves(entry.park_moves, false);
             if applied.is_empty() && applied_placements.is_empty() && applied_parks.is_empty() {
                 continue;
+            }
+            if !applied_parks.is_empty() {
+                for ev_id in &entry.resolved_hub_events {
+                    self.resolve_custom_hub_event(ev_id);
+                }
             }
             let notice = if let Some(ref lbl) = entry.label {
                 format!("Redid: {lbl}")
@@ -2468,6 +2622,7 @@ impl AppState {
                     moves: applied,
                     placement_moves: applied_placements,
                     park_moves: applied_parks,
+                    resolved_hub_events: entry.resolved_hub_events,
                     label: entry.label,
                 },
                 MAX_GROUP_UNDO_STEPS,
@@ -3768,7 +3923,12 @@ impl AppState {
             .into_iter()
             .filter_map(|(thread_id, before)| {
                 let after = Self::parking_of(self.thread_by_id(&thread_id)?);
-                Some(crate::app::SidebarParkMove { thread_id, before, after })
+                Some(crate::app::SidebarParkMove {
+                    server_id: None,
+                    thread_id,
+                    before,
+                    after,
+                })
             })
             .collect::<Vec<_>>();
         let label = match moves.len() {
@@ -3840,7 +4000,12 @@ impl AppState {
         self.set_thread_archived(thread_id, archive);
         if archive {
             let after = crate::app::SidebarParking { archived: true, ..before.clone() };
-            let mv = crate::app::SidebarParkMove { thread_id: thr.id, before, after };
+            let mv = crate::app::SidebarParkMove {
+                server_id: None,
+                thread_id: thr.id,
+                before,
+                after,
+            };
             self.push_park_undo(vec![mv], "Thread archived".to_owned());
         } else {
             self.invalidate_park_undo_for_threads(&[thr.id]);

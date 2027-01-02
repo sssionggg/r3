@@ -401,14 +401,23 @@ impl AppState {
         true
     }
 
-    /// Undoes (`⌘Z`) or redoes (`⇧⌘Z`) sidebar thread group moves when the user is on the
-    /// Threads workspace and not blocked by a modal, context menu, or terminal.
+    /// Undoes (`⌘Z`) or redoes (`⇧⌘Z`) sidebar thread group moves and settle/archive changes
+    /// when the user is on the Hub or Threads workspace and not blocked by a modal, menu,
+    /// terminal, or remote browser page.
     pub fn handle_sidebar_group_undo_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if !self.on_threads_page()
+        if !self.on_hub_workspace()
             || self.has_blocking_modal()
+            || self.is_master_new_work_popup_visible()
             || self.sidebar_thread_menu.is_some()
             || self.sidebar_group_menu.is_some()
+            || self.master_feed.context_menu_target.is_some()
+            || self.master_feed.snooze_menu_target.is_some()
             || self.is_terminal_focused()
+            || self.is_page_focused()
+            || self.renaming_thread.is_some()
+            || self.renaming_group.is_some()
+            || self.citation_editor.is_some()
+            || self.custom.is_typing()
             || !ev.is_command('z')
             || ev.mods.alt
         {
@@ -2734,7 +2743,10 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.is_master_page_active() {
                 let _ = s.settle_active_hub_item(tx);
             } else if s.on_threads_page() {
+                let prev_selected = s.selected_thread.clone();
+                let settling = s.active_thread().is_some_and(|t| !t.is_settled());
                 s.toggle_settle_active_thread();
+                s.finish_park_action_in_window(prev_selected, settling, tx);
             }
         }
         return true;
@@ -2959,7 +2971,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.focus_within("pr-thread-input") {
         return false;
     }
-    if !s.is_any_text_input_focused() && s.handle_sidebar_group_undo_key(ev, tx) {
+    if !tx.text_focused() && s.handle_sidebar_group_undo_key(ev, tx) {
         return true;
     }
     if s.active_tab == WorkspaceTab::PullRequests

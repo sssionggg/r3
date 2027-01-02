@@ -324,12 +324,21 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
                     can_operate,
                     AppState::toggle_pin_active_thread,
                 ))
-                .child(action(
-                    "inspector-settle",
-                    if thr.is_settled() { "Reopen" } else { "Settle" },
-                    can_settle,
-                    AppState::toggle_settle_active_thread,
-                ))
+                .child(
+                    small_button(
+                        "inspector-settle",
+                        if thr.is_settled() { "Reopen" } else { "Settle" },
+                        ButtonVariant::Neutral,
+                    )
+                    .disabled(!can_settle)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        let prev_selected = s.selected_thread.clone();
+                        let settling = s.active_thread().is_some_and(|t| !t.is_settled());
+                        s.toggle_settle_active_thread();
+                        s.finish_park_action_in_window(prev_selected, settling, tx);
+                    })
+                    .build(k),
+                )
                 .child(action(
                     "inspector-snooze",
                     if thr.is_snoozed() { "Wake" } else { "Snooze" },
@@ -337,12 +346,21 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
                     AppState::toggle_snooze_active_thread,
                 ))
                 .child(action("inspector-fork", "Fork", can_operate, AppState::fork_active_thread))
-                .child(action(
-                    "inspector-archive",
-                    if thr.is_archived() { "Unarchive" } else { "Archive" },
-                    can_operate,
-                    AppState::toggle_archive_active_thread,
-                ))
+                .child(
+                    small_button(
+                        "inspector-archive",
+                        if thr.is_archived() { "Unarchive" } else { "Archive" },
+                        ButtonVariant::Neutral,
+                    )
+                    .disabled(!can_operate)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        let prev_selected = s.selected_thread.clone();
+                        let archiving = s.active_thread().is_some_and(|t| !t.is_archived());
+                        s.toggle_archive_active_thread();
+                        s.finish_park_action_in_window(prev_selected, archiving, tx);
+                    })
+                    .build(k),
+                )
                 .child(
                     small_button("inspector-guest-share", "Guest link", ButtonVariant::Neutral)
                         .disabled(

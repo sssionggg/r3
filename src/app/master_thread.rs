@@ -2081,6 +2081,12 @@ impl AppState {
                 _ => {}
             }
         }
+        if self.master.input.history_len() == (0, 0)
+            && self.master.input.preedit().is_none()
+            && self.handle_sidebar_group_undo_key(ev, tx)
+        {
+            return true;
+        }
         if ev.is_command('.') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl {
             if !tx.key_repeat() {
                 self.toggle_master_chatbox();

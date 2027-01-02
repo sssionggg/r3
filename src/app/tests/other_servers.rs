@@ -704,6 +704,25 @@ fn a_thread_is_settled_without_opening_its_server() {
     right_click(&mut rt, &far_key("far-2"));
     pick_popup(&mut rt, "settle");
     assert_eq!(rt.state.threads_elsewhere().settled.len(), 1);
+    assert!(says(&rt, "⌘Z"));
+
+    // Pressing ⌘Z immediately unsettles the remote thread and ⇧⌘Z re-settles it, without
+    // disturbing an active draft in the focused server's composer.
+    forget(&rt.state.other_servers.wires[BUILD].0);
+    super::harness::command(&mut rt, 'z', false);
+    assert_eq!(rt.state.threads_elsewhere().settled.len(), 0);
+    assert!(matches!(
+        &asked(&rt, BUILD)[..],
+        [ClientCommand::ChangeThread { thread_id, change: ThreadChange::Unsettle, .. }]
+            if thread_id == "far-2"
+    ));
+    super::harness::command(&mut rt, 'z', true);
+    assert_eq!(rt.state.threads_elsewhere().settled.len(), 1);
+    assert!(matches!(
+        &asked(&rt, BUILD)[..],
+        [ClientCommand::ChangeThread { thread_id, change: ThreadChange::Settle, .. }]
+            if thread_id == "far-2"
+    ));
 
     // Not with a session that may only look.
     let look_only = AuthSessionState {

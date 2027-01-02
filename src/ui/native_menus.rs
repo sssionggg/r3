@@ -343,7 +343,11 @@ pub fn open_thread_context_menu(
                 s.apply_pending_layout_effects(tx);
             }
             "wake" => s.unsnooze_thread(&tid),
-            "settle" => s.set_thread_settled(&tid, next_settled),
+            "settle" => {
+                let prev_selected = s.selected_thread.clone();
+                s.set_thread_settled(&tid, next_settled);
+                s.finish_park_action_in_window(prev_selected, next_settled, tx);
+            }
             "mark-unread" => {
                 if is_unread {
                     s.mark_thread_read(&tid);
@@ -389,8 +393,10 @@ pub fn open_thread_context_menu(
                 }
             }
             "archive" => {
+                let prev_selected = s.selected_thread.clone();
+                let archiving = s.thread_by_id(&tid).is_some_and(|t| !t.is_archived());
                 s.toggle_archive_thread_by_id(&tid);
-                s.apply_pending_layout_effects(tx);
+                s.finish_park_action_in_window(prev_selected, archiving, tx);
             }
             "delete" => s.ask_delete(DeleteTarget::Thread(tid), tx),
             "snooze:again" => {
@@ -613,7 +619,13 @@ pub fn open_group_menu(
                 s.apply_pending_layout_effects(tx);
             }
             "pin" => s.toggle_pin_group(&group_id),
-            "settle" => s.toggle_settle_group(&group_id),
+            "settle" => {
+                let prev_selected = s.selected_thread.clone();
+                let prev_undo = s.sidebar_group_undo_stack.last().map(|e| e.id);
+                s.toggle_settle_group(&group_id);
+                let settled = s.sidebar_group_undo_stack.last().map(|e| e.id) != prev_undo;
+                s.finish_park_action_in_window(prev_selected, settled, tx);
+            }
             "edit" => s.start_rename_group(&header_edit),
             "ungroup" => {
                 s.ungroup_threads(&group_id);
@@ -908,6 +920,7 @@ pub fn open_master_thread_context_menu(
                     s.unsettle_from_master(&env, &tid);
                 } else {
                     s.settle_with_folded_events(&env, &tid);
+                    s.blur_for_sidebar_action(tx);
                 }
             }
             "hide" => s.dismiss_master_entries(&entry_ids),
@@ -1095,7 +1108,12 @@ pub fn open_elsewhere_menu(
                 s.open_thread_elsewhere(&server_id, &thread_id);
                 s.apply_pending_layout_effects(tx);
             }
-            Some("settle") => s.settle_thread_elsewhere(&server_id, &thread_id, !settled),
+            Some("settle") => {
+                s.settle_thread_elsewhere(&server_id, &thread_id, !settled);
+                if !settled {
+                    s.blur_for_sidebar_action(tx);
+                }
+            }
             Some("mark-unread") => {
                 if is_unread {
                     let _ = s.mark_thread_read_in_env(&server_id, &thread_id);
@@ -1710,7 +1728,12 @@ pub fn open_workspace_card_menu(s: &mut AppState, which: ThreadCardMenu, tx: &mu
                         return;
                     };
                     match id {
-                        "settle" => s.toggle_settle_active_thread(),
+                        "settle" => {
+                            let prev_selected = s.selected_thread.clone();
+                            let settling = s.active_thread().is_some_and(|t| !t.is_settled());
+                            s.toggle_settle_active_thread();
+                            s.finish_park_action_in_window(prev_selected, settling, tx);
+                        }
                         "wake" => s.toggle_snooze_active_thread(),
                         "pin" => s.toggle_pin_active_thread(),
                         "mark-unread" => {
@@ -1727,8 +1750,10 @@ pub fn open_workspace_card_menu(s: &mut AppState, which: ThreadCardMenu, tx: &mu
                             s.apply_pending_layout_effects(tx);
                         }
                         "archive" => {
+                            let prev_selected = s.selected_thread.clone();
+                            let archiving = s.active_thread().is_some_and(|t| !t.is_archived());
                             s.toggle_archive_active_thread();
-                            s.apply_pending_layout_effects(tx);
+                            s.finish_park_action_in_window(prev_selected, archiving, tx);
                         }
                         "snooze:again" => {
                             if let Some(spec) = s.last_custom_snooze.clone() {
