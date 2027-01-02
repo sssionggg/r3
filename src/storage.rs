@@ -572,6 +572,9 @@ pub struct PersistedState {
     /// Whether plain read rows in Hub compress to a single compact line (default `true`).
     #[serde(default = "default_true")]
     pub hub_compact_read_rows: bool,
+    /// Whether the inline `Needs you` section in Hub is collapsed to its header bar.
+    #[serde(default)]
+    pub hub_needs_you_collapsed: bool,
     /// GitHub → Hub was set up once, so the Hub setup banner isn't offered again.
     #[serde(default)]
     pub github_onboarding_done: bool,
@@ -678,6 +681,7 @@ impl Default for PersistedState {
             master_chatbox_size: None,
             hub_dock_width: None,
             hub_compact_read_rows: true,
+            hub_needs_you_collapsed: false,
             github_onboarding_done: false,
             github_setup_banner_hidden: false,
             hub_source_routes: Vec::new(),
@@ -2068,6 +2072,7 @@ mod tests {
             master_chatbox_size: Some((460.0, 580.0)),
             hub_dock_width: Some(520.0),
             hub_compact_read_rows: false,
+            hub_needs_you_collapsed: true,
         };
 
         save_state_to(&path, &state).expect("write private state");
@@ -2083,6 +2088,7 @@ mod tests {
         assert_eq!(loaded.master_chatbox_size, Some((460.0, 580.0)));
         assert_eq!(loaded.hub_dock_width, Some(520.0));
         assert!(!loaded.hub_compact_read_rows);
+        assert!(loaded.hub_needs_you_collapsed);
         assert_eq!(loaded.pr_thread_memory_version, 2);
         assert!(loaded.scheduled_tasks_allow_full_access);
         assert!(loaded.github_onboarding_done);

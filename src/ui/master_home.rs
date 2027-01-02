@@ -1046,6 +1046,7 @@ fn master_header_bar(
             .label(format!("{needs_count} need you"))
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.set_hub_needs_you_collapsed(false);
                 s.close_all_master_sheets();
                 if !s.is_master_page_active() {
                     s.open_master_home(tx);
@@ -1770,13 +1771,15 @@ pub(crate) fn visible_master_triage_targets(s: &AppState) -> Vec<(String, String
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let proj = s.project_hq_stream();
-    for ev in decide_events(&proj) {
-        seen.insert((CUSTOM_EVENT_ROW_ENV.to_owned(), ev.id.clone()));
-        out.push((
-            CUSTOM_EVENT_ROW_ENV.to_owned(),
-            ev.id.clone(),
-            format!("master-custom-row/{}", ev.id),
-        ));
+    if !s.hub_needs_you_collapsed() {
+        for ev in decide_events(&proj) {
+            seen.insert((CUSTOM_EVENT_ROW_ENV.to_owned(), ev.id.clone()));
+            out.push((
+                CUSTOM_EVENT_ROW_ENV.to_owned(),
+                ev.id.clone(),
+                format!("master-custom-row/{}", ev.id),
+            ));
+        }
     }
     for row in build_master_virtual_rows_from(s, &proj) {
         match row {
@@ -4714,6 +4717,48 @@ fn render_needs_you_card(
     card
 }
 
+fn collapsed_needs_you_thread_hint(slots: &[NeedsYouSlot]) -> Option<String> {
+    let mut count = 0usize;
+    let mut kind: Option<AttentionKind> = None;
+    let mut mixed = false;
+    for slot in slots {
+        if let NeedsYouSlot::Live(item) = slot {
+            count += 1;
+            match kind {
+                None => kind = Some(item.kind),
+                Some(prev) if prev != item.kind => mixed = true,
+                _ => {}
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let label = if mixed {
+        if count == 1 { "thread" } else { "threads" }
+    } else {
+        match kind {
+            Some(AttentionKind::Approval) => {
+                if count == 1 { "approval" } else { "approvals" }
+            }
+            Some(AttentionKind::Question) => {
+                if count == 1 { "question" } else { "questions" }
+            }
+            Some(AttentionKind::PlanReady) => {
+                if count == 1 { "plan" } else { "plans" }
+            }
+            Some(AttentionKind::Failed) => "failed",
+            Some(AttentionKind::Secret) => {
+                if count == 1 { "secret" } else { "secrets" }
+            }
+            _ => {
+                if count == 1 { "thread" } else { "threads" }
+            }
+        }
+    };
+    Some(format!("{count} {label}"))
+}
+
 /// Inline Needs You section rendered directly inside Master ONLY when at least one approval,
 /// question, failure, plan, or Decide-level custom event is active. Completely absent when
 /// `All clear` so zero canvas space is wasted.
@@ -4731,108 +4776,157 @@ fn master_inline_needs_you_section(
     let solid = crate::ui::custom::kit::solid(k);
     let k = &solid;
     let c = &k.c;
+    let collapsed = s.hub_needs_you_collapsed();
+    let collapsed_hint = (collapsed && !events.is_empty())
+        .then(|| collapsed_needs_you_thread_hint(slots))
+        .flatten();
+
+    let header = row()
+        .key("master-needs-you-toggle")
+        .role("button")
+        .tab_stop(k)
+        .expanded(!collapsed)
+        .label(if collapsed {
+            format!("Expand Needs you ({live_count})")
+        } else {
+            format!("Collapse Needs you ({live_count})")
+        })
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(6.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.layer_02)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            tx.instant();
+            s.toggle_hub_needs_you_collapsed();
+        })
+        .child(
+            icon(
+                if collapsed {
+                    &ICON_CHEVRON_RIGHT
+                } else {
+                    &ICON_CHEVRON_DOWN
+                },
+                10.5,
+            )
+            .color(c.text_muted)
+            .shrink_by(0.0),
+        )
+        .child(status_dot(c.warning.fg))
+        .child(
+            text(format!("Needs you ({live_count})"))
+                .font(k.ty.small_medium)
+                .color(c.warning.fg)
+                .nowrap(),
+        )
+        .child(el().grow(1.0))
+        .children((!collapsed && s.master_feed.needs_you_hover_frozen).then(|| {
+            row()
+                .gap(4.0)
+                .center_y()
+                .shrink_by(0.0)
+                .child(icon(&ICON_SHIELD, 10.5).color(c.warning.fg))
+                .child(
+                    text("Locked")
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .nowrap(),
+                )
+        }))
+        .children(collapsed_hint.map(|hint| {
+            text(hint)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .truncate()
+        }));
 
     let mut inner = col()
         .key("master-needs-you-section")
         .w_full()
         .min_w(0.0)
         .max_w(STREAM_MAX_W)
-        .px(12.0)
-        .py(10.0)
-        .gap(8.0)
         .radius(k.radius.lg)
+        .clip_rounded(k.radius.lg)
         .fill(c.layer_01)
         .border(1.0, c.border_weak)
         .on_hover_change(|s: &mut AppState, over, _| s.set_master_needs_you_hovered(over))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(status_dot(c.warning.fg))
-                .child(
-                    text(format!("Needs you ({live_count})"))
-                        .font(k.ty.small_medium)
-                        .color(c.warning.fg)
-                        .nowrap(),
-                )
-                .child(el().grow(1.0))
-                .children(s.master_feed.needs_you_hover_frozen.then(|| {
-                    row()
-                        .gap(4.0)
-                        .center_y()
-                        .child(icon(&ICON_SHIELD, 10.5).color(c.warning.fg))
-                        .child(
-                            text("Locked")
-                                .font(k.ty.small)
-                                .color(c.text_faint)
-                                .nowrap(),
-                        )
-                })),
-        );
+        .child(header);
 
-    let mut cards_col = col().w_full().min_w(0.0).gap(8.0);
-    let mut seen_first_approval = false;
-    // One line each, so that none of them is below a card that has to be scrolled.
-    if !events.is_empty() {
-        let last = events.len() - 1;
-        let row_w = (content_w - 24.0).max(200.0);
-        cards_col = cards_col.child(col().w_full().children(events.iter().enumerate().map(
-            |(i, ev)| {
-                custom::list_row(
-                    "hub-needs/",
-                    &format!("master-custom-row/{}", ev.id),
-                    render_custom_event_row(s, ev, false, i == last, false, row_w, k),
-                )
-                .key(format!("master-custom-row/{}", ev.id))
-            },
-        )));
-    }
-    for slot in slots {
-        match slot {
-            NeedsYouSlot::Live(item) => {
-                let is_first_approval =
-                    if item.kind == AttentionKind::Approval && !seen_first_approval {
-                        seen_first_approval = true;
-                        true
-                    } else {
-                        false
-                    };
-                cards_col = cards_col.child(render_needs_you_card(
-                    s,
-                    item,
-                    is_first_approval,
-                    false,
-                    k,
-                ));
-            }
-            NeedsYouSlot::ResolvedPlaceholder { stable_key } => {
-                cards_col = cards_col.child(
-                    row()
-                        .key(format!("master-ask-resolved/{stable_key}"))
-                        .w_full()
-                        .h(44.0)
-                        .px(10.0)
-                        .gap(6.0)
-                        .radius(k.radius.md)
-                        .center_y()
-                        .fill(c.layer_01.alpha(0.5))
-                        .border(1.0, c.border_weak)
-                        .child(icon(&ICON_CHECK, 12.0).color(c.success.fg))
-                        .child(
-                            text("Handled")
-                                .font(k.ty.small)
-                                .color(c.text_faint)
-                                .nowrap(),
-                        ),
-                );
+    if !collapsed {
+        let mut cards_col = col().w_full().min_w(0.0).gap(8.0);
+        let mut seen_first_approval = false;
+        // One line each, so that none of them is below a card that has to be scrolled.
+        if !events.is_empty() {
+            let last = events.len() - 1;
+            let row_w = (content_w - 24.0).max(200.0);
+            cards_col = cards_col.child(col().w_full().children(events.iter().enumerate().map(
+                |(i, ev)| {
+                    custom::list_row(
+                        "hub-needs/",
+                        &format!("master-custom-row/{}", ev.id),
+                        render_custom_event_row(s, ev, false, i == last, false, row_w, k),
+                    )
+                    .key(format!("master-custom-row/{}", ev.id))
+                },
+            )));
+        }
+        for slot in slots {
+            match slot {
+                NeedsYouSlot::Live(item) => {
+                    let is_first_approval =
+                        if item.kind == AttentionKind::Approval && !seen_first_approval {
+                            seen_first_approval = true;
+                            true
+                        } else {
+                            false
+                        };
+                    cards_col = cards_col.child(render_needs_you_card(
+                        s,
+                        item,
+                        is_first_approval,
+                        false,
+                        k,
+                    ));
+                }
+                NeedsYouSlot::ResolvedPlaceholder { stable_key } => {
+                    cards_col = cards_col.child(
+                        row()
+                            .key(format!("master-ask-resolved/{stable_key}"))
+                            .w_full()
+                            .h(44.0)
+                            .px(10.0)
+                            .gap(6.0)
+                            .radius(k.radius.md)
+                            .center_y()
+                            .fill(c.layer_01.alpha(0.5))
+                            .border(1.0, c.border_weak)
+                            .child(icon(&ICON_CHECK, 12.0).color(c.success.fg))
+                            .child(
+                                text("Handled")
+                                    .font(k.ty.small)
+                                    .color(c.text_faint)
+                                    .nowrap(),
+                            ),
+                    );
+                }
             }
         }
+        if slots.len() > 2 || slots.len() * 2 + events.len() > 5 {
+            cards_col = cards_col.max_h(260.0).scroll(ScrollSpec::default());
+        }
+        inner = inner.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .pb(10.0)
+                .child(cards_col),
+        );
     }
-    if slots.len() > 2 || slots.len() * 2 + events.len() > 5 {
-        cards_col = cards_col.max_h(260.0).scroll(ScrollSpec::default());
-    }
-    inner = inner.child(cards_col);
 
     Some(
         col()
