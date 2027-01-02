@@ -163,6 +163,23 @@ pub fn format_relative_time(iso: &str) -> String {
     format_relative_time_at(iso, epoch_secs_now())
 }
 
+/// Formats an ISO-8601 UTC timestamp into a natural relative phrase (`just now`, `5m ago`,
+/// `3h ago`, `2d ago`), matching `@t3tools/client-runtime`'s `formatRelativeTimeLabel`.
+/// Returns `None` when `iso` cannot be parsed.
+pub fn format_relative_time_phrase_at(iso: &str, now_secs: i64) -> Option<String> {
+    let ts_secs = parse_iso8601_utc_secs(iso)?;
+    let mins = (now_secs - ts_secs).max(0) / 60;
+    Some(if mins < 1 {
+        "just now".to_owned()
+    } else if mins < 60 {
+        format!("{mins}m ago")
+    } else if mins < 24 * 60 {
+        format!("{}h ago", mins / 60)
+    } else {
+        format!("{}d ago", mins / (24 * 60))
+    })
+}
+
 #[inline]
 fn parse_2_digits(bytes: &[u8], idx: usize) -> Option<u32> {
     let a = bytes[idx].wrapping_sub(b'0');
@@ -607,7 +624,25 @@ pub(super) fn time_left(secs: i64) -> Option<String> {
     })
 }
 
+/// Sentinel timestamp used by T3 Code for an indefinite snooze (`INDEFINITE_SNOOZE_UNTIL`).
+pub const INDEFINITE_SNOOZE_UNTIL: &str = "9999-12-31T23:59:59.000Z";
+
+/// Returns `true` when `snoozed_until` represents an indefinite snooze (at or after
+/// `INDEFINITE_SNOOZE_UNTIL`).
+pub fn is_indefinite_snooze(snoozed_until: &str) -> bool {
+    let Some(target) = parse_iso8601_utc_ms(snoozed_until) else {
+        return false;
+    };
+    let Some(sentinel) = parse_iso8601_utc_ms(INDEFINITE_SNOOZE_UNTIL) else {
+        return false;
+    };
+    target >= sentinel
+}
+
 pub fn format_snooze_wake_label_at(snoozed_until: &str, now_secs: i64) -> String {
+    if is_indefinite_snooze(snoozed_until) {
+        return "∞".to_owned();
+    }
     let Some(target) = parse_iso8601_utc_secs(snoozed_until) else {
         return "Snoozed".to_owned();
     };

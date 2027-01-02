@@ -335,6 +335,11 @@ impl AppState {
     pub fn poll_snooze_wakes(&mut self, tx: &mut Tx) -> bool {
         let now_ms = crate::protocol::epoch_ms_now();
         let (dirty, next_wake_ms) = self.check_snooze_wakes_at(now_ms);
+        if dirty {
+            // Ceil to whole seconds only if needed to clear any sub-second wake_ms that just fired.
+            let wake_sec = now_ms.saturating_add(999).div_euclid(1000);
+            self.last_working_tick_sec = self.last_working_tick_sec.max(wake_sec);
+        }
         if let Some(wake_ms) = next_wake_ms {
             let delay_ms = (wake_ms - now_ms).clamp(1, MAX_SNOOZE_WAKE_DELAY_MS) as u64 + 25;
             tx.wake_after_key(SNOOZE_WAKE_KEY, Duration::from_millis(delay_ms));
