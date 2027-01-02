@@ -93,20 +93,44 @@ fn resolve_toast_placement(s: &AppState, win_w: f32, host: ToastHost<'_>) -> Toa
             match s.active_tab {
                 WorkspaceTab::Master => {
                     if let Some(sheet) = s.master_feed.sheet_stack.last() {
-                        // Hub slide-over sheets wrap their body in `.mount_whole()` transitions,
-                        // so pin cleanly above the sheet's bottom composer/PR bar instead of
-                        // anchoring to an element inside a transitioning subtree.
-                        let extra_bottom = match &sheet.kind {
+                        let (sheet_left, sheet_w, sheet_margin) =
+                            crate::ui::master_home::master_sheet_bounds(s, stage_left, stage_w);
+                        match &sheet.kind {
                             MasterSheetKind::PullRequest { .. } if s.active_pr_view.is_some() => {
-                                102.0
+                                return ToastPlacement::AboveAnchor {
+                                    key: "pr-thread-bar".to_owned(),
+                                    gap: 10.0,
+                                };
                             }
-                            MasterSheetKind::Thread { show_diff: false, .. } => 64.0,
-                            _ => 0.0,
-                        };
+                            MasterSheetKind::Thread {
+                                show_diff: false, ..
+                            } => {
+                                if s.is_master_focused_thread_chat_sheet_open() {
+                                    let mounts_composer = !s.needs_connection()
+                                        && (!s.threads.is_empty()
+                                            || s.active_thread().is_some()
+                                            || s.has_active_project())
+                                        && !(s.is_active_thread_draft_hero()
+                                            && s.can_draft_composer());
+                                    if mounts_composer {
+                                        return ToastPlacement::AboveAnchor {
+                                            key: "composer-shell".to_owned(),
+                                            gap: 10.0,
+                                        };
+                                    }
+                                } else {
+                                    return ToastPlacement::AboveAnchor {
+                                        key: "master-sheet-reply-composer".to_owned(),
+                                        gap: 10.0,
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
                         return ToastPlacement::BottomCenter {
-                            region_left: stage_left,
-                            region_w: stage_w,
-                            bottom: base_bottom + extra_bottom,
+                            region_left: sheet_left,
+                            region_w: sheet_w,
+                            bottom: base_bottom + sheet_margin,
                         };
                     }
                     // Hub's chronological feed anchors newest rows to the bottom right above the
@@ -194,7 +218,7 @@ fn resolve_toast_placement(s: &AppState, win_w: f32, host: ToastHost<'_>) -> Toa
                         };
                     }
 
-                    if s.selected_thread.is_some() {
+                    if s.selected_thread.is_some() && !s.needs_connection() {
                         return ToastPlacement::AboveAnchor {
                             key: "composer-shell".to_owned(),
                             gap: 10.0,
@@ -323,13 +347,15 @@ fn build_notice_island(
     is_front: bool,
     extra_count: usize,
     max_toast_w: f32,
+    force_wide: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
     let id = item.id;
     let paused = s.toasts.hovered;
     let action_el = action_button(s, item, is_front, k);
-    let compact = item.tone == ToastTone::Micro
+    let compact = !force_wide
+        && item.tone == ToastTone::Micro
         && item.subtitle.is_none()
         && action_el.is_none()
         && extra_count == 0;
@@ -376,19 +402,27 @@ fn build_notice_island(
         return theme::elevate_floating(pill, k);
     }
 
-    let mut copy_col = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(1.0)
-        .child(
-            text(item.title.clone())
-                .shrink()
-                .min_w(0.0)
-                .font(k.ty.small_medium)
-                .color(c.text_strong)
-                .wrap(),
-        );
+    let needs_wide = force_wide
+        || item.subtitle.is_some()
+        || item.title.chars().count() > 42
+        || item.action.is_some()
+        || extra_count > 0;
+
+    // Only set `.grow(1.0)` when the card has a definite width (`needs_wide`). In Rune,
+    // `.grow(1.0)` sets `flex-basis: 0`, which with `.min_w(0.0)` collapses an auto-width
+    // card to 0pt of text width and wraps every word onto its own line over the close button.
+    let mut copy_col = col().shrink().min_w(0.0).gap(1.0);
+    if needs_wide {
+        copy_col = copy_col.grow(1.0);
+    }
+    copy_col = copy_col.child(
+        text(item.title.clone())
+            .shrink()
+            .min_w(0.0)
+            .font(k.ty.small_medium)
+            .color(c.text_strong)
+            .wrap(),
+    );
 
     let sub_text = match (&item.subtitle, extra_count > 0 && !paused, paused && is_front) {
         (Some(sub), true, _) => Some(format!("{sub} · +{extra_count} more")),
@@ -443,10 +477,6 @@ fn build_notice_island(
                 .fill(accent_color.alpha(hairline_alpha)),
         );
 
-    let needs_wide = item.subtitle.is_some()
-        || item.title.chars().count() > 42
-        || item.action.is_some()
-        || extra_count > 0;
     let mut card = col()
         .key(toast_key)
         .on_press(|_: &mut AppState| {})
@@ -484,15 +514,23 @@ pub(crate) fn mount_floating_toasts(
     layer: &mut Vec<El>,
 ) {
     let c = &k.c;
-    let avail_w = match host {
-        ToastHost::Main { stage_w, .. }
+    let placement = resolve_toast_placement(s, win_w, host);
+    let avail_w = match (&placement, host) {
+        (ToastPlacement::BottomCenter { region_w, .. }, _) => (*region_w).min(win_w),
+        (_, ToastHost::Main { stage_left, stage_w, .. })
             if !s.has_blocking_modal() && !s.is_master_new_work_popup_visible() =>
         {
-            stage_w.min(win_w)
+            if s.active_tab == WorkspaceTab::Master && !s.master_feed.sheet_stack.is_empty() {
+                let (_, sheet_w, _) =
+                    crate::ui::master_home::master_sheet_bounds(s, stage_left, stage_w);
+                sheet_w.min(win_w)
+            } else {
+                stage_w.min(win_w)
+            }
         }
         _ => win_w,
     };
-    let max_toast_w = (avail_w - 32.0).clamp(240.0, 460.0);
+    let max_toast_w = (avail_w - 32.0).clamp(200.0, 460.0);
 
     let floating_card = |key: &'static str, border: Color| {
         let card = row()
@@ -542,7 +580,15 @@ pub(crate) fn mount_floating_toasts(
             );
             for (idx, item) in visible.iter().enumerate() {
                 let is_front = idx + 1 == count;
-                stack_children.push(build_notice_island(s, item, is_front, 0, max_toast_w, k));
+                stack_children.push(build_notice_island(
+                    s,
+                    item,
+                    is_front,
+                    0,
+                    max_toast_w,
+                    true,
+                    k,
+                ));
             }
         } else if let Some(front) = visible.last() {
             let extra = count.saturating_sub(1);
@@ -573,6 +619,7 @@ pub(crate) fn mount_floating_toasts(
                 true,
                 extra,
                 max_toast_w,
+                false,
                 k,
             ));
             stack_children.push(notice_group);
@@ -750,7 +797,7 @@ pub(crate) fn mount_floating_toasts(
         stack = stack.max_w(max_toast_w);
     }
 
-    match resolve_toast_placement(s, win_w, host) {
+    match placement {
         ToastPlacement::AboveAnchor { key, gap } => {
             stack = stack
                 .anchored(key, rune::Side::Top, rune::Align::Center, gap)
@@ -766,12 +813,8 @@ pub(crate) fn mount_floating_toasts(
             region_w,
             bottom,
         } => {
-            let stack_w = max_toast_w.min((region_w - 32.0).max(200.0));
-            if !needs_full_stack_w {
-                // Keep bottom-center positioning exact when pinning by left offset; compact pills
-                // center inside this container via `items_center()`.
-                stack = stack.w(stack_w);
-            }
+            let stack_w = max_toast_w;
+            stack = stack.w(stack_w);
             let left = (region_left + (region_w - stack_w) * 0.5)
                 .clamp(16.0, (win_w - stack_w - 16.0).max(16.0))
                 .round();
