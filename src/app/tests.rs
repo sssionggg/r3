@@ -7180,14 +7180,15 @@ fn floating_toasts_never_push_workspace_content_down() {
         "floating notice toast must NEVER push view down (before={baseline_pr_y}, after={after_notice_y})"
     );
     let bar = rect_of(&rt, "pr-thread-bar").expect("PR editor");
-    let notice_cx = notice_rect.0 + notice_rect.2 * 0.5;
-    let bar_cx = bar.0 + bar.2 * 0.5;
+    let bell = rect_of(&rt, "notifications-bell").expect("toolbar notifications bell");
     assert!(
-        notice_rect.1 + notice_rect.3 <= bar.1 && (notice_cx - bar_cx).abs() <= 2.0,
-        "The PR toast {notice_rect:?} must sit centered above the PR editor {bar:?}"
+        notice_rect.1 >= bell.1 + bell.3
+            && notice_rect.1 + notice_rect.3 < bar.1 - 100.0
+            && ((notice_rect.0 + notice_rect.2) - (bell.0 + bell.2)).abs() <= 4.0,
+        "The PR toast {notice_rect:?} must peek right-aligned below notifications-bell {bell:?}, clear of pr-thread-bar {bar:?}"
     );
     assert!(
-        notice_rect.2 >= 300.0 && notice_rect.3 < 140.0,
+        notice_rect.2 >= 260.0 && notice_rect.3 < 140.0,
         "wrapped floating toast must stay wide and never collapse into a vertical column, got rect={notice_rect:?}"
     );
 
@@ -7218,14 +7219,14 @@ fn floating_toasts_never_push_workspace_content_down() {
     assert!(rt.find("banner-offline").is_some());
     let chat_err_rect = rect_of(&rt, "banner-error").expect("error toast mounted");
     let composer_rect = rect_of(&rt, "composer-shell").expect("chat composer mounted");
+    let chat_bell = rect_of(&rt, "notifications-bell").expect("toolbar notifications bell");
     let stack_rect = rect_of(&rt, "floating-toast-stack");
     let off_rect = rect_of(&rt, "banner-offline");
-    let err_cx = chat_err_rect.0 + chat_err_rect.2 * 0.5;
-    let composer_cx = composer_rect.0 + composer_rect.2 * 0.5;
     assert!(
-        chat_err_rect.1 + chat_err_rect.3 <= composer_rect.1
-            && (err_cx - composer_cx).abs() <= 2.0,
-        "Chat-page toast should float centered above composer-shell, got err={chat_err_rect:?} composer={composer_rect:?} off={off_rect:?} stack={stack_rect:?} modal={} rp={} tab={:?}",
+        chat_err_rect.1 >= chat_bell.1 + chat_bell.3
+            && chat_err_rect.1 + chat_err_rect.3 <= composer_rect.1
+            && ((chat_err_rect.0 + chat_err_rect.2) - (chat_bell.0 + chat_bell.2)).abs() <= 4.0,
+        "Chat-page error toast should peek right-aligned below notifications-bell, got err={chat_err_rect:?} bell={chat_bell:?} composer={composer_rect:?} off={off_rect:?} stack={stack_rect:?} modal={} rp={} tab={:?}",
         rt.state.has_blocking_modal(),
         rt.state.is_right_panel_open(),
         rt.state.active_tab,

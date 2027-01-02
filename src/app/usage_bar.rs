@@ -448,6 +448,9 @@ impl AppState {
     pub fn toggle_usage_bar_popover(&mut self) {
         self.clear_active_tooltip();
         self.usage_bar.popover_open = !self.usage_bar.popover_open;
+        if self.usage_bar.popover_open {
+            self.close_notifications_tray();
+        }
         if self.usage_bar.popover_open && self.connection.is_live() {
             let stale_usage = self
                 .usage_bar

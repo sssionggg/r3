@@ -348,6 +348,9 @@ impl AppState {
     pub fn toggle_host_pressure_popover(&mut self) {
         self.clear_active_tooltip();
         self.host_pressure_popover_open = !self.host_pressure_popover_open;
+        if self.host_pressure_popover_open {
+            self.close_notifications_tray();
+        }
     }
 
     pub fn close_host_pressure_popover(&mut self) {

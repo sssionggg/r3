@@ -965,6 +965,9 @@ fn master_header_bar(
         .hover_fill(c.layer_03)
         .on_press(|s: &mut AppState| {
             s.master_feed.working_popover_open = !s.master_feed.working_popover_open;
+            if s.master_feed.working_popover_open {
+                s.close_notifications_tray();
+            }
             s.master_feed.bump();
         })
         .child(status_dot(if working_count > 0 || working_pulsing {
@@ -4957,25 +4960,6 @@ pub(crate) fn master_sheet_width(s: &AppState, stage_w: f32, sidebar_open: bool)
     }
 }
 
-/// Returns `(sheet_left, sheet_w, bottom_margin)` for the active Hub slide-over sheet.
-pub(crate) fn master_sheet_bounds(
-    s: &AppState,
-    stage_left: f32,
-    stage_w: f32,
-) -> (f32, f32, f32) {
-    let sidebar_open = s.is_thread_list_visible();
-    let sheet_w = master_sheet_width(s, stage_w, sidebar_open);
-    let margin = if is_master_sheet_docked(stage_w, sidebar_open) {
-        0.0
-    } else if stage_w >= 760.0 {
-        10.0
-    } else {
-        6.0
-    };
-    let sheet_left = stage_left + (stage_w - sheet_w - margin).max(0.0);
-    (sheet_left, sheet_w, margin)
-}
-
 fn render_master_sheet_overlay(
     s: &AppState,
     slots: &[NeedsYouSlot],
@@ -6730,7 +6714,6 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             content_w,
             k,
         ))
-        .child(el().key("hub-toast-anchor").w_full().h(0.0).a11y_hidden())
         .child(master_virtual_stream(
             s,
             stream_rows,
