@@ -287,6 +287,7 @@ rail-shell
                hub-source/*
                 hub-source-glyph/*
                 hub-github-open
+                 icon
                  label
            prs-issues-workspace
             pr-queue
@@ -471,6 +472,7 @@ rail-shell
                 card-open-editor
                 card-editor-menu-toggle
                 card-actions-toggle
+                card-git-div
                 card-branch-toggle
                 card-branch-pr
                 card-git-toggle
@@ -481,6 +483,13 @@ rail-shell
                  card-linked-prs
                   card-pr-group/*
                   card-pr/*
+                card-lineage-div
+                card-lineage-section
+                 card-lineage-hdr
+                 card-lineage
+                  card-subagent/*
+                  card-subagent-stop/*
+                   icon
                 card-sc-divider
                 card-sc-section
                  card-side-chats-hdr

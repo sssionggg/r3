@@ -2041,6 +2041,255 @@ pub fn open_external_url(url: &str) {
     }
 }
 
+/// Safely opens a validated local remote-editor SSH deep link (e.g. `zed://ssh/...`,
+/// `cursor://vscode-remote/ssh-remote+...`, `jetbrains://gateway/ssh/environment?...`).
+pub fn open_remote_editor_url(url: &str) -> bool {
+    let Some(url) = crate::protocol::safe_remote_editor_url(url) else {
+        return false;
+    };
+    #[cfg(test)]
+    {
+        OPENED_EXTERNAL_URLS.with_borrow_mut(|urls| urls.push(url));
+        true
+    }
+    #[cfg(all(not(test), target_os = "macos"))]
+    {
+        std::process::Command::new("open").arg(url).spawn().is_ok()
+    }
+    #[cfg(all(not(test), target_os = "linux"))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn().is_ok()
+    }
+    #[cfg(all(not(test), not(target_os = "macos"), not(target_os = "linux")))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RemoteOpenHost {
+    pub kind: String,
+    pub host: String,
+    pub username: Option<String>,
+    pub ssh_port: Option<u16>,
+}
+
+impl RemoteOpenHost {
+    pub fn display_destination(&self) -> String {
+        let base = match self.username.as_deref() {
+            Some(user) if !user.is_empty() => format!("{user}@{}", self.host),
+            _ => self.host.clone(),
+        };
+        match self.ssh_port {
+            Some(port) if port != 22 && port != 0 => format!("{base}:{port}"),
+            _ => base,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RemoteOpenState {
+    LocalExec,
+    RemoteLinks(RemoteOpenHost),
+    RemoteUnavailable,
+}
+
+fn editor_macos_bundle_names(editor_id: &str) -> &'static [&'static str] {
+    match editor_id {
+        "zed" => &["Zed", "Zed Preview", "Zed Nightly", "Zed Dev"],
+        "cursor" => &["Cursor"],
+        "vscode" => &["Visual Studio Code"],
+        "vscode-insiders" => &["Visual Studio Code - Insiders"],
+        "vscodium" => &["VSCodium"],
+        "idea" => &["IntelliJ IDEA", "IntelliJ IDEA CE", "IntelliJ IDEA Ultimate"],
+        "aqua" => &["Aqua"],
+        "clion" => &["CLion"],
+        "datagrip" => &["DataGrip"],
+        "dataspell" => &["DataSpell"],
+        "goland" => &["GoLand"],
+        "phpstorm" => &["PhpStorm"],
+        "pycharm" => &["PyCharm", "PyCharm CE"],
+        "rider" => &["Rider", "JetBrains Rider"],
+        "rubymine" => &["RubyMine"],
+        "rustrover" => &["RustRover"],
+        "webstorm" => &["WebStorm"],
+        _ => &[],
+    }
+}
+
+fn editor_cli_commands(editor_id: &str) -> &'static [&'static str] {
+    match editor_id {
+        "zed" => &["zeditor", "zed"],
+        "cursor" => &["cursor"],
+        "vscode" => &["code"],
+        "vscode-insiders" => &["code-insiders"],
+        "vscodium" => &["codium"],
+        "idea" => &["idea"],
+        "aqua" => &["aqua"],
+        "clion" => &["clion"],
+        "datagrip" => &["datagrip"],
+        "dataspell" => &["dataspell"],
+        "goland" => &["goland"],
+        "phpstorm" => &["phpstorm"],
+        "pycharm" => &["pycharm"],
+        "rider" => &["rider"],
+        "rubymine" => &["rubymine"],
+        "rustrover" => &["rustrover"],
+        "webstorm" => &["webstorm"],
+        _ => &[],
+    }
+}
+
+fn is_versioned_macos_bundle(entry: &str, name: &str) -> bool {
+    let Some(rest) = entry
+        .strip_prefix(name)
+        .and_then(|s| s.strip_prefix(' '))
+        .and_then(|s| s.strip_suffix(".app"))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.as_bytes()[0].is_ascii_digit()
+        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Probes the local filesystem (`app_dirs`, JetBrains Toolbox scripts, and `path_dirs`) for
+/// installed SSH-remote-capable editors without spawning subprocesses.
+pub fn probe_local_remote_editors_in(
+    app_dirs: &[std::path::PathBuf],
+    toolbox_dir: Option<&std::path::Path>,
+    path_dirs: &[std::path::PathBuf],
+    is_macos: bool,
+) -> Vec<String> {
+    let mut bundle_entries: Vec<(std::path::PathBuf, String)> = Vec::new();
+    if is_macos {
+        for dir in app_dirs {
+            if let Ok(read) = std::fs::read_dir(dir) {
+                for entry in read.flatten() {
+                    if let Ok(name) = entry.file_name().into_string()
+                        && name.ends_with(".app")
+                    {
+                        bundle_entries.push((entry.path(), name));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for &editor_id in crate::protocol::REMOTE_CAPABLE_EDITOR_IDS {
+        let mut present = false;
+
+        if is_macos {
+            let names = editor_macos_bundle_names(editor_id);
+            present = bundle_entries.iter().any(|(bundle_path, entry_name)| {
+                names.iter().any(|name| {
+                    entry_name
+                        .strip_suffix(".app")
+                        .is_some_and(|stem| stem == *name)
+                        || is_versioned_macos_bundle(entry_name, name)
+                }) && bundle_path.join("Contents").is_dir()
+            });
+
+            if !present
+                && crate::protocol::jetbrains_product_code(editor_id).is_some()
+                && let Some(toolbox) = toolbox_dir
+            {
+                present = editor_cli_commands(editor_id)
+                    .iter()
+                    .any(|cmd| is_executable_file(&toolbox.join(cmd)));
+            }
+        }
+
+        if !present {
+            for &cmd in editor_cli_commands(editor_id) {
+                // On macOS, OpenZFS can install a `zed` binary; prefer app bundle detection there.
+                if is_macos && editor_id == "zed" && cmd == "zed" {
+                    continue;
+                }
+                if path_dirs.iter().any(|dir| {
+                    // Avoid OpenZFS's system daemon `/sbin/zed` or `/usr/sbin/zed` on Linux.
+                    if !is_macos
+                        && editor_id == "zed"
+                        && cmd == "zed"
+                        && matches!(dir.to_str(), Some("/sbin" | "/usr/sbin"))
+                    {
+                        return false;
+                    }
+                    is_executable_file(&dir.join(cmd))
+                }) {
+                    present = true;
+                    break;
+                }
+            }
+        }
+
+        if present {
+            found.push(editor_id.to_owned());
+        }
+    }
+    found
+}
+
+/// Returns the viewing machine's locally installed SSH-remote-capable editors.
+/// Probed once per process outside tests; tests receive a deterministic default list.
+pub fn default_local_remote_editors() -> Vec<String> {
+    #[cfg(test)]
+    {
+        vec!["zed".to_owned(), "cursor".to_owned(), "vscode".to_owned()]
+    }
+    #[cfg(not(test))]
+    {
+        static PROBED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        PROBED
+            .get_or_init(|| {
+                let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+                let mut app_dirs = Vec::new();
+                if let Some(ref h) = home {
+                    app_dirs.push(h.join("Applications"));
+                }
+                app_dirs.push(std::path::PathBuf::from("/Applications"));
+                let toolbox_dir = home.as_ref().map(|h| {
+                    h.join("Library/Application Support/JetBrains/Toolbox/scripts")
+                });
+                let path_dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+                    .map(|p| std::env::split_paths(&p).collect())
+                    .unwrap_or_default();
+                let probed = probe_local_remote_editors_in(
+                    &app_dirs,
+                    toolbox_dir.as_deref(),
+                    &path_dirs,
+                    cfg!(target_os = "macos"),
+                );
+                if probed.is_empty() {
+                    vec!["vscode".to_owned()]
+                } else {
+                    probed
+                }
+            })
+            .clone()
+    }
+}
+
 #[test]
 fn external_browser_only_receives_canonical_http_urls_with_hosts() {
     for invalid in ["https://", "http://:9000", "https://[bad", "file:///tmp/x", "javascript:alert(1)"] {

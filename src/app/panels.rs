@@ -5642,26 +5642,216 @@ impl AppState {
                         Some(RightPanelSurfaceKind::Details)
                     )))
     }
-    pub fn primary_editor_id(&self) -> String {
-        if let Some(pref) = self.preferred_editor.as_deref()
-            && !pref.is_empty()
-        {
-            return pref.to_owned();
+    pub fn active_environment_display_label(&self) -> String {
+        let trimmed = self.environment.label.trim();
+        if trimmed.is_empty() {
+            "this machine".to_owned()
+        } else {
+            trimmed.to_owned()
         }
-        for preferred in ["zed", "cursor", "vscode", "vscode-insiders", "antigravity"] {
-            if self.available_editors.iter().any(|e| e == preferred) {
-                return preferred.to_owned();
+    }
+
+    fn is_focused_env_local_for_open(&self) -> bool {
+        if self.active_ssh_tunnel.is_some() {
+            return false;
+        }
+        let focused_id = self.environment.environment_id.as_str();
+        if !focused_id.is_empty()
+            && let Some(cat) = self.persisted.catalog_entry(focused_id)
+        {
+            return cat.is_local;
+        }
+        match &self.connection {
+            ConnectionState::Connected { base_url, .. }
+            | ConnectionState::Connecting(base_url) => {
+                !self.connected_via_t3_connect && Self::is_loopback_origin(base_url)
+            }
+            // Disconnected preview/demo fixtures (no server bridge) stay local so local-editor UX
+            // remains previewable.
+            ConnectionState::Disconnected => self.bridge.is_none(),
+            ConnectionState::Offline { .. } => false,
+        }
+    }
+
+    fn parse_ssh_alias_host_user(
+        alias: &str,
+        explicit_user: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let trimmed = alias.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (alias_user, host) = match trimmed.rfind('@') {
+            Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
+            None => ("", trimmed),
+        };
+        let host = host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let username = explicit_user
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .or_else(|| {
+                let u = alias_user.trim();
+                (!u.is_empty()).then_some(u)
+            })
+            .map(str::to_owned);
+        Some((host.to_owned(), username))
+    }
+
+    /// Resolves whether "Open in ..." executes on the connected server (`LocalExec`), opens a
+    /// local SSH-capable editor via URL deep link (`RemoteLinks`), or has no SSH route
+    /// (`RemoteUnavailable`). Mirrors `resolveRemoteOpenState` in `apps/web/src/remoteOpen.ts`.
+    pub fn remote_open_state(&self) -> RemoteOpenState {
+        if self.is_focused_env_local_for_open() {
+            return RemoteOpenState::LocalExec;
+        }
+
+        if let Some(tunnel) = self.active_ssh_tunnel.as_ref()
+            && let Some((host, username)) =
+                Self::parse_ssh_alias_host_user(&tunnel.destination, None)
+        {
+            return RemoteOpenState::RemoteLinks(RemoteOpenHost {
+                kind: "ssh-alias".to_owned(),
+                host,
+                username,
+                ssh_port: tunnel.ssh_port,
+            });
+        }
+
+        let focused_id = self.environment.environment_id.as_str();
+        if !focused_id.is_empty() {
+            if let Some(cat) = self.persisted.catalog_entry(focused_id) {
+                for route in &cat.routes {
+                    if let Some(ssh) = route.ssh_target.as_ref()
+                        && let Some((host, username)) =
+                            Self::parse_ssh_alias_host_user(&ssh.host, ssh.user.as_deref())
+                    {
+                        return RemoteOpenState::RemoteLinks(RemoteOpenHost {
+                            kind: "ssh-alias".to_owned(),
+                            host,
+                            username,
+                            ssh_port: ssh.ssh_port,
+                        });
+                    }
+                }
+            }
+            for ssh in &self.persisted.saved_ssh_targets {
+                if ssh.environment_id.as_deref() == Some(focused_id)
+                    && let Some((host, username)) =
+                        Self::parse_ssh_alias_host_user(&ssh.host, ssh.user.as_deref())
+                {
+                    return RemoteOpenState::RemoteLinks(RemoteOpenHost {
+                        kind: "ssh-alias".to_owned(),
+                        host,
+                        username,
+                        ssh_port: ssh.ssh_port,
+                    });
+                }
             }
         }
-        self.available_editors
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "zed".to_owned())
+
+        for target in &self.remote_open_targets {
+            let host = target.host.trim();
+            if !host.is_empty() {
+                let username = target
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_owned);
+                return RemoteOpenState::RemoteLinks(RemoteOpenHost {
+                    kind: target.kind.clone(),
+                    host: host.to_owned(),
+                    username,
+                    ssh_port: None,
+                });
+            }
+        }
+
+        RemoteOpenState::RemoteUnavailable
+    }
+
+    /// Editors available for opening the active workspace:
+    /// - Local server: the server's `available_editors` (including Finder/File Manager).
+    /// - Remote server with SSH route: the viewing machine's locally installed SSH-capable
+    ///   editors (never Finder/File Manager).
+    /// - Remote server without SSH route: empty.
+    pub fn effective_editors(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        match self.remote_open_state() {
+            RemoteOpenState::LocalExec => {
+                if self.available_editors.is_empty() {
+                    return vec![
+                        "zed".to_owned(),
+                        "cursor".to_owned(),
+                        "vscode".to_owned(),
+                        "file-manager".to_owned(),
+                    ];
+                }
+                for ed in &self.available_editors {
+                    if !ed.is_empty() && seen.insert(ed.as_str()) {
+                        out.push(ed.clone());
+                    }
+                }
+            }
+            RemoteOpenState::RemoteLinks(_) => {
+                for ed in &self.local_remote_editors {
+                    if crate::protocol::remote_scheme_for_editor(ed).is_some()
+                        && seen.insert(ed.as_str())
+                    {
+                        out.push(ed.clone());
+                    }
+                }
+            }
+            RemoteOpenState::RemoteUnavailable => {}
+        }
+        out
+    }
+
+    pub fn primary_editor_id(&self) -> Option<String> {
+        match self.remote_open_state() {
+            RemoteOpenState::LocalExec => {
+                if let Some(pref) = self.preferred_editor.as_deref()
+                    && !pref.is_empty()
+                    && (self.available_editors.is_empty()
+                        || self.available_editors.iter().any(|e| e == pref))
+                {
+                    return Some(pref.to_owned());
+                }
+                for preferred in ["zed", "cursor", "vscode", "vscode-insiders", "antigravity"] {
+                    if self.available_editors.iter().any(|e| e == preferred) {
+                        return Some(preferred.to_owned());
+                    }
+                }
+                Some(
+                    self.available_editors
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "zed".to_owned()),
+                )
+            }
+            RemoteOpenState::RemoteLinks(_) => {
+                let effective = self.effective_editors();
+                if let Some(pref) = self.preferred_editor.as_deref()
+                    && effective.iter().any(|e| e == pref)
+                {
+                    return Some(pref.to_owned());
+                }
+                for preferred in ["zed", "cursor", "vscode", "vscode-insiders", "vscodium"] {
+                    if effective.iter().any(|e| e == preferred) {
+                        return Some(preferred.to_owned());
+                    }
+                }
+                effective.into_iter().next()
+            }
+            RemoteOpenState::RemoteUnavailable => None,
+        }
     }
 
     pub fn open_in_editor(&mut self, editor_override: Option<String>) {
-        let editor = editor_override.unwrap_or_else(|| self.primary_editor_id());
-        self.preferred_editor = Some(editor.clone());
         self.thread_card_menu = None;
         let Some(cwd) = self.active_workspace_cwd() else {
             self.notice_banner = Some(if self.is_active_thread_preparing_worktree() {
@@ -5671,13 +5861,133 @@ impl AppState {
             });
             return;
         };
-        if !self.send_live(ClientCommand::OpenInEditor {
-            cwd: cwd.clone(),
-            editor: editor.clone(),
-        }) {
-            let label = crate::protocol::editor_display_label(&editor);
-            self.notice_banner = Some(format!("Opened `{cwd}` in {label} (Demo)"));
+
+        match self.remote_open_state() {
+            RemoteOpenState::LocalExec => {
+                let editor = editor_override
+                    .filter(|e| !e.is_empty())
+                    .or_else(|| self.primary_editor_id())
+                    .unwrap_or_else(|| "zed".to_owned());
+                self.preferred_editor = Some(editor.clone());
+                if !self.send_live(ClientCommand::OpenInEditor {
+                    cwd: cwd.clone(),
+                    editor: editor.clone(),
+                }) {
+                    let label = crate::protocol::editor_display_label(&editor);
+                    self.notice_banner = Some(format!("Opened `{cwd}` in {label} (Demo)"));
+                }
+            }
+            RemoteOpenState::RemoteLinks(host) => {
+                let editor = editor_override
+                    .filter(|e| crate::protocol::remote_scheme_for_editor(e).is_some())
+                    .or_else(|| self.primary_editor_id());
+                let Some(editor) = editor else {
+                    self.notice_banner = Some(
+                        "No local SSH-capable editor found (install Zed, Cursor, VS Code, or JetBrains Gateway)"
+                            .to_owned(),
+                    );
+                    return;
+                };
+                let label = crate::protocol::editor_display_label(&editor).to_owned();
+                let Some(url) = crate::protocol::build_remote_open_url(
+                    &editor,
+                    &host.host,
+                    host.username.as_deref(),
+                    &cwd,
+                    false,
+                ) else {
+                    self.notice_banner =
+                        Some(format!("Could not build SSH link for {label}"));
+                    return;
+                };
+                if super::types::open_remote_editor_url(&url) {
+                    self.preferred_editor = Some(editor);
+                    self.notice_banner = Some(format!(
+                        "Opened in {label} over SSH ({})",
+                        host.display_destination()
+                    ));
+                } else {
+                    self.notice_banner = Some(format!("Could not open {label} over SSH"));
+                }
+            }
+            RemoteOpenState::RemoteUnavailable => {
+                let env_label = self.active_environment_display_label();
+                self.notice_banner = Some(format!(
+                    "No SSH route to {env_label} — enable SSH or connect over SSH to open in a local editor"
+                ));
+            }
         }
+    }
+
+    pub fn copy_active_workspace_path(&mut self, tx: &mut Tx) {
+        self.thread_card_menu = None;
+        let Some(cwd) = self.active_workspace_cwd() else {
+            self.notice_banner = Some(if self.is_active_thread_preparing_worktree() {
+                "Waiting for worktree setup to finish…".to_owned()
+            } else {
+                "No workspace path for active thread".to_owned()
+            });
+            return;
+        };
+        tx.copy(cwd);
+        self.notice_banner = Some("Copied workspace path".to_owned());
+    }
+
+    pub fn copy_active_ssh_command(&mut self, tx: &mut Tx) {
+        self.thread_card_menu = None;
+        let Some(cwd) = self.active_workspace_cwd() else {
+            self.notice_banner = Some("No workspace path for active thread".to_owned());
+            return;
+        };
+        let RemoteOpenState::RemoteLinks(host) = self.remote_open_state() else {
+            let env_label = self.active_environment_display_label();
+            self.notice_banner = Some(format!("No SSH route to {env_label}"));
+            return;
+        };
+        let Some(cmd) = crate::protocol::build_ssh_cd_command(
+            &host.host,
+            host.username.as_deref(),
+            host.ssh_port,
+            &cwd,
+        ) else {
+            self.notice_banner = Some("Could not build SSH command".to_owned());
+            return;
+        };
+        tx.copy(cmd);
+        self.notice_banner = Some(format!(
+            "Copied SSH command for {}",
+            host.display_destination()
+        ));
+    }
+
+    /// Whether the workspace card's Git controls (Branch, Branch PR, Commit/Push/PR, Changes)
+    /// apply to `thr`. Hidden for scratch / "No project" threads and confirmed non-Git folders.
+    pub fn is_active_thread_git_card_shown(&self, thr: &ThreadShell, preparing_wt: bool) -> bool {
+        if preparing_wt {
+            return true;
+        }
+        if self
+            .projects
+            .iter()
+            .find(|p| p.id == thr.project_id)
+            .is_some_and(|p| self.is_project_scratch(p))
+        {
+            return false;
+        }
+        if let Some(status) = self.vcs_status.as_ref() {
+            return status.is_repo;
+        }
+        !(self.vcs_error.is_some()
+            && thr.branch.as_deref().is_none_or(|b| b.trim().is_empty()))
+    }
+
+    /// Resolves the direct parent thread of `thr`, if it is loaded in this environment.
+    pub fn parent_thread_of(&self, thr: &ThreadShell) -> Option<&ThreadShell> {
+        let pid = thr.lineage.as_ref()?.parent_thread_id.as_deref()?;
+        if pid == thr.id {
+            return None;
+        }
+        self.thread_by_id(pid)
     }
 
     /// The open file's text for reading, its content hash, and its precomputed ascending byte

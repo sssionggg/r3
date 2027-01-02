@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use rune::{PopupAnchor, PopupItem, PopupMenu, Shortcut, Tx};
 
 use crate::app::{
-    ActiveModal, AppState, DeleteTarget, GitAction, PanelOption, Reach, SnoozeTarget,
-    ThreadCardMenu,
+    ActiveModal, AppState, DeleteTarget, GitAction, PanelOption, Reach, RemoteOpenState,
+    SnoozeTarget, ThreadCardMenu,
 };
 use crate::protocol::{ModelSelection, ReviewVerdict, editor_display_label};
 use crate::ui::pr_detail_view::PrGate;
@@ -1497,41 +1497,115 @@ pub fn open_workspace_card_menu(s: &mut AppState, which: ThreadCardMenu, tx: &mu
 
     match which {
         ThreadCardMenu::Editor => {
+            let remote_state = s.remote_open_state();
             let primary_editor = s.primary_editor_id();
-            let editors: Vec<String> = if s.available_editors.is_empty() {
-                vec![
-                    "zed".to_owned(),
-                    "cursor".to_owned(),
-                    "vscode".to_owned(),
-                    "file-manager".to_owned(),
-                ]
-            } else {
-                s.available_editors.clone()
-            };
+            let editors = s.effective_editors();
+            let has_cwd = s.active_workspace_cwd().is_some();
+            let can_terminal = s.can_open_terminal();
+
             let mut menu = PopupMenu::new();
-            let mut seen = HashSet::new();
-            for ed in editors {
-                if ed.is_empty() || !seen.insert(ed.clone()) {
-                    continue;
+            match &remote_state {
+                RemoteOpenState::LocalExec => {
+                    for ed in editors {
+                        let sym = if ed == "file-manager" {
+                            "folder"
+                        } else {
+                            "chevron.left.forwardslash.chevron.right"
+                        };
+                        menu = menu.item(
+                            PopupItem::new(format!("editor:{ed}"), editor_display_label(&ed))
+                                .checked(primary_editor.as_deref() == Some(ed.as_str()))
+                                .symbol(sym),
+                        );
+                    }
+                    menu = menu.separator().item(
+                        PopupItem::new("copy-path", "Copy workspace path")
+                            .symbol("doc.on.doc")
+                            .enabled(has_cwd),
+                    );
                 }
-                let sym = if ed == "file-manager" {
-                    "folder"
-                } else {
-                    "chevron.left.forwardslash.chevron.right"
-                };
-                menu = menu.item(
-                    PopupItem::new(format!("editor:{ed}"), editor_display_label(&ed))
-                        .checked(ed == primary_editor)
-                        .symbol(sym),
-                );
+                RemoteOpenState::RemoteLinks(host) => {
+                    if editors.is_empty() {
+                        menu = menu.item(
+                            PopupItem::new("no-editors", "No local SSH-capable editors found")
+                                .enabled(false),
+                        );
+                    } else {
+                        for ed in editors {
+                            menu = menu.item(
+                                PopupItem::new(format!("editor:{ed}"), editor_display_label(&ed))
+                                    .checked(primary_editor.as_deref() == Some(ed.as_str()))
+                                    .symbol("chevron.left.forwardslash.chevron.right"),
+                            );
+                        }
+                        menu = menu.item(
+                            PopupItem::new(
+                                "ssh-hint",
+                                format!("Opens over SSH ({})", host.display_destination()),
+                            )
+                            .symbol("network")
+                            .enabled(false),
+                        );
+                    }
+                    menu = menu
+                        .separator()
+                        .item(
+                            PopupItem::new("copy-path", "Copy workspace path")
+                                .symbol("doc.on.doc")
+                                .enabled(has_cwd),
+                        )
+                        .item(
+                            PopupItem::new("copy-ssh", "Copy SSH command")
+                                .symbol("terminal")
+                                .enabled(has_cwd),
+                        )
+                        .item(
+                            PopupItem::new("open-terminal", "Open remote terminal")
+                                .symbol("terminal")
+                                .enabled(can_terminal),
+                        );
+                }
+                RemoteOpenState::RemoteUnavailable => {
+                    let env_label = s.active_environment_display_label();
+                    menu = menu
+                        .item(
+                            PopupItem::new("no-ssh", format!("No SSH route to {env_label}"))
+                                .symbol("network.slash")
+                                .enabled(false),
+                        )
+                        .separator()
+                        .item(
+                            PopupItem::new("copy-path", "Copy workspace path")
+                                .symbol("doc.on.doc")
+                                .enabled(has_cwd),
+                        )
+                        .item(
+                            PopupItem::new("open-terminal", "Open remote terminal")
+                                .symbol("terminal")
+                                .enabled(can_terminal),
+                        );
+                }
             }
             tx.popup_menu(
                 menu,
                 "card-editor-menu-toggle",
-                |s: &mut AppState, picked, _| {
+                |s: &mut AppState, picked, tx: &mut Tx| {
                     s.thread_card_menu = None;
-                    if let Some(ed) = picked.and_then(|id| id.strip_prefix("editor:")) {
-                        s.open_in_editor(Some(ed.to_owned()));
+                    let Some(id) = picked else {
+                        return;
+                    };
+                    match id {
+                        "copy-path" => s.copy_active_workspace_path(tx),
+                        "copy-ssh" => s.copy_active_ssh_command(tx),
+                        "open-terminal" => {
+                            s.open_right_panel_terminal();
+                            s.apply_pending_layout_effects(tx);
+                        }
+                        other => {
+                            if let Some(ed) = other.strip_prefix("editor:") {
+                                s.open_in_editor(Some(ed.to_owned()));
+                            }
+                        }
                     }
                 },
             );

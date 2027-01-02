@@ -9,22 +9,22 @@ use rune::{
 };
 use rune_kit::{Kit, Placement};
 
-use crate::app::{
-    AppState, ThreadCardMenu,
-};
+use crate::app::{AppState, RemoteOpenState, ThreadCardMenu};
 use crate::protocol::{
     PullRequestCheck, ResolvedThreadPr, ThreadShell, editor_display_label, middle_truncate,
     pr_is_behind, pr_mergeability_is_blocked, pr_mergeability_is_conflicting,
-    pr_mergeability_is_known, pr_token_eq,
+    pr_mergeability_is_known, pr_token_eq, single_line_title,
 };
+use crate::ui::composer::subagent_row;
 use crate::ui::inspector::BranchPicker;
 use crate::ui::prs_issues_view::eq_folded;
 use crate::ui::theme::{
-    FastHasher, ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_CHEVRON_UP, ICON_COMPOSE, ICON_DIFF, ICON_FOLDER_GIT, ICON_MONITOR, ICON_PR,
-    CONTROL_H_LG, ICON_PR_MERGED, ICON_WRENCH, SCROLL_FADE, TabStop as _, diff_stat, editor_icon,
-    elevate_floating, group_label, h_hairline, icon_tile, icon_tooltip, is_dark, loading_spinner,
-    merged_color, meta_font, meta_medium_font, num, pr_look, pr_state_rank,
+    CONTROL_H_LG, FastHasher, ICON_ALERT_TRIANGLE, ICON_ARROW_UP, ICON_BRANCH, ICON_CHEVRON_DOWN,
+    ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_COMPOSE, ICON_COPY, ICON_CPU, ICON_DIFF,
+    ICON_FOLDER_GIT, ICON_MONITOR, ICON_PR, ICON_PR_MERGED, ICON_WRENCH, SCROLL_FADE,
+    TabStop as _, diff_stat, editor_icon, elevate_floating, group_label, h_hairline, icon_tile,
+    icon_tooltip, is_dark, loading_spinner, merged_color, meta_font, meta_medium_font, num,
+    pr_look, pr_state_rank,
 };
 
 /// A commit on its line, for the menu of Git actions.
@@ -326,10 +326,13 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     }
     let thr = s.active_thread()?;
     let preparing_wt = s.is_active_thread_preparing_worktree();
-    let branch_open = !preparing_wt && s.thread_card_menu == Some(ThreadCardMenu::Branch);
+    let show_git_section = s.is_active_thread_git_card_shown(thr, preparing_wt);
+    let branch_open =
+        show_git_section && !preparing_wt && s.thread_card_menu == Some(ThreadCardMenu::Branch);
     if branch_open {
-        return Some(build_thread_workspace_card(s, thr, preparing_wt, true, true, k));
+        return Some(build_thread_workspace_card(s, thr, preparing_wt, show_git_section, true, true, k));
     }
+    let remote_open = s.remote_open_state();
     let primary_editor = s.primary_editor_id();
     let (branch_raw, wt_setup_failed) = branch_status(s, thr, preparing_wt);
     let (changes_base_label, ins, del) = s.resolved_vcs_changes();
@@ -347,7 +350,10 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     s.pull_requests.rev().hash(&mut vh);
     s.master_feed.rev.hash(&mut vh);
     s.environment.label.hash(&mut vh);
+    remote_open.hash(&mut vh);
     primary_editor.hash(&mut vh);
+    show_git_section.hash(&mut vh);
+    s.active_workspace_cwd().is_some().hash(&mut vh);
     preparing_wt.hash(&mut vh);
     wt_setup_failed.hash(&mut vh);
     branch_raw.hash(&mut vh);
@@ -418,6 +424,26 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     for sc in &side_chats {
         (sc.id.as_str(), sc.title.as_str(), sc.is_busy()).hash(&mut vh);
     }
+    let parent_thr = s.parent_thread_of(thr);
+    parent_thr
+        .map(|p| (p.id.as_str(), p.title.as_str()))
+        .hash(&mut vh);
+    let subagents = s.child_subagent_threads(&thr.id);
+    subagents.len().hash(&mut vh);
+    s.can("orchestration:operate").hash(&mut vh);
+    for sub in &subagents {
+        (
+            sub.id.as_str(),
+            sub.title.as_str(),
+            sub.pending_runtime_request.is_some(),
+            sub.is_busy(),
+            sub.is_waiting(),
+            s.is_thread_effectively_busy(&sub.id),
+            s.can_stop_subagent_child(&sub.id),
+            sub.model_selection.provider_label(),
+        )
+            .hash(&mut vh);
+    }
     s.connection.is_live().hash(&mut vh);
     if let Some(res) = s.fresh_host_resources() {
         1u8.hash(&mut vh);
@@ -433,7 +459,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     }
     let card_ver = vh.finish();
     Some(crate::ui::custom::memo("thread-workspace-card", card_ver, || {
-        build_thread_workspace_card(s, thr, preparing_wt, false, false, k)
+        build_thread_workspace_card(s, thr, preparing_wt, show_git_section, false, false, k)
     }))
 }
 
@@ -441,6 +467,7 @@ fn build_thread_workspace_card(
     s: &AppState,
     thr: &ThreadShell,
     preparing_wt: bool,
+    show_git_section: bool,
     branch_open: bool,
     set_root_key: bool,
     k: &Kit,
@@ -452,8 +479,8 @@ fn build_thread_workspace_card(
     } else {
         s.environment.label.clone()
     };
+    let remote_open = s.remote_open_state();
     let primary_editor = s.primary_editor_id();
-    let editor_label = editor_display_label(&primary_editor).to_owned();
 
     let (branch_raw, wt_setup_failed) = branch_status(s, thr, preparing_wt);
     let branch_display = middle_truncate(&branch_raw, 28);
@@ -495,8 +522,60 @@ fn build_thread_workspace_card(
             ),
     );
 
-    // Row 2: Open in Editor + chevron dropdown
+    // Row 2: Open in Editor (local RPC or local SSH deep link) / Copy workspace path fallback
     let editor_open = s.thread_card_menu == Some(ThreadCardMenu::Editor);
+    let primary_row = if let Some(ed) = primary_editor.as_deref() {
+        let editor_label = editor_display_label(ed);
+        let button_text = format!("Open in {editor_label}");
+        let aria_label = match &remote_open {
+            RemoteOpenState::RemoteLinks(host) => {
+                format!("{button_text} over SSH ({})", host.display_destination())
+            }
+            _ => button_text.clone(),
+        };
+        row()
+            .key("card-open-editor")
+            .role("button")
+            .label(aria_label)
+            .grow(1.0)
+            .shrink()
+            .h_full()
+            .gap(10.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut AppState| s.open_in_editor(None))
+            .child(icon(editor_icon(ed), 14.5).color(c.text_base))
+            .child(
+                text(button_text)
+                    .font(k.ty.ui)
+                    .color(c.text_base)
+                    .truncate(),
+            )
+    } else {
+        row()
+            .key("card-open-editor")
+            .role("button")
+            .label("Copy workspace path")
+            .grow(1.0)
+            .shrink()
+            .h_full()
+            .gap(10.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.copy_active_workspace_path(tx))
+            .child(icon(&ICON_COPY, 14.0).color(c.text_muted))
+            .child(
+                text("Copy workspace path")
+                    .font(k.ty.ui)
+                    .color(c.text_base)
+                    .truncate(),
+            )
+    };
+    let editor_menu_tooltip = if primary_editor.is_some() {
+        "Choose editor"
+    } else {
+        "Workspace open options"
+    };
     top_section = top_section.child(
         row()
             .w_full()
@@ -512,31 +591,12 @@ fn build_thread_workspace_card(
                 Color::TRANSPARENT
             })
             .hover_fill(c.layer_02)
-            .child(
-                row()
-                    .key("card-open-editor")
-                    .role("button")
-                    .label(format!("Open in {editor_label}"))
-                    .grow(1.0)
-                    .shrink()
-                    .h_full()
-                    .gap(10.0)
-                    .center_y()
-                    .cursor(Cursor::Pointer)
-                    .on_press(|s: &mut AppState| s.open_in_editor(None))
-                    .child(icon(editor_icon(&primary_editor), 14.5).color(c.text_base))
-                    .child(
-                        text(format!("Open in {editor_label}"))
-                            .font(k.ty.ui)
-                            .color(c.text_base)
-                            .truncate(),
-                    ),
-            )
+            .child(primary_row)
             .child(
                 icon_tile(
                     22.0,
                     k.radius.xs,
-                    "Choose editor",
+                    editor_menu_tooltip,
                     if editor_open {
                         &ICON_CHEVRON_UP
                     } else {
@@ -569,78 +629,6 @@ fn build_thread_workspace_card(
         k,
     ));
 
-    // Bottom Git Section
-    let mut git_section = col().w_full().px(8.0).py(8.0).gap(2.0);
-
-    // Row 4: Branch switcher (or live worktree creation status while provisioning)
-    git_section = git_section.child(if preparing_wt {
-        row()
-            .key("card-branch-toggle")
-            .w_full()
-            .h(ROW_H)
-            .px(8.0)
-            .gap(10.0)
-            .radius(k.radius.md)
-            .center_y()
-            .child(if wt_setup_failed {
-                icon(&ICON_ALERT_TRIANGLE, 14.0).color(c.danger.fg)
-            } else {
-                loading_spinner(13.5, c.text_muted)
-            })
-            .child(
-                text(branch_display)
-                    .grow(1.0)
-                    .shrink()
-                    .font(k.ty.ui)
-                    .color(if wt_setup_failed {
-                        c.danger.fg
-                    } else {
-                        c.text_muted
-                    })
-                    .truncate(),
-            )
-    } else {
-        card_toggle_row(
-            "card-branch-toggle",
-            format!("Branch {branch_raw}"),
-            &ICON_BRANCH,
-            c.text_muted,
-            branch_display,
-            branch_open,
-            |s: &mut AppState, tx: &mut Tx| {
-                s.toggle_thread_card_menu(ThreadCardMenu::Branch);
-                if s.thread_card_menu == Some(ThreadCardMenu::Branch) {
-                    s.refresh_vcs();
-                    tx.focus("card-branch-filter", false);
-                }
-            },
-            k,
-        )
-    });
-
-    if branch_open {
-        let submenu = col()
-            .key("card-branch-submenu")
-            .w_full()
-            .px(6.0)
-            .py(6.0)
-            .radius(k.radius.md)
-            .fill(c.bg_deep)
-            .border(1.0, c.border_weak)
-            .child(
-                BranchPicker {
-                    prefix: "card-branch",
-                    max_h: 180.0,
-                    filter: |s| &s.branch_filter,
-                    filter_mut: |s| &mut s.branch_filter,
-                    close: Some(|s| s.thread_card_menu = None),
-                }
-                .build(s, k),
-            );
-        git_section = git_section.child(submenu);
-    }
-
-    // Row 5: the branch's pull request, which opens it
     let same_pr = |a: &crate::protocol::ResolvedThreadPr, b: &crate::protocol::ResolvedThreadPr| {
         a.number == b.number
             && (a.repository.is_empty()
@@ -653,130 +641,11 @@ fn build_thread_workspace_card(
         .map(|pr| s.resolved_live_thread_pr(Some(thr), &pr))
         .collect();
     let branch_pr = s.vcs_pull_request();
-    let branch_pr_apart = !linked_prs.is_empty()
-        && branch_pr.as_ref().is_some_and(|pr| !linked_prs.iter().any(|p| same_pr(p, pr)));
-    if let Some(pr) = branch_pr.clone() {
-        let pr = linked_prs
-            .iter()
-            .find(|p| same_pr(p, &pr))
-            .cloned()
-            .unwrap_or_else(|| s.resolved_live_thread_pr(Some(thr), &pr));
-        let (pr_icon, pr_color, health) = pr_health_visual(s, Some(thr), &pr, k);
-        let state = match health {
-            "Merged" | "Closed" | "Draft" => health,
-            _ => s
-                .vcs_status
-                .as_ref()
-                .and_then(|status| status.pr.as_ref())
-                .map(|pr| pr.state.as_str())
-                .filter(|state| !state.is_empty())
-                .unwrap_or("open"),
-        };
-        let badge = pr_state_badge(state, k);
-        // Beside others linked to the thread, it says whose it is.
-        let label = if branch_pr_apart {
-            format!("Branch PR #{}", pr.number)
-        } else {
-            format!("PR #{}", pr.number)
-        };
-        let tid = thr.id.clone();
-        git_section = git_section.child(
-            row()
-                .key("card-branch-pr")
-                .role("button")
-                .label(format!("Open pull request #{}", pr.number))
-                .tab_stop(k)
-                .w_full()
-                .h(ROW_H)
-                .px(8.0)
-                .gap(10.0)
-                .radius(k.radius.md)
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_02)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_thread_pr(Some(tid.clone()), pr.clone());
-                    s.apply_pending_layout_effects(tx);
-                })
-                .child(icon(pr_icon, 14.0).color(pr_color))
-                .child(
-                    text(label)
-                        .grow(1.0)
-                        .shrink()
-                        .font(k.ty.ui)
-                        .color(c.text_base)
-                        .truncate(),
-                )
-                .child(badge)
-                .child(icon(&ICON_CHEVRON_RIGHT, TRAILING_GLYPH).color(c.text_faint)),
-        );
-    }
-
-    // Row 6: Commit & push (native menu)
-    let git_open = s.thread_card_menu == Some(ThreadCardMenu::Git);
-    let git_label = if branch_pr.is_some() {
-        "Commit & push"
-    } else {
-        "Commit, push & PR"
-    };
-    git_section = git_section.child(card_toggle_row(
-        "card-git-toggle",
-        git_label,
-        &ICON_COMMIT,
-        c.text_muted,
-        git_label,
-        git_open,
-        |s: &mut AppState, tx: &mut Tx| {
-            crate::ui::native_menus::open_workspace_card_menu(s, ThreadCardMenu::Git, tx);
-        },
-        k,
-    ));
-
-    // Row 7: Changes vs origin/... +N -M
-    git_section = git_section.child(
-        row()
-            .key("card-changes-btn")
-            .role("button")
-            .label("View thread changes")
-            .w_full()
-            .h(ROW_H)
-            .px(8.0)
-            .gap(10.0)
-            .radius(k.radius.md)
-            .center_y()
-            .cursor(Cursor::Pointer)
-            .hover_fill(c.layer_02)
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                if s.is_master_focused_thread_chat_sheet_open()
-                    && let Some((env, tid)) = s
-                        .master_top_sheet_thread()
-                        .map(|(e, t)| (e.to_owned(), t.to_owned()))
-                {
-                    s.master_peek_diff(env, tid);
-                    s.focus_active_master_composer_in_window(tx);
-                } else {
-                    s.open_right_panel_diff();
-                    s.apply_pending_layout_effects(tx);
-                }
-            })
-            .child(icon(&ICON_DIFF, 14.0).color(c.text_muted))
-            .child(text("Changes").font(k.ty.ui).color(c.text_base).shrink_by(0.0))
-            .child(
-                text(changes_base_label)
-                    .grow(1.0)
-                    .shrink()
-                    .font(meta_font(k))
-                    .color(c.text_faint)
-                    .truncate(),
-            )
-            .child(if ins + del > 0 {
-                diff_stat(ins, del, k)
-            } else if preparing_wt {
-                text("Pending").font(meta_font(k)).color(c.text_faint).shrink_by(0.0)
-            } else {
-                text("None").font(meta_font(k)).color(c.text_faint).shrink_by(0.0)
-            }),
-    );
+    let branch_pr_apart = show_git_section
+        && !linked_prs.is_empty()
+        && branch_pr
+            .as_ref()
+            .is_some_and(|pr| !linked_prs.iter().any(|p| same_pr(p, pr)));
 
     let mut card_col = col()
         .w_full()
@@ -787,9 +656,208 @@ fn build_thread_workspace_card(
         .radius(k.radius.lg)
         .fill(c.surface_float)
         .border(1.0, c.border_weak)
-        .child(top_section)
-        .child(h_hairline(k))
-        .child(git_section);
+        .child(top_section);
+
+    if show_git_section {
+        // Bottom Git Section
+        let mut git_section = col().w_full().px(8.0).py(8.0).gap(2.0);
+
+        // Row 4: Branch switcher (or live worktree creation status while provisioning)
+        git_section = git_section.child(if preparing_wt {
+            row()
+                .key("card-branch-toggle")
+                .w_full()
+                .h(ROW_H)
+                .px(8.0)
+                .gap(10.0)
+                .radius(k.radius.md)
+                .center_y()
+                .child(if wt_setup_failed {
+                    icon(&ICON_ALERT_TRIANGLE, 14.0).color(c.danger.fg)
+                } else {
+                    loading_spinner(13.5, c.text_muted)
+                })
+                .child(
+                    text(branch_display)
+                        .grow(1.0)
+                        .shrink()
+                        .font(k.ty.ui)
+                        .color(if wt_setup_failed {
+                            c.danger.fg
+                        } else {
+                            c.text_muted
+                        })
+                        .truncate(),
+                )
+        } else {
+            card_toggle_row(
+                "card-branch-toggle",
+                format!("Branch {branch_raw}"),
+                &ICON_BRANCH,
+                c.text_muted,
+                branch_display,
+                branch_open,
+                |s: &mut AppState, tx: &mut Tx| {
+                    s.toggle_thread_card_menu(ThreadCardMenu::Branch);
+                    if s.thread_card_menu == Some(ThreadCardMenu::Branch) {
+                        s.refresh_vcs();
+                        tx.focus("card-branch-filter", false);
+                    }
+                },
+                k,
+            )
+        });
+
+        if branch_open {
+            let submenu = col()
+                .key("card-branch-submenu")
+                .w_full()
+                .px(6.0)
+                .py(6.0)
+                .radius(k.radius.md)
+                .fill(c.bg_deep)
+                .border(1.0, c.border_weak)
+                .child(
+                    BranchPicker {
+                        prefix: "card-branch",
+                        max_h: 180.0,
+                        filter: |s| &s.branch_filter,
+                        filter_mut: |s| &mut s.branch_filter,
+                        close: Some(|s| s.thread_card_menu = None),
+                    }
+                    .build(s, k),
+                );
+            git_section = git_section.child(submenu);
+        }
+
+        // Row 5: the branch's pull request, which opens it
+        if let Some(pr) = branch_pr.clone() {
+            let pr = linked_prs
+                .iter()
+                .find(|p| same_pr(p, &pr))
+                .cloned()
+                .unwrap_or_else(|| s.resolved_live_thread_pr(Some(thr), &pr));
+            let (pr_icon, pr_color, health) = pr_health_visual(s, Some(thr), &pr, k);
+            let state = match health {
+                "Merged" | "Closed" | "Draft" => health,
+                _ => s
+                    .vcs_status
+                    .as_ref()
+                    .and_then(|status| status.pr.as_ref())
+                    .map(|pr| pr.state.as_str())
+                    .filter(|state| !state.is_empty())
+                    .unwrap_or("open"),
+            };
+            let badge = pr_state_badge(state, k);
+            // Beside others linked to the thread, it says whose it is.
+            let label = if branch_pr_apart {
+                format!("Branch PR #{}", pr.number)
+            } else {
+                format!("PR #{}", pr.number)
+            };
+            let tid = thr.id.clone();
+            git_section = git_section.child(
+                row()
+                    .key("card-branch-pr")
+                    .role("button")
+                    .label(format!("Open pull request #{}", pr.number))
+                    .tab_stop(k)
+                    .w_full()
+                    .h(ROW_H)
+                    .px(8.0)
+                    .gap(10.0)
+                    .radius(k.radius.md)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(c.layer_02)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_thread_pr(Some(tid.clone()), pr.clone());
+                        s.apply_pending_layout_effects(tx);
+                    })
+                    .child(icon(pr_icon, 14.0).color(pr_color))
+                    .child(
+                        text(label)
+                            .grow(1.0)
+                            .shrink()
+                            .font(k.ty.ui)
+                            .color(c.text_base)
+                            .truncate(),
+                    )
+                    .child(badge)
+                    .child(icon(&ICON_CHEVRON_RIGHT, TRAILING_GLYPH).color(c.text_faint)),
+            );
+        }
+
+        // Row 6: Commit & push (native menu)
+        let git_open = s.thread_card_menu == Some(ThreadCardMenu::Git);
+        let git_label = if branch_pr.is_some() {
+            "Commit & push"
+        } else {
+            "Commit, push & PR"
+        };
+        git_section = git_section.child(card_toggle_row(
+            "card-git-toggle",
+            git_label,
+            &ICON_COMMIT,
+            c.text_muted,
+            git_label,
+            git_open,
+            |s: &mut AppState, tx: &mut Tx| {
+                crate::ui::native_menus::open_workspace_card_menu(s, ThreadCardMenu::Git, tx);
+            },
+            k,
+        ));
+
+        // Row 7: Changes vs origin/... +N -M
+        git_section = git_section.child(
+            row()
+                .key("card-changes-btn")
+                .role("button")
+                .label("View thread changes")
+                .w_full()
+                .h(ROW_H)
+                .px(8.0)
+                .gap(10.0)
+                .radius(k.radius.md)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    if s.is_master_focused_thread_chat_sheet_open()
+                        && let Some((env, tid)) = s
+                            .master_top_sheet_thread()
+                            .map(|(e, t)| (e.to_owned(), t.to_owned()))
+                    {
+                        s.master_peek_diff(env, tid);
+                        s.focus_active_master_composer_in_window(tx);
+                    } else {
+                        s.open_right_panel_diff();
+                        s.apply_pending_layout_effects(tx);
+                    }
+                })
+                .child(icon(&ICON_DIFF, 14.0).color(c.text_muted))
+                .child(text("Changes").font(k.ty.ui).color(c.text_base).shrink_by(0.0))
+                .child(
+                    text(changes_base_label)
+                        .grow(1.0)
+                        .shrink()
+                        .font(meta_font(k))
+                        .color(c.text_faint)
+                        .truncate(),
+                )
+                .child(if ins + del > 0 {
+                    diff_stat(ins, del, k)
+                } else if preparing_wt {
+                    text("Pending").font(meta_font(k)).color(c.text_faint).shrink_by(0.0)
+                } else {
+                    text("None").font(meta_font(k)).color(c.text_faint).shrink_by(0.0)
+                }),
+        );
+
+        card_col = card_col
+            .child(h_hairline(k).key("card-git-div"))
+            .child(git_section);
+    }
     if set_root_key {
         card_col = card_col.key("thread-workspace-card");
     }
@@ -1058,6 +1126,135 @@ fn build_thread_workspace_card(
             "card-sc-section",
             sc_header,
             sc_list,
+            k,
+        );
+    }
+
+    // Electron `ThreadRelationshipsControl`: Parent thread & Subagents (Lineage) section.
+    let parent_thr = s.parent_thread_of(thr);
+    let subagents = s.child_subagent_threads(&thr.id);
+    if parent_thr.is_some() || !subagents.is_empty() {
+        let running_subs = subagents
+            .iter()
+            .filter(|sub| {
+                sub.is_busy() || sub.is_waiting() || sub.pending_runtime_request.is_some()
+            })
+            .count();
+        let row_count = usize::from(parent_thr.is_some()) + subagents.len();
+        let label = match (parent_thr.is_some(), subagents.len()) {
+            (true, 0) => group_label("Parent thread", None, k),
+            (true, _) => group_label("Lineage", Some(row_count), k),
+            (false, 1) => group_label("Subagent", None, k),
+            (false, n) => group_label("Subagents", Some(n), k),
+        };
+        let lineage_header = row()
+            .key("card-lineage-hdr")
+            .w_full()
+            .px(16.0)
+            .pt(8.0)
+            .pb(4.0)
+            .center_y()
+            .child(label)
+            .children((running_subs > 0).then(|| {
+                row().grow(1.0).justify_end().child(
+                    text(format!("{running_subs} running"))
+                        .font(meta_font(k))
+                        .color(c.text_accent),
+                )
+            }));
+        let lineage_list_h =
+            pr_list_height(&vec![PrListRow::PullRequest; row_count], 140.0);
+        let mut lineage_list = col()
+            .key("card-lineage")
+            .w_full()
+            .h(lineage_list_h)
+            .shrink()
+            .min_h(LIST_MIN_H.min(lineage_list_h))
+            .px(8.0)
+            .pb(PR_LIST_PAD)
+            .gap(PR_ROW_GAP)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_edge_fade(SCROLL_FADE);
+        if let Some(parent) = parent_thr {
+            let pid = parent.id.clone();
+            let ptitle_raw = single_line_title(&parent.title);
+            let ptitle = if ptitle_raw.is_empty() {
+                "Parent thread".to_owned()
+            } else {
+                ptitle_raw
+            };
+            let mut parent_row = row()
+                .key(format!("card-parent/{pid}"))
+                .role("button")
+                .label(format!("Open parent thread: {ptitle}"))
+                .tab_stop(k)
+                .w_full()
+                .h(PrListRow::PullRequest.height())
+                .shrink_by(0.0)
+                .px(8.0)
+                .gap(7.0)
+                .radius(k.radius.sm)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.select_thread(pid.clone());
+                    s.apply_pending_layout_effects(tx);
+                })
+                .child(icon(&ICON_ARROW_UP, 12.0).color(c.icon_muted))
+                .child(
+                    text(ptitle)
+                        .grow(1.0)
+                        .shrink()
+                        .font(meta_font(k))
+                        .color(c.text_base)
+                        .truncate(),
+                );
+            if !subagents.is_empty() {
+                parent_row = parent_row.child(
+                    text("Parent")
+                        .font(meta_font(k))
+                        .color(c.text_faint)
+                        .shrink_by(0.0),
+                );
+            }
+            lineage_list = lineage_list.child(parent_row);
+        }
+        for sub in subagents {
+            let (st_label, st_color) = if sub.pending_runtime_request.is_some() {
+                ("Approval", c.warning.fg)
+            } else if sub.is_busy() {
+                ("Working", c.text_accent)
+            } else if sub.is_waiting() {
+                ("Waiting", c.text_muted)
+            } else {
+                ("Done", c.success.fg)
+            };
+            let item_row = subagent_row(
+                s,
+                sub,
+                "card-subagent",
+                |row| {
+                    row.h(PrListRow::PullRequest.height())
+                        .shrink_by(0.0)
+                        .gap(7.0)
+                        .radius(k.radius.sm)
+                        .hover_fill(c.layer_02)
+                },
+                icon(&ICON_CPU, 12.0).color(st_color),
+                (st_label, st_color),
+                k,
+            );
+            lineage_list = lineage_list.child(item_row.shrink_by(0.0));
+        }
+        card_col = card_list_section(
+            card_col,
+            "card-lineage-div",
+            "card-lineage-section",
+            lineage_header,
+            lineage_list,
             k,
         );
     }

@@ -840,3 +840,100 @@ fn relative_time_phrase_and_indefinite_snooze_match_upstream() {
     assert_eq!(format_snooze_wake_label_at(INDEFINITE_SNOOZE_UNTIL, now), "∞");
     assert_eq!(format_snooze_wake_label_at("2027-01-02T14:00:00Z", now), "2h");
 }
+
+#[test]
+fn remote_open_url_and_ssh_command_builders_match_upstream() {
+    assert_eq!(
+        build_remote_open_url("vscode", "sol", None, "/work/project", false).as_deref(),
+        Some("vscode://vscode-remote/ssh-remote+sol/work/project?windowId=_blank")
+    );
+    assert_eq!(
+        build_remote_open_url("cursor", "server", Some("admin-user"), "/tmp/my file.md", true)
+            .as_deref(),
+        Some("cursor://vscode-remote/ssh-remote+admin-user%40server/tmp/my%20file.md:1:1")
+    );
+    // Destinations containing `+` fall back to VS Code's hex-encoded JSON authority.
+    let plus_url =
+        build_remote_open_url("vscode", "box.ts.net", Some("dev+ops"), "/srv/app", false).unwrap();
+    assert!(plus_url.starts_with("vscode://vscode-remote/ssh-remote+7b"));
+    assert!(plus_url.ends_with("/srv/app?windowId=_blank"));
+
+    assert_eq!(
+        build_remote_open_url("zed", "workstation.ts.net", Some("alice"), "/Users/alice/r3", false)
+            .as_deref(),
+        Some("zed://ssh/alice@workstation.ts.net/Users/alice/r3")
+    );
+    assert_eq!(
+        build_remote_open_url("zed", "winbox", None, r"C:\Users\dev\repo", false).as_deref(),
+        Some("zed://ssh/winbox/Users/dev/repo")
+    );
+    assert_eq!(
+        build_remote_open_url("zed", "box:2222", None, "/tmp/repo", false),
+        None
+    );
+
+    let jb = build_remote_open_url(
+        "rustrover",
+        "workstation.local",
+        Some("alice"),
+        "/Users/alice/r3",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        jb,
+        "jetbrains://gateway/ssh/environment?h=workstation.local&launchIde=true&ideHint=RR&projectHint=%2FUsers%2Falice%2Fr3&u=alice"
+    );
+
+    assert_eq!(build_remote_open_url("file-manager", "sol", None, "/tmp", false), None);
+    assert_eq!(build_remote_open_url("antigravity", "sol", None, "/tmp", false), None);
+
+    // Safe validator rejects non-editor schemes, embedded credentials, Zed ports, and missing JetBrains host.
+    for bad in [
+        "https://example.com/repo",
+        "javascript:alert(1)",
+        "vscode://user:pass@vscode-remote/ssh-remote+sol/tmp",
+        "zed://ssh/sol:2222/tmp",
+        "jetbrains://gateway/ssh/environment?launchIde=true",
+        "cursor://file/tmp/a.rs",
+    ] {
+        assert_eq!(safe_remote_editor_url(bad), None, "must reject {bad}");
+    }
+
+    assert_eq!(
+        build_ssh_cd_command("workstation.local", Some("alice"), None, "/Users/alice/r3").as_deref(),
+        Some("ssh -t -- alice@workstation.local 'cd -- /Users/alice/r3 && exec \"${SHELL:-/bin/sh}\" -l'")
+    );
+    assert_eq!(
+        build_ssh_cd_command("studio", Some("alice"), Some(2222), "/Users/alice/it's a repo")
+            .as_deref(),
+        Some(
+            r#"ssh -p 2222 -t -- alice@studio 'cd -- '\''/Users/alice/it'\''\'\'''\''s a repo'\'' && exec "${SHELL:-/bin/sh}" -l'"#
+        )
+    );
+    assert_eq!(build_ssh_cd_command("-oProxyCommand=evil", None, None, "/tmp"), None);
+
+    let snap: ServerConfigSnapshot = serde_json::from_value(serde_json::json!({
+        "availableEditors": ["file-manager"],
+        "remoteOpenTargets": [
+            { "kind": "tailscale", "host": "workstation.tailnet.ts.net", "username": "alice" },
+            { "kind": "mdns", "host": "Build-Studio.local" }
+        ]
+    }))
+    .expect("deserialize ServerConfigSnapshot with remoteOpenTargets");
+    assert_eq!(
+        snap.remote_open_targets,
+        Some(vec![
+            RemoteOpenTarget {
+                kind: "tailscale".to_owned(),
+                host: "workstation.tailnet.ts.net".to_owned(),
+                username: Some("alice".to_owned()),
+            },
+            RemoteOpenTarget {
+                kind: "mdns".to_owned(),
+                host: "Build-Studio.local".to_owned(),
+                username: None,
+            },
+        ])
+    );
+}

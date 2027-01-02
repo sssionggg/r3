@@ -1657,6 +1657,9 @@ impl AppState {
                 if !cfg.available_editors.is_empty() {
                     server.live.available_editors = cfg.available_editors;
                 }
+                if let Some(targets) = cfg.remote_open_targets {
+                    server.live.remote_open_targets = targets;
+                }
                 server.live.default_models = crate::protocol::DefaultModels::from_settings(&cfg.settings);
                 let parsed = crate::protocol::ServerRuntimeSettings::from_settings(&cfg.settings);
                 server.live.fast_worktree_checkout = parsed.fast_worktree_checkout;

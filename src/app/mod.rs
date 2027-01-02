@@ -814,6 +814,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub electron_fonts_applied: bool,
     pub thread_card_menu: Option<ThreadCardMenu>,
     pub available_editors: Vec<String>,
+    pub remote_open_targets: Vec<crate::protocol::RemoteOpenTarget>,
+    pub local_remote_editors: Vec<String> = types::default_local_remote_editors(),
     pub preferred_editor: Option<String>,
     /// Live host CPU/memory/IO/disk pressure streamed by `subscribeServerConfig`.
     pub host_pressure: Option<HostPressure>,
@@ -2553,6 +2555,7 @@ impl AppState {
         self.thread_tool_overrides_saving.clear();
         self.reset_thread_find_server_state();
         self.direct_endpoints.clear();
+        self.remote_open_targets.clear();
         if !same_environment {
             self.active_route_id = None;
             self.refused_route_ids.clear();
