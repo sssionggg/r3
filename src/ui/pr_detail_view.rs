@@ -2638,6 +2638,7 @@ fn status_card(
     if let Some(tid) = view.thread_id.as_deref()
         && !linked_threads.iter().any(|t| t.id == tid)
         && let Some(thr) = s.thread_in_env(eid, tid)
+        && thr.deleted_at.is_none()
         && !thr.is_side_chat()
     {
         linked_threads.insert(0, thr);
@@ -2681,7 +2682,7 @@ fn status_card(
 
     let mut active_threads = Vec::new();
     let mut idle_threads = Vec::new();
-    if linked_threads.len() > 1 {
+    if !linked_threads.is_empty() {
         let (mut active_list, mut idle_list): (Vec<&ThreadShell>, Vec<&ThreadShell>) =
             linked_threads
                 .into_iter()
@@ -2692,6 +2693,7 @@ fn status_card(
         for t in ordered.iter().take(LINKED_THREADS_SHOWN) {
             let state = agent_state(t, now_secs, k);
             let active = state.is_some();
+            let archived = t.is_archived();
             let title = if t.title.trim().is_empty() {
                 "Linked thread".to_owned()
             } else {
@@ -2744,10 +2746,16 @@ fn status_card(
                     .shrink()
                     .min_w(0.0)
                     .font(if active { k.ty.ui_medium } else { k.ty.ui })
-                    .color(if active { c.text_strong } else { c.text_muted })
+                    .color(if active {
+                        c.text_strong
+                    } else if archived {
+                        c.text_muted
+                    } else {
+                        c.text_base
+                    })
                     .truncate(),
             )
-            .children(state)
+            .children(state.or_else(|| archived.then(|| faint_meta("Archived", k))))
             .child(trailing);
             if active {
                 active_threads.push(thread);
