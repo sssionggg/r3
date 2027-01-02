@@ -242,6 +242,109 @@ pub(super) fn project_burn(
     }
 }
 
+fn is_antigravity_provider(prov: &ServerProvider) -> bool {
+    let driver_key = if prov.driver.is_empty() {
+        prov.instance_id.as_str()
+    } else {
+        prov.driver.as_str()
+    };
+    driver_key.to_ascii_lowercase().contains("antigravity")
+}
+
+fn is_weekly_window(win: &ServerProviderUsageWindow) -> bool {
+    if win.window_duration_mins == Some(10_080) || win.kind.eq_ignore_ascii_case("weekly") {
+        return true;
+    }
+    if win.window_duration_mins.is_some() {
+        return false;
+    }
+    let label = win.label.to_ascii_lowercase();
+    let id = win.id.to_ascii_lowercase();
+    label.contains("weekly")
+        || label.contains("7-day")
+        || label.contains("7 day")
+        || id.contains("weekly")
+        || id.contains("seven_day")
+}
+
+/// Ranks a provider's windows so primary / account-wide pools win over scoped or third-party
+/// pools:
+/// - `0`: primary pool (Antigravity's `gemini-*` / `"Weekly"`, Claude's `seven_day`, or an
+///   unscoped `"Weekly"` / `"Weekly limit"` window)
+/// - `1`: neutral / unrecognized pool
+/// - `2`: scoped or secondary pool (Antigravity's `3p-*` / Claude & GPT, Claude's `seven_day_*`
+///   model-scoped weekly limits)
+fn window_pool_rank(prov: &ServerProvider, win: &ServerProviderUsageWindow) -> u8 {
+    let id = win.id.trim().to_ascii_lowercase();
+    let label = win.label.trim().to_ascii_lowercase();
+    if is_antigravity_provider(prov) {
+        if id == "gemini"
+            || id.starts_with("gemini-")
+            || label == "session"
+            || label == "weekly"
+            || label.starts_with("gemini ")
+            || label.starts_with("gemini·")
+            || label.starts_with("gemini ·")
+        {
+            return 0;
+        }
+        if id == "3p"
+            || id.starts_with("3p-")
+            || label.starts_with("claude and gpt")
+            || label.contains("claude")
+            || label.contains("gpt")
+            || label.contains("third-party")
+            || label.contains("third party")
+        {
+            return 2;
+        }
+        return 1;
+    }
+    if id == "seven_day" || id == "weekly" || label == "weekly" || label == "weekly limit" {
+        return 0;
+    }
+    if id.starts_with("seven_day_") {
+        return 2;
+    }
+    1
+}
+
+fn default_active_window<'a>(
+    prov: &ServerProvider,
+    windows: &'a [ServerProviderUsageWindow],
+) -> &'a ServerProviderUsageWindow {
+    // Default every provider to its primary weekly (7d) window when available, preferring
+    // account-wide / primary pools over model-scoped or third-party weekly windows.
+    if let Some(win) = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| is_weekly_window(w))
+        .min_by_key(|(idx, w)| {
+            (
+                window_pool_rank(prov, w),
+                w.window_duration_mins != Some(10_080),
+                *idx,
+            )
+        })
+        .map(|(_, w)| w)
+    {
+        return win;
+    }
+    // Providers without a weekly window (e.g. monthly-only or session-only plans) fall back to
+    // their longest primary window, breaking ties in favor of the first window rather than last.
+    windows
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, w)| {
+            (
+                std::cmp::Reverse(window_pool_rank(prov, w)),
+                w.window_duration_mins.unwrap_or(0),
+                std::cmp::Reverse(*idx),
+            )
+        })
+        .map_or(&windows[0], |(_, w)| w)
+}
+
 fn pick_active_window<'a>(
     s: &AppState,
     prov: &'a ServerProvider,
@@ -252,12 +355,7 @@ fn pick_active_window<'a>(
     {
         return found;
     }
-    // Default to the longest window (e.g. Weekly limit) so the burndown hero matches the weekly
-    // pace view by default, falling back to the first window.
-    windows
-        .iter()
-        .max_by_key(|w| w.window_duration_mins.unwrap_or(0))
-        .unwrap_or(&windows[0])
+    default_active_window(prov, windows)
 }
 
 fn burndown_title_label(win: &ServerProviderUsageWindow, provider_name: &str) -> String {
@@ -737,5 +835,114 @@ mod tests {
         assert!((end_x2 - 0.625).abs() < 0.005);
         assert_eq!(end_rem2, 0.0);
         assert_eq!(eta2, Some(12_500));
+    }
+
+    fn mk_win(
+        id: &str,
+        kind: &str,
+        label: &str,
+        mins: Option<u64>,
+    ) -> ServerProviderUsageWindow {
+        ServerProviderUsageWindow {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            label: label.to_owned(),
+            used_percent: 25.0,
+            resets_at: None,
+            overage_allowed: None,
+            window_duration_mins: mins,
+        }
+    }
+
+    fn mk_prov(instance_id: &str, driver: &str) -> ServerProvider {
+        ServerProvider {
+            instance_id: instance_id.to_owned(),
+            driver: driver.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn antigravity_defaults_to_primary_weekly_7d_window() {
+        let prov = mk_prov("antigravity-default", "antigravity");
+        let windows = vec![
+            mk_win("gemini-5h", "session", "Session", Some(300)),
+            mk_win("gemini-weekly", "weekly", "Weekly", Some(10_080)),
+            mk_win("3p-5h", "session", "Claude and GPT session", Some(300)),
+            mk_win("3p-weekly", "weekly", "Claude and GPT weekly", Some(10_080)),
+        ];
+        assert_eq!(default_active_window(&prov, &windows).id, "gemini-weekly");
+
+        // Still picks primary Gemini 7d weekly even if third-party windows arrive first.
+        let unsorted = vec![
+            mk_win("3p-weekly", "weekly", "Claude and GPT weekly", Some(10_080)),
+            mk_win("3p-5h", "session", "Claude and GPT session", Some(300)),
+            mk_win("gemini-5h", "session", "Session", Some(300)),
+            mk_win("gemini-weekly", "weekly", "Weekly", Some(10_080)),
+        ];
+        assert_eq!(default_active_window(&prov, &unsorted).id, "gemini-weekly");
+
+        // Works when server omits `window_duration_mins` and uses legacy dotted labels.
+        let legacy = vec![
+            mk_win("gemini-5h", "session", "Gemini · 5-hour", None),
+            mk_win("gemini-weekly", "weekly", "Gemini · Weekly", None),
+            mk_win("3p-weekly", "weekly", "Claude and GPT · Weekly", None),
+        ];
+        assert_eq!(default_active_window(&prov, &legacy).id, "gemini-weekly");
+    }
+
+    #[test]
+    fn all_providers_default_to_primary_weekly_window() {
+        // Claude: primary `seven_day` wins over model-scoped `seven_day_*` and `monthly_spend`,
+        // regardless of order or missing `window_duration_mins`.
+        let claude = mk_prov("claude-code", "claudeAgent");
+        let claude_wins = vec![
+            mk_win("five_hour", "session", "Session", Some(300)),
+            mk_win("seven_day_sonnet", "weekly", "Sonnet", Some(10_080)),
+            mk_win("seven_day", "weekly", "Weekly", Some(10_080)),
+            mk_win("monthly_spend", "monthly", "Monthly spend", Some(43_200)),
+        ];
+        assert_eq!(default_active_window(&claude, &claude_wins).id, "seven_day");
+
+        let claude_sparse = vec![
+            mk_win("five_hour", "session", "Session", None),
+            mk_win("seven_day", "weekly", "Weekly", None),
+        ];
+        assert_eq!(default_active_window(&claude, &claude_sparse).id, "seven_day");
+
+        // Codex: weekly `secondary` wins over 5h `primary` and monthly `individual`.
+        let codex = mk_prov("codex", "codex");
+        let codex_wins = vec![
+            mk_win("primary", "session", "Session", Some(300)),
+            mk_win("secondary", "weekly", "Weekly", Some(10_080)),
+            mk_win("individual", "monthly", "Monthly credit limit", Some(43_200)),
+        ];
+        assert_eq!(default_active_window(&codex, &codex_wins).id, "secondary");
+
+        // OpenCode: `go_weekly` wins over `go_rolling` and `go_monthly`.
+        let opencode = mk_prov("opencode", "opencode");
+        let opencode_wins = vec![
+            mk_win("go_rolling", "session", "Go session", Some(300)),
+            mk_win("go_weekly", "weekly", "Go weekly", Some(10_080)),
+            mk_win("go_monthly", "monthly", "Go monthly", Some(43_200)),
+        ];
+        assert_eq!(default_active_window(&opencode, &opencode_wins).id, "go_weekly");
+
+        // Muse: `weekly` wins over `session`.
+        let muse = mk_prov("muse", "muse");
+        let muse_wins = vec![
+            mk_win("session", "session", "Session", Some(300)),
+            mk_win("weekly", "weekly", "Weekly", Some(10_080)),
+        ];
+        assert_eq!(default_active_window(&muse, &muse_wins).id, "weekly");
+
+        // Monthly-only provider (e.g. Cursor / Copilot) falls back to its first longest window.
+        let cursor = mk_prov("cursor", "cursor");
+        let cursor_wins = vec![
+            mk_win("totalPercentUsed", "monthly", "Overall", Some(43_200)),
+            mk_win("autoPercentUsed", "monthly", "Cursor Models", Some(43_200)),
+            mk_win("apiPercentUsed", "monthly", "Other Models", Some(43_200)),
+        ];
+        assert_eq!(default_active_window(&cursor, &cursor_wins).id, "totalPercentUsed");
     }
 }
