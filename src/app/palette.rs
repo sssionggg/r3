@@ -2617,8 +2617,32 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('s') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.on_threads_page() {
-            s.toggle_settle_active_thread();
+        if !tx.key_repeat() {
+            if s.is_master_page_active() {
+                let _ = s.settle_active_hub_item(tx);
+            } else if s.on_threads_page() {
+                s.toggle_settle_active_thread();
+            }
+        }
+        return true;
+    }
+    if ev.is_command('l') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
+        if !tx.key_repeat() {
+            if s.is_master_page_active() {
+                let _ = s.open_active_hub_snooze_menu(tx);
+            } else if s.on_threads_page()
+                && let Some(thr) = s.active_thread()
+                && !thr.is_snoozed()
+                && s.can_snooze_thread(thr)
+            {
+                let tid = thr.id.clone();
+                let anchor = if s.thread_workspace_card_open || s.thread_card_popover {
+                    "card-actions-toggle".to_owned()
+                } else {
+                    "thread-card-toggle".to_owned()
+                };
+                crate::ui::native_menus::open_thread_snooze_menu(s, tid, anchor, tx);
+            }
         }
         return true;
     }
@@ -2885,7 +2909,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    // Master Control Center single-key triage (`j`/`k`/`Down`/`Up` peek, `r` reply, `e` settle, `Enter` open).
+    // Master Control Center bare-key triage (`j`/`k`/`Down`/`Up` focus/step, `r` reply, `u` unread, `z` undo clear read, `Enter` open).
     if s.handle_master_triage_key(ev, tx) {
         return true;
     }

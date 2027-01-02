@@ -814,7 +814,7 @@ pub fn open_master_thread_context_menu(
         has_status_section = true;
     }
     if !is_archived {
-        menu = menu.item(
+        menu = menu.item(with_hint(
             PopupItem::new("settle", if is_settled { "Reopen" } else { "Settle" })
                 .symbol(if is_settled {
                     "arrow.uturn.backward"
@@ -822,7 +822,8 @@ pub fn open_master_thread_context_menu(
                     "checkmark.circle"
                 })
                 .enabled(can_settle),
-        );
+            (!is_settled && is_unread_shortcut_target).then_some("mod+shift+s"),
+        ));
         has_status_section = true;
     }
     if !entry_ids.is_empty() {
