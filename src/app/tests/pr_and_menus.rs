@@ -333,14 +333,7 @@ fn left_rail_divider_mounts_below_toolbar_only_when_sidebar_is_visible() {
     state.active_tab = WorkspaceTab::Chat;
     let mut rt = runtime(state);
 
-    // On fresh start the sidebar is collapsed, so the hairline divider stays hidden.
-    assert!(
-        !shows(&rt, "rail-div"),
-        "rail-div must stay hidden while sidebar starts collapsed"
-    );
-
-    rt.update(|s, _| s.sidebar.set_open(true));
-    settle(&mut rt);
+    // On fresh start the Thread sidebar is visible, so the hairline divider mounts below the toolbar.
     let rail = rect_of(&rt, "nav-rail").expect("nav-rail rect");
     let div = rect_of(&rt, "rail-div").expect("rail-div mounted when rail + sidebar visible");
     assert!(
@@ -364,10 +357,17 @@ fn left_rail_divider_mounts_below_toolbar_only_when_sidebar_is_visible() {
         "rail-div must hide when sidebar is collapsed"
     );
 
-    // Re-opening sidebar restores it; switching to PullRequests (no thread list) hides it.
+    // Re-opening sidebar restores it; switching to Hub (collapsed by default) or PullRequests hides it.
     rt.update(|s, _| s.sidebar.set_open(true));
     settle(&mut rt);
     assert!(shows(&rt, "rail-div"));
+
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::Master));
+    settle(&mut rt);
+    assert!(
+        !shows(&rt, "rail-div"),
+        "rail-div must hide on Hub while Hub sidebar starts collapsed"
+    );
 
     rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
     settle(&mut rt);

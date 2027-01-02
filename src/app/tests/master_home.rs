@@ -4075,7 +4075,7 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
 
     // Standard desktop width (1360x900) with consolidated sidebar open keeps the Slide-Over Sheet
     // undocked so Layer 1 fits Thread Details + peeking strip cleanly.
-    state.sidebar.set_open(true);
+    state.hub_sidebar.set_open(true);
     let mut rt = sized(state, 1360.0, 900.0);
     // Enter j/k triage mode and open `t-pr` as Layer 1 via Enter.
     rt.state.master.input.focused = false;
@@ -7463,7 +7463,7 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         });
     }
 
-    state.sidebar.set_open(true);
+    state.hub_sidebar.set_open(true);
     let mut rt = sized(state, 1360.0, 900.0);
     let stage_rect = rt.presented("master-home-stage-root").expect("stage rect").0;
     let stage_right = stage_rect[0] + stage_rect[2];
@@ -9377,7 +9377,7 @@ fn a_wide_window_keeps_the_stream_beside_the_sheet() {
         (1600.0, true, true),
     ] {
         let (mut state, _sent) = hub_with_a_pr_thread();
-        state.sidebar.set_open(sidebar_open);
+        state.hub_sidebar.set_open(sidebar_open);
         let mut rt = sized(state, w, 860.0);
         rt.click("master-row-peek/env-home/t-pr");
         settle_frames(&mut rt, 60);
@@ -9614,7 +9614,7 @@ fn what_is_done_is_in_the_band_header_receipt_drawer() {
 
     // At docked width (`420pt`, `feed_w = 388pt`), sticky toolbar controls and the band header
     // receipt toggle both fit within their horizontal bounds without clipping.
-    rt.state.sidebar.set_open(false);
+    rt.state.hub_sidebar.set_open(false);
     rt.update(|s, _| s.master_peek_thread("env-home".to_owned(), "t-pr".to_owned()));
     settle_frames(&mut rt, 15);
     assert!(shows(&rt, "hub-dock-div"));
@@ -11287,7 +11287,7 @@ fn hub_dock_divider_drags_clamps_cancels_resets_and_preserves_width_across_resiz
     // 8. A narrower docked window clamps visibly without losing the saved width, and dragging
     //    starts from the visible edge rather than jumping from the unseen saved width.
     let (mut narrow_state, _sent2) = hub_with_a_pr_thread();
-    narrow_state.sidebar.set_open(false);
+    narrow_state.hub_sidebar.set_open(false);
     narrow_state.persisted.hub_dock_width = Some(760.0);
     let mut rt_narrow = sized(narrow_state, 1100.0, 860.0);
     rt_narrow.click("master-row-peek/env-home/t-pr");
@@ -11314,7 +11314,7 @@ fn hub_docked_and_narrow_rows_never_overflow_card_or_bleed_under_scrollbar() {
     state.environment.environment_id = "env-home".to_owned();
     state.environment.capabilities.thread_visited_tracking = Some(true);
     state.persisted.primary_master_env_id = Some("env-home".to_owned());
-    state.sidebar.set_open(false);
+    state.hub_sidebar.set_open(false);
     state.threads.clear();
     state.pull_requests.clear();
     state.projects.push(ProjectShell {
@@ -12013,7 +12013,7 @@ fn hub_mark_unread_via_context_menu_sheet_header_and_shortcuts() {
     state.environment.capabilities.thread_visited_tracking = Some(true);
     state.persisted.primary_master_env_id = Some("env-home".to_owned());
     state.switch_tab(WorkspaceTab::Master);
-    state.sidebar.set_open(false);
+    state.hub_sidebar.set_open(false);
 
     let now_ms = crate::app::master_feed::now_epoch_ms();
     state.projects.push(ProjectShell {
@@ -12381,7 +12381,7 @@ fn hub_mark_unread_remote_server_thread_via_context_menu_sheet_and_shortcut() {
     state.environment.capabilities.thread_visited_tracking = Some(true);
     state.persisted.primary_master_env_id = Some("env-home".to_owned());
     state.switch_tab(WorkspaceTab::Master);
-    state.sidebar.set_open(false);
+    state.hub_sidebar.set_open(false);
 
     let (bridge_remote, rx_remote) = crate::client::ServerBridge::recording();
     let mut remote = OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
@@ -12669,7 +12669,7 @@ fn hub_pr_sheets_highlight_exact_custom_event_and_thread_rows_across_navigation(
     let ev_3871_dup = event_id(&state, "gh:3871-review");
 
     state.switch_tab(WorkspaceTab::Master);
-    state.sidebar.set_open(true);
+    state.hub_sidebar.set_open(true);
     let mut rt = sized(state, 1600.0, 900.0);
     let sel_fill = crate::ui::theme::selection_fill(&crate::ui::theme::t3_kit(true));
 
@@ -12796,7 +12796,7 @@ fn hub_folded_events_and_receipt_rows_highlight_while_expanded() {
 
     let (mut state, _sent) = hub_with_a_pr_thread();
     let now = epoch_ms_now();
-    state.sidebar.set_open(true);
+    state.hub_sidebar.set_open(true);
 
     // Add 3 folded events on `t-pr` PR #7 (newest visible, 2 earlier behind disclosure).
     let about = |key: &str, title: &str, minutes: i64| CustomEventInput {
@@ -13737,7 +13737,7 @@ fn hub_composer_popovers_match_composer_lane_on_wide_docked_and_chatbox() {
     //    `@` reference picker, `/` command menu, and model picker must stay aligned with the
     //    centered 840pt composer card instead of stretching across the full viewport.
     let (mut state, _sent) = hub_with_a_pr_thread();
-    state.sidebar.set_open(false);
+    state.hub_sidebar.set_open(false);
     let mut rt = sized(state, 1780.0, 860.0);
     settle_frames(&mut rt, 2);
 
@@ -13812,7 +13812,7 @@ fn hub_composer_popovers_match_composer_lane_on_wide_docked_and_chatbox() {
     // 2. Docked Hub pane beside a Slide-Over Sheet (~430pt wide):
     //    `@` reference picker respects the 16pt composer inset and never overhangs the composer.
     let (mut docked_state, _sent2) = hub_with_a_pr_thread();
-    docked_state.sidebar.set_open(false);
+    docked_state.hub_sidebar.set_open(false);
     let mut rt_docked = sized(docked_state, 1200.0, 860.0);
     rt_docked.click("master-row-peek/env-home/t-pr");
     settle_frames(&mut rt_docked, 60);
@@ -14780,7 +14780,7 @@ fn hub_click_upper_row_in_wide_window_stays_in_viewport_after_docked_reflow() {
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();
     state.persisted.primary_master_env_id = Some("env-home".to_owned());
-    state.sidebar.set_open(false);
+    state.hub_sidebar.set_open(false);
     state.threads.clear();
 
     let now_ms = epoch_ms_now();

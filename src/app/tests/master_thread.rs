@@ -15,14 +15,17 @@ use crate::protocol::PendingRuntimeRequestSummary;
 fn option_c_dock_and_single_chatbox_work_across_tabs() {
     let mut rt = sized(AppState::new_with_fixtures(), 1280.0, 760.0);
 
-    // Fresh start keeps the sidebar collapsed on Threads, so the compact Hub orb is available.
-    assert!(!rt.state.is_thread_list_visible());
+    // Fresh start keeps the sidebar visible on Threads, hiding the floating Hub orb.
+    assert!(rt.state.is_thread_list_visible());
     assert!(rt.find("nav-hub").is_some());
     assert!(rt.find("sidebar-master-home").is_none() && rt.find("nav-rail").is_none());
-    assert!(rt.find("master-dock-pill").is_some());
+    assert!(rt.find("master-dock-pill").is_none());
     assert!(rt.find("toolbar-master").is_none());
 
-    // Opening the sidebar via ⌘B hides the floating orb while the sidebar provides its dock.
+    // Collapsing the sidebar via ⌘B reveals the compact Hub orb; re-opening hides it again.
+    command(&mut rt, 'b', false);
+    assert!(!rt.state.is_thread_list_visible());
+    assert!(rt.find("master-dock-pill").is_some());
     command(&mut rt, 'b', false);
     assert!(rt.state.is_thread_list_visible());
     assert!(rt.find("master-dock-pill").is_none());
@@ -64,7 +67,7 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     assert!(rt.find("master-chatbox").is_none());
     assert!(rt.find("sidebar-shell").is_some());
 
-    // ⌘0 is unbound; ⌘1 opens Hub (leaving the chatbox closed), keeping the consolidated thread sidebar beside it.
+    // ⌘0 is unbound; ⌘1 opens Hub (leaving the chatbox closed); Hub starts with its sidebar collapsed.
     command(&mut rt, '0', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     command(&mut rt, '1', false);
@@ -74,8 +77,7 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     assert!(rt.find("master-home-workspace").is_some());
     assert!(rt.find("master-home-popout").is_none());
     assert!(rt.find("master-home-stage-root").is_some());
-    assert!(rt.find("sidebar-shell").is_some());
-    assert!(rt.find("sidebar-hub-home").is_some());
+    assert!(!rt.state.is_thread_list_visible());
     assert!(
         rt.state
             .palette_items()
@@ -88,10 +90,12 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     // ⌘B on Hub toggles the sidebar in place without leaving Hub.
     command(&mut rt, 'b', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
-    assert!(!rt.state.is_thread_list_visible());
+    assert!(rt.state.is_thread_list_visible());
+    assert!(rt.find("sidebar-shell").is_some());
+    assert!(rt.find("sidebar-hub-home").is_some());
     command(&mut rt, 'b', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
-    assert!(rt.state.is_thread_list_visible());
+    assert!(!rt.state.is_thread_list_visible());
 }
 
 #[test]

@@ -319,11 +319,11 @@ impl AppState {
         let layout = &self.custom.look.spec.layout;
         let widths = [layout.sidebar_width, layout.right_panel_width];
         let before = std::mem::replace(&mut self.custom.widths, widths);
-        let panes = [(&mut self.sidebar, SIDEBAR_W), (&mut self.inspector, RIGHT_PANEL_W)];
-        for (at, (pane, [_, usual, _])) in panes.into_iter().enumerate() {
-            if widths[at] != before[at] {
-                pane.set_width(widths[at].unwrap_or(usual));
-            }
+        if widths[0] != before[0] {
+            self.sync_sidebar_width(widths[0].unwrap_or(SIDEBAR_W[1]));
+        }
+        if widths[1] != before[1] {
+            self.inspector.set_width(widths[1].unwrap_or(RIGHT_PANEL_W[1]));
         }
         widths != before
     }

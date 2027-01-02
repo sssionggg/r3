@@ -827,8 +827,31 @@ impl AppState {
         self.threads.is_empty() && !self.connection.is_live()
     }
 
+    /// Active sidebar pane for the current page: Hub starts collapsed while Thread pages start open.
+    pub fn active_sidebar_pane(&self) -> &PaneState {
+        if self.active_tab == WorkspaceTab::Master {
+            &self.hub_sidebar
+        } else {
+            &self.sidebar
+        }
+    }
+
+    pub fn active_sidebar_pane_mut(&mut self) -> &mut PaneState {
+        if self.active_tab == WorkspaceTab::Master {
+            &mut self.hub_sidebar
+        } else {
+            &mut self.sidebar
+        }
+    }
+
+    /// Keeps both Hub and Thread sidebar panes at the same user-dragged / custom width.
+    pub fn sync_sidebar_width(&mut self, width: f32) {
+        self.sidebar.set_width(width);
+        self.hub_sidebar.set_width(width);
+    }
+
     pub fn is_thread_list_visible(&self) -> bool {
-        self.shows_sidebar() && self.sidebar.is_open()
+        self.shows_sidebar() && self.active_sidebar_pane().is_open()
     }
 
     pub fn toggle_thread_list(&mut self) {
@@ -838,7 +861,7 @@ impl AppState {
             return;
         }
         if self.shows_sidebar() {
-            self.sidebar.toggle();
+            self.active_sidebar_pane_mut().toggle();
         } else {
             self.show_thread_list();
         }
@@ -848,7 +871,7 @@ impl AppState {
         if !self.shows_sidebar() {
             self.switch_tab(WorkspaceTab::Chat);
         }
-        self.sidebar.set_open(true);
+        self.active_sidebar_pane_mut().set_open(true);
     }
 
     pub(super) fn focus_thread_search(&mut self, tx: &mut Tx) {

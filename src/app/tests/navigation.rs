@@ -60,8 +60,6 @@ fn sidebar_shortcuts_restore_focus_and_history_without_accepting_old_matches() {
     state.remember_search_query("backpressure");
     state.remember_search_query("t3code");
     let mut rt = runtime(state);
-    assert!(!rt.state.is_thread_list_visible());
-    command(&mut rt, 'b', false);
     assert!(rt.state.is_thread_list_visible());
     command(&mut rt, 'b', false);
     assert!(!rt.state.is_thread_list_visible());
@@ -1369,27 +1367,34 @@ fn usage_limits_burndown_toggles_windows_and_gauge_mode() {
 }
 
 #[test]
-fn fresh_start_hides_sidebar_and_does_not_persist_open_state() {
-    // 1. Fresh state starts with sidebar collapsed (matching inspector) without persisting it.
+fn fresh_start_hides_hub_sidebar_shows_thread_sidebar_and_does_not_persist_open_state() {
+    // 1. Fresh state starts with Hub sidebar collapsed (matching inspector) and Thread sidebar
+    //    open, without persisting open/closed state across restarts.
     let fresh = AppState::new(false);
-    assert!(!fresh.sidebar.is_open());
+    assert!(fresh.sidebar.is_open());
+    assert!(!fresh.hub_sidebar.is_open());
     assert!(!fresh.inspector.is_open());
     assert_eq!(fresh.sidebar.width(), crate::custom::spec::SIDEBAR_W[1]);
+    assert_eq!(fresh.hub_sidebar.width(), crate::custom::spec::SIDEBAR_W[1]);
 
     let mut state = connected();
-    assert!(!state.sidebar.is_open());
-    assert!(!state.is_thread_list_visible());
+    assert!(state.sidebar.is_open());
+    assert!(state.is_thread_list_visible());
     let persisted_before = serde_json::to_string(&state.persisted).unwrap();
     state.toggle_thread_list();
-    assert!(state.sidebar.is_open());
+    assert!(!state.sidebar.is_open());
     assert_eq!(
         serde_json::to_string(&state.persisted).unwrap(),
         persisted_before,
         "sidebar open/closed state must not persist across restarts"
     );
     assert!(
-        !AppState::new(false).sidebar.is_open(),
-        "next fresh launch always starts with sidebar collapsed"
+        AppState::new(false).sidebar.is_open(),
+        "next fresh launch starts with thread sidebar open"
+    );
+    assert!(
+        !AppState::new(false).hub_sidebar.is_open(),
+        "next fresh launch starts with hub sidebar collapsed"
     );
 
     // 2. Fresh Hub Feed startup UX: sidebar collapsed, toggle says "Show thread list",
@@ -1406,23 +1411,37 @@ fn fresh_start_hides_sidebar_and_does_not_persist_open_state() {
     assert!(hub_rt.find("master-dock-pill").is_none());
     let env_id = hub_rt.state.environment.environment_id.clone();
     let tid = hub_rt.state.threads[0].id.clone();
-    hub_rt.update(|s, _| s.master_peek_thread(env_id, tid));
+    hub_rt.update(|s, _| s.master_peek_thread(env_id, tid.clone()));
     settle(&mut hub_rt);
     assert!(shows(&hub_rt, "hub-dock-div"), "collapsed sidebar gives Hub enough room to dock");
     assert!(!shows(&hub_rt, "master-sheet-dim"));
 
-    // 3. Fresh Chat startup UX: sidebar collapsed, compact Hub orb visible until sidebar opens.
-    let mut chat_rt = sized(connected(), 1360.0, 860.0);
-    assert!(!chat_rt.state.is_thread_list_visible());
-    assert_eq!(rect_of(&chat_rt, "sidebar-pane").unwrap().2, 0.0);
+    // Navigating from Hub (collapsed) to a Thread page shows the sidebar automatically,
+    // and returning to Hub keeps Hub's sidebar collapsed.
+    hub_rt.update(|s, _| s.select_thread(tid));
+    hub_rt.settle_all();
+    hub_rt.frame(TICK);
+    assert_eq!(hub_rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(hub_rt.state.is_thread_list_visible());
     assert_eq!(
-        info(&chat_rt, "sidebar-toggle").label.as_deref(),
-        Some("Show thread list")
+        rect_of(&hub_rt, "sidebar-pane").unwrap().2,
+        crate::custom::spec::SIDEBAR_W[1]
     );
-    assert!(chat_rt.find("master-dock-pill").is_some());
-    click(&mut chat_rt, "sidebar-toggle");
-    chat_rt.settle_all();
-    chat_rt.frame(TICK);
+    assert_eq!(
+        info(&hub_rt, "sidebar-toggle").label.as_deref(),
+        Some("Hide thread list")
+    );
+    assert!(hub_rt.find("master-dock-pill").is_none());
+
+    click(&mut hub_rt, "nav-hub");
+    hub_rt.settle_all();
+    hub_rt.frame(TICK);
+    assert_eq!(hub_rt.state.active_tab, WorkspaceTab::Master);
+    assert!(!hub_rt.state.is_thread_list_visible());
+    assert_eq!(rect_of(&hub_rt, "sidebar-pane").unwrap().2, 0.0);
+
+    // 3. Fresh Chat startup UX: sidebar open by default, compact Hub orb hidden until collapsed.
+    let mut chat_rt = sized(connected(), 1360.0, 860.0);
     assert!(chat_rt.state.is_thread_list_visible());
     assert_eq!(
         rect_of(&chat_rt, "sidebar-pane").unwrap().2,
@@ -1433,6 +1452,40 @@ fn fresh_start_hides_sidebar_and_does_not_persist_open_state() {
         Some("Hide thread list")
     );
     assert!(chat_rt.find("master-dock-pill").is_none());
+    click(&mut chat_rt, "sidebar-toggle");
+    chat_rt.settle_all();
+    chat_rt.frame(TICK);
+    assert!(!chat_rt.state.is_thread_list_visible());
+    assert_eq!(rect_of(&chat_rt, "sidebar-pane").unwrap().2, 0.0);
+    assert_eq!(
+        info(&chat_rt, "sidebar-toggle").label.as_deref(),
+        Some("Show thread list")
+    );
+    assert!(chat_rt.find("master-dock-pill").is_some());
+
+    // Re-opening via toggle restores the thread sidebar and hides the compact Hub orb.
+    click(&mut chat_rt, "sidebar-toggle");
+    chat_rt.settle_all();
+    chat_rt.frame(TICK);
+    assert!(chat_rt.state.is_thread_list_visible());
+    assert_eq!(
+        rect_of(&chat_rt, "sidebar-pane").unwrap().2,
+        crate::custom::spec::SIDEBAR_W[1]
+    );
+    assert!(chat_rt.find("master-dock-pill").is_none());
+
+    // 4. Resizing the sidebar on Thread page syncs the saved width to Hub's sidebar pane too.
+    let (gx, gy, gw, gh) = rect_of(&chat_rt, "sidebar-grip").unwrap();
+    let (sx, sy) = (gx + gw * 0.5, gy + gh * 0.5);
+    chat_rt.pointer_down(sx, sy);
+    chat_rt.pointer_move(sx + 48.0, sy);
+    chat_rt.frame(TICK);
+    chat_rt.pointer_up(sx + 48.0, sy);
+    chat_rt.settle_all();
+    chat_rt.frame(TICK);
+    let resized_w = chat_rt.state.sidebar.width();
+    assert!((resized_w - (crate::custom::spec::SIDEBAR_W[1] + 48.0)).abs() <= 1.0);
+    assert_eq!(chat_rt.state.hub_sidebar.width(), resized_w);
 }
 
 #[test]

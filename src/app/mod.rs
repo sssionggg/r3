@@ -433,7 +433,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub model_picker_provider: String,
     pub model_picker_show_legacy: bool,
 
-    pub sidebar: PaneState = PaneState::new(SIDEBAR_W[1])
+    /// Sidebar pane for Thread pages (`Chat` / `Diff` / `Files`), open by default.
+    pub sidebar: PaneState = PaneState::new(SIDEBAR_W[1]).range(SIDEBAR_W[0], SIDEBAR_W[2]),
+    /// Sidebar pane for Hub Feed (`WorkspaceTab::Master`), collapsed on fresh launch.
+    pub hub_sidebar: PaneState = PaneState::new(SIDEBAR_W[1])
         .range(SIDEBAR_W[0], SIDEBAR_W[2])
         .collapsed(),
     pub inspector: PaneState = PaneState::new(RIGHT_PANEL_W[1])
