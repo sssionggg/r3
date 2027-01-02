@@ -989,15 +989,14 @@ fn render_limits_section(s: &AppState, dark: bool, k: &Kit) -> El {
     ).wrap())
 }
 
-fn render_limit_window_row(
+/// Bar `(fill_frac, time_left_frac)` for a quota limit window: bar fill tracks remaining quota
+/// (`1.0` = full, `0.0` = empty) and the pace tick marks the fraction of window time left.
+pub(crate) fn limit_bar_fracs(
     win: &ServerProviderUsageWindow,
-    bar_color: Color,
     now_secs: i64,
-    k: &Kit,
-) -> El {
-    let c = &k.c;
+) -> (f32, Option<f32>) {
     let remaining_pct = (100.0 - win.used_percent).clamp(0.0, 100.0);
-    let pace_left_frac: Option<f32> = win
+    let pace_left_frac = win
         .resets_at
         .as_deref()
         .and_then(parse_iso8601_utc_secs)
@@ -1009,6 +1008,18 @@ fn render_limit_window_row(
             let left = (reset - now_secs).clamp(0, dur_secs);
             Some(left as f32 / dur_secs as f32)
         });
+    ((remaining_pct / 100.0) as f32, pace_left_frac)
+}
+
+fn render_limit_window_row(
+    win: &ServerProviderUsageWindow,
+    bar_color: Color,
+    now_secs: i64,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let remaining_pct = (100.0 - win.used_percent).clamp(0.0, 100.0);
+    let (fill_frac, pace_left_frac) = limit_bar_fracs(win, now_secs);
     let resets_label = win
         .resets_at
         .as_deref()
@@ -1023,7 +1034,6 @@ fn render_limit_window_row(
     let track_bg = c.layer_02;
     let gap_bg = c.layer_01;
     let tick_color = c.text_muted;
-    let fill_frac = (remaining_pct / 100.0) as f32;
 
     let bar = canvas_with(move |[w, h], _| {
         let mut shape = Shape::new();
