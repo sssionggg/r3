@@ -274,12 +274,24 @@ fn cmd_s_saves_focused_file_editor_instead_of_stashing_composer() {
 fn model_picker_shortcuts_use_digits_and_provider_arrows_while_rail_tabs_stay_outside() {
     let mut rt = runtime(AppState::new_with_fixtures());
 
-    // Outside model picker, ⌘1–⌘6 switch rail tabs / right panel surfaces.
+    // Outside model picker, ⌘1–⌘4 switch top-bar pages (Hub, PRs, Automations, Usage); ⌘0 is unbound.
     command(&mut rt, '2', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    command(&mut rt, '0', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    command(&mut rt, '3', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Automations);
     command(&mut rt, '4', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
     command(&mut rt, '1', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+
+    // Return to a thread to test composer model-picker shortcuts.
+    rt.update(|s, tx| {
+        s.switch_tab(WorkspaceTab::Chat);
+        s.apply_pending_layout_effects(tx);
+    });
+    settle(&mut rt);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
 
     // Open model picker via ⇧⌘M.
@@ -305,7 +317,7 @@ fn model_picker_shortcuts_use_digits_and_provider_arrows_while_rail_tabs_stay_ou
     settle(&mut rt);
     assert_eq!(rt.state.model_picker_provider, first_provider);
 
-    // Select a concrete provider with >=2 models and verify ⌘2 picks its 2nd model
+    // Select a concrete provider with >=2 models and verify ⌘1 / ⌘2 pick its models
     // without switching away from the Chat workspace tab!
     let prov = rt
         .state
@@ -314,7 +326,21 @@ fn model_picker_shortcuts_use_digits_and_provider_arrows_while_rail_tabs_stay_ou
         .find(|p| p.is_usable() && p.models.len() >= 2)
         .expect("usable provider with >=2 models")
         .clone();
+    let expected_first_slug = prov.models[0].slug.clone();
     let expected_slug = prov.models[1].slug.clone();
+    let prov_id = prov.instance_id.clone();
+    rt.update(move |s, _| {
+        s.model_picker_provider = prov_id.clone();
+        s.model_picker_search.clear();
+    });
+    settle(&mut rt);
+    command(&mut rt, '1', false);
+    assert!(!rt.state.model_picker_open);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.active_thread().unwrap().model_selection.model, expected_first_slug);
+
+    command(&mut rt, 'm', true);
+    assert!(rt.state.model_picker_open);
     rt.update(move |s, _| {
         s.model_picker_provider = prov.instance_id.clone();
         s.model_picker_search.clear();

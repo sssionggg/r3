@@ -191,7 +191,7 @@ cargo run -- --snap /tmp/r3-draft.png --size 940x620 --scale 1 --scene draft-nar
 | `⇧⌘X` | Switch a draft between Local and Worktree |
 | `⇧⌘H` | Switch environment |
 | `⇧⌘C` / `⇧⌘K` | Copy the active PR, issue, browser URL, file path, or thread ID / copy the active PR `#number` |
-| `⌘1` / `⌘2` / `⌘3` | Threads / Pull Requests and Issues / Automations |
+| `⌘1` / `⌘2` / `⌘3` | Hub / Pull Requests and Issues / Automations |
 | `⌘4` (`⌘U`) / `⌘5` (`⌘D`) / `⌘6` | Usage / Diff / Files |
 | `⇧⌘1` / `⇧⌘2` / `⌥⌘3` / `⌥⌘4` | Usage range of 24 hours / 7 days / 30 days / 90 days |
 | `C` / `T` / `A` / `L` | Usage cost / tokens / activity / limits |

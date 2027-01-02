@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Window-global Master Thread orchestrator: bottom-left Option C website-style chatbox
-//! (`⌘.` / `⌘0`), `@`-attached context threads, and hidden workspace context injection.
+//! (`⌘.`), Hub (`⌘1`), `@`-attached context threads, and hidden workspace context injection.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -2085,12 +2085,6 @@ impl AppState {
             if !tx.key_repeat() {
                 self.toggle_master_chatbox();
                 self.apply_pending_layout_effects(tx);
-            }
-            return true;
-        }
-        if ev.is_command('0') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl {
-            if !tx.key_repeat() {
-                self.open_master_home(tx);
             }
             return true;
         }

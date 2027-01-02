@@ -64,8 +64,10 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     assert!(rt.find("master-chatbox").is_none());
     assert!(rt.find("sidebar-shell").is_some());
 
-    // ⌘0 opens Hub (leaving the chatbox closed), keeping the consolidated thread sidebar beside it.
+    // ⌘0 is unbound; ⌘1 opens Hub (leaving the chatbox closed), keeping the consolidated thread sidebar beside it.
     command(&mut rt, '0', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    command(&mut rt, '1', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.state.is_master_page_active());
     assert!(!rt.state.is_master_chatbox_visible());
@@ -540,7 +542,7 @@ fn single_active_master_surface_clears_stale_focus_and_prevents_duplicates() {
     assert!(rt.state.master.input.focused);
 
     // Opening full Hub closes the companion chatbox cleanly so two Master surfaces never coexist.
-    command(&mut rt, '0', false);
+    command(&mut rt, '1', false);
     settle_frames(&mut rt, 2);
     assert!(rt.state.is_master_page_active());
     assert!(!rt.state.is_master_chatbox_visible());

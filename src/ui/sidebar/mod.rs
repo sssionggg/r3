@@ -2373,7 +2373,7 @@ fn sidebar_hub_home_row(s: &AppState, k: &Kit) -> El {
             btn = btn.child(status_dot(c.success.fg));
         }
 
-        btn = btn.child(text("⌘0").font(k.ty.small).color(c.text_faint).nowrap());
+        btn = btn.child(text("⌘1").font(k.ty.small).color(c.text_faint).nowrap());
 
         col()
             .w_full()

@@ -3,7 +3,7 @@
 //! Window-global Master Thread UI (Option C — Website-Style Bottom-Left Chatbox):
 //! - Minimized dock pinned at the bottom of the thread sidebar (`sidebar_master_dock`),
 //!   falling back to a compact bottom-left pill (`master-dock-pill`) on pages without a sidebar
-//! - Non-modal, corner-resizable floating chatbox (`mount_master_chatbox`, toggled with `⌘.` / `⌘0`)
+//! - Non-modal, corner-resizable floating chatbox (`mount_master_chatbox`, toggled with `⌘.`)
 //! - Shared composer, `@` mention picker, and header components reused by Hub (`src/ui/master_home.rs`)
 
 use rune::{

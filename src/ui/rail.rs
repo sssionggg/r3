@@ -192,7 +192,7 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
             }),
             "rail-master",
             hub_label,
-            Some("⌘0"),
+            Some("⌘1"),
             beside,
         );
         let prs = page(
@@ -347,7 +347,7 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
             .on_press(|s: &mut AppState, tx: &mut Tx| s.open_master_home(tx)),
             "nav-hub",
             hub_tip,
-            Some("⌘0"),
+            Some("⌘1"),
             Placement::Bottom,
         );
         let prs = icon_tooltip(

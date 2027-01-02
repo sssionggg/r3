@@ -154,10 +154,13 @@ fn switches_workspace_tabs_and_terminal_drawer() {
     rt.frame(5.0 / 60.0);
     assert!(rt.state.terminal_open);
 
-    // Left rail shortcuts follow top-to-bottom rail order: ⌘1 Chat, ⌘2 PRs, ⌘3 Automations, ⌘4 Usage.
+    // Page shortcuts follow top-bar / rail order: ⌘1 Hub, ⌘2 PRs, ⌘3 Automations, ⌘4 Usage.
     rt.on_key = Some(handle_key);
     rt.key(key_ev(Key::Command('2'), true, false, false));
     rt.frame(6.0 / 60.0);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    rt.key(key_ev(Key::Command('0'), true, false, false));
+    rt.frame(6.5 / 60.0);
     assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
     rt.key(key_ev(Key::Command('3'), true, false, false));
     rt.frame(7.0 / 60.0);
@@ -167,7 +170,7 @@ fn switches_workspace_tabs_and_terminal_drawer() {
     assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
     rt.key(key_ev(Key::Command('1'), true, false, false));
     rt.frame(9.0 / 60.0);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
 }
 
 #[test]
