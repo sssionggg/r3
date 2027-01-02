@@ -776,3 +776,183 @@ fn timeline_and_cache_eviction_drop_thread_sequences_and_idle_cache_never_skips_
         "merged snapshot must preserve oldest pagination cursor"
     );
 }
+
+#[test]
+fn evicted_thread_ignores_late_live_deltas_and_unsubscribes_side_streams() {
+    use crate::client::{ClientCommand, ServerBridge};
+    use crate::protocol::CachedThreadPage;
+
+    let (bridge, cmd_rx) = ServerBridge::recording();
+    let drain_cmds = || -> Vec<ClientCommand> { cmd_rx.try_iter().collect() };
+
+    let mut state = AppState::new_with_fixtures();
+    state.bridge = Some(bridge);
+    state.connection = ConnectionState::Connected {
+        base_url: "http://127.0.0.1:3773".to_owned(),
+        ws_live: true,
+    };
+    state.environment.environment_id = "env-evict-guard".to_owned();
+    state.timelines.clear();
+    state.timeline_lru.clear();
+    state.thread_sequences.clear();
+    state.cached_thread_pages.clear();
+    state.cached_thread_page_order.clear();
+    state.threads.clear();
+
+    let mut thr_other = test_thread("thr-other", "proj-1", "Other");
+    thr_other.status = "completed".to_owned();
+    let mut thr_doit = test_thread("thr-doit", "proj-1", "DoiT usage inspection");
+    thr_doit.status = "completed".to_owned();
+    let mut thr_cached = test_thread("thr-cached", "proj-1", "Cached thread");
+    thr_cached.status = "completed".to_owned();
+    let mut thr_bg = test_thread("thr-bg-done", "proj-1", "Background work");
+    thr_bg.status = "running".to_owned();
+    state.threads.push(thr_other);
+    state.threads.push(thr_doit);
+    state.threads.push(thr_cached);
+    state.threads.push(thr_bg);
+    state.selected_thread = Some("thr-other".to_owned());
+
+    // 1. Hydrate `thr-doit` atomically with `snapshot_sequence: Some(40)` and mark it as having
+    //    a background-launch side subscription.
+    state.background_launched_threads.insert("thr-doit".to_owned());
+    state.apply_event(ClientEvent::ThreadTimelineLoaded {
+        thread_id: "thr-doit".to_owned(),
+        items: vec![
+            user_msg("u-doit", "Inspect DoiT usage"),
+            assistant_msg("a-doit", "Full report"),
+        ],
+        run_ids: HashMap::new(),
+        history_cursor: None,
+        has_more_history: false,
+        snapshot_sequence: Some(40),
+    });
+    state.apply_event(ClientEvent::ThreadLaunched("thr-doit".to_owned()));
+    assert_eq!(state.thread_sequences.get("thr-doit"), Some(&40));
+    assert!(state.background_side_sub_threads.contains("thr-doit"));
+    let _ = drain_cmds();
+
+    // 2. Evict `thr-doit` via memory warning -> must drop timeline/sequence AND unsubscribe side sub.
+    let mut tx = rune::Tx::default();
+    let _ = state.handle_memory_warning(&mut tx);
+    assert!(!state.timelines.contains_key("thr-doit"));
+    assert!(!state.thread_sequences.contains_key("thr-doit"));
+    assert!(!state.background_side_sub_threads.contains("thr-doit"));
+    let evict_cmds = drain_cmds();
+    assert!(
+        evict_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::UnsubscribeSideThread(tid) if tid == "thr-doit")),
+        "evicting a thread must unsubscribe any lingering side stream: {evict_cmds:?}"
+    );
+
+    // 3. Simulate in-flight trailing events arriving on the old side stream after eviction
+    //    (matching the 0.75s post-completion empty checkpoint that poisoned the timeline into blank).
+    state.apply_event(ClientEvent::ThreadSequenceUpdated {
+        thread_id: "thr-doit".to_owned(),
+        sequence: 47,
+    });
+    state.apply_event(ClientEvent::ThreadItemUpserted {
+        thread_id: "thr-doit".to_owned(),
+        item: Box::new(TimelineItem::Checkpoint {
+            id: "chk-empty".to_owned(),
+            checkpoint_id: "cp-1".to_owned(),
+            scope_id: "root".to_owned(),
+            turn_count: 1,
+            files_count: 0,
+        }),
+        run_id: Some("run-1".to_owned()),
+    });
+    state.apply_event(ClientEvent::ThreadTextDelta {
+        thread_id: "thr-doit".to_owned(),
+        target: "message".to_owned(),
+        id: "a-late".to_owned(),
+        mirror_item_id: None,
+        chunk: "trailing chunk".to_owned(),
+        done: true,
+    });
+    assert!(
+        !state.timelines.contains_key("thr-doit"),
+        "late deltas for an evicted thread must NOT fabricate a partial/blank timeline"
+    );
+    assert!(
+        !state.thread_sequences.contains_key("thr-doit"),
+        "late ThreadSequenceUpdated for an evicted thread must NOT re-insert a cursor"
+    );
+
+    // Reopening `thr-doit` must issue a cold `SelectThread` (fetching `/bounded`), not cursor resume.
+    state.select_thread("thr-doit".to_owned());
+    let open_cmds = drain_cmds();
+    assert!(
+        open_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SelectThread(tid) if tid == "thr-doit")),
+        "reopening evicted thread must request cold full snapshot, got {open_cmds:?}"
+    );
+    assert!(
+        !open_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SelectThreadWithCursor { thread_id, .. } if thread_id == "thr-doit")),
+        "evicted thread must NOT resume with a poisoned cursor: {open_cmds:?}"
+    );
+
+    // 4. Cached-only thread page in `cached_thread_pages` at seq 20 must NOT have its cursor
+    //    advanced past 20 or get shadowed by a 1-item `timelines` entry on late live events.
+    state.store_cached_thread_page(
+        "thr-cached".to_owned(),
+        Arc::new(CachedThreadPage {
+            snapshot_sequence: 20,
+            items: vec![user_msg("u-c", "Cached prompt")],
+            ..CachedThreadPage::default()
+        }),
+    );
+    state.thread_sequences.insert("thr-cached".to_owned(), 20);
+    state.apply_event(ClientEvent::ThreadSequenceUpdated {
+        thread_id: "thr-cached".to_owned(),
+        sequence: 25,
+    });
+    state.apply_event(ClientEvent::ThreadItemUpserted {
+        thread_id: "thr-cached".to_owned(),
+        item: Box::new(TimelineItem::Checkpoint {
+            id: "chk-c".to_owned(),
+            checkpoint_id: "cp-c".to_owned(),
+            scope_id: "root".to_owned(),
+            turn_count: 1,
+            files_count: 0,
+        }),
+        run_id: Some("run-c".to_owned()),
+    });
+    assert!(!state.timelines.contains_key("thr-cached"));
+    assert_eq!(state.thread_sequences.get("thr-cached"), Some(&20));
+
+    state.select_thread("thr-cached".to_owned());
+    let cached_cmds = drain_cmds();
+    assert!(
+        cached_cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::SelectThreadWithCursor {
+                thread_id,
+                after_sequence: Some(20)
+            } if thread_id == "thr-cached"
+        )),
+        "opening cached-only thread must hydrate cache and resume from seq 20, got {cached_cmds:?}"
+    );
+
+    // 5. Completing a background-launched thread unsubscribes its temporary side stream.
+    state.background_launched_threads.insert("thr-bg-done".to_owned());
+    state.apply_event(ClientEvent::ThreadLaunched("thr-bg-done".to_owned()));
+    assert!(state.background_side_sub_threads.contains("thr-bg-done"));
+    let _ = drain_cmds();
+
+    let mut done_bg = state.thread_by_id("thr-bg-done").unwrap().clone();
+    done_bg.status = "completed".to_owned();
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(done_bg)));
+    assert!(!state.background_side_sub_threads.contains("thr-bg-done"));
+    let done_cmds = drain_cmds();
+    assert!(
+        done_cmds
+            .iter()
+            .any(|c| matches!(c, ClientCommand::UnsubscribeSideThread(tid) if tid == "thr-bg-done")),
+        "completing a background-launched thread must close its temporary side stream: {done_cmds:?}"
+    );
+}

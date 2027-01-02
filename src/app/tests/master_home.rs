@@ -8148,6 +8148,7 @@ fn hub_custom_events_from_thread_reply_suppress_thread_row_and_upsert_resolve() 
     auto_thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 2_000).into());
     auto_thr.updated_at = iso8601_utc_from_epoch_ms(now_ms - 2_000);
     state.threads.insert(0, auto_thr);
+    state.timelines.insert("t-gh-monitor".to_owned(), Vec::new());
     state.switch_tab(WorkspaceTab::Master);
 
     // 1. Run 1 emits 2 PR events via ```r3-hub fenced reply block.
@@ -14362,6 +14363,7 @@ fn hub_click_does_not_vanish_on_late_timeline_r3_hub_or_stale_pr_refresh() {
             )]),
             history_cursor: None,
             has_more_history: false,
+            snapshot_sequence: None,
         });
     });
     settle_frames(&mut rt, 3);

@@ -1426,6 +1426,9 @@ impl AppState {
             self.ensure_scheduled_tasks_for_timeline(&thread_id);
         }
         if self.connection.is_live() && !is_local_draft {
+            // The worker automatically unsubscribes any implicit background-launch side stream
+            // when promoted to the primary thread subscription.
+            self.background_side_sub_threads.remove(&thread_id);
             if !self.timelines.contains_key(&thread_id) {
                 self.loading_threads.insert(thread_id.clone());
             }

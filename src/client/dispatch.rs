@@ -1191,6 +1191,7 @@ pub(super) fn handle_rpc_success(
                 .or(requested_thread_id);
             if let Some(tid) = tid {
                 let mut parsed_projection = false;
+                let seq_val = val.get("sequence").and_then(Value::as_u64);
                 if let Some(proj_val) = val.get_mut("projection").map(Value::take)
                     && let Ok(mut proj) = serde_json::from_value::<ThreadProjection>(proj_val)
                 {
@@ -1202,27 +1203,22 @@ pub(super) fn handle_rpc_success(
                         &proj,
                         None,
                         false,
+                        seq_val,
                         sink,
                     );
                 }
-                let after_seq = parsed_projection
-                    .then(|| val.get("sequence").and_then(Value::as_u64))
-                    .flatten();
+                let after_seq = parsed_projection.then_some(seq_val).flatten();
                 if let Some(seq) = after_seq {
                     session
                         .thread_sequences
                         .entry(tid.clone())
                         .and_modify(|s| *s = (*s).max(seq))
                         .or_insert(seq);
-                    sink.emit(ClientEvent::ThreadSequenceUpdated {
-                        thread_id: tid.clone(),
-                        sequence: seq,
-                    });
                 }
                 sink.emit(ClientEvent::ThreadLaunched(tid.clone()));
                 if background {
                     if session.ws.is_some() {
-                        let _ = session.subscribe_side_thread(&tid, after_seq);
+                        let _ = session.subscribe_background_launch_thread(&tid, after_seq);
                     }
                 } else if session.ws.is_some() {
                     let _ = session.subscribe_thread(&tid, after_seq);
@@ -2691,16 +2687,13 @@ pub(super) fn spawn_thread_snapshot_refresh(
     let sink = sink.clone();
     thread::spawn(move || {
         if let Ok(detail) = fetch_thread(&agent, &base_url, &auth, &tid) {
-            sink.emit(ClientEvent::ThreadSequenceUpdated {
-                thread_id: tid.clone(),
-                sequence: detail.snapshot_sequence,
-            });
             emit_thread_projection(
                 &environment,
                 &tid,
                 &detail.projection,
                 detail.history_cursor,
                 detail.has_more_history,
+                Some(detail.snapshot_sequence),
                 &sink,
             );
         }
@@ -2716,7 +2709,8 @@ pub(super) fn handle_thread_stream_item(
     let Some(kind) = val.get("kind").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
-    if let Some(seq) = val.get("sequence").and_then(Value::as_u64)
+    if kind != "snapshot"
+        && let Some(seq) = val.get("sequence").and_then(Value::as_u64)
         && !thread_id.is_empty()
     {
         session
@@ -2739,10 +2733,6 @@ pub(super) fn handle_thread_stream_item(
                         .entry(thread_id.to_owned())
                         .and_modify(|s| *s = (*s).max(snap.snapshot_sequence))
                         .or_insert(snap.snapshot_sequence);
-                    sink.emit(ClientEvent::ThreadSequenceUpdated {
-                        thread_id: thread_id.to_owned(),
-                        sequence: snap.snapshot_sequence,
-                    });
                 }
                 emit_thread_projection(
                     &session.environment_id,
@@ -2750,6 +2740,7 @@ pub(super) fn handle_thread_stream_item(
                     &snap.projection,
                     snap.history_cursor,
                     snap.has_more_history,
+                    Some(snap.snapshot_sequence),
                     sink,
                 );
             }

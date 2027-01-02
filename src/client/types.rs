@@ -1487,6 +1487,7 @@ pub enum ClientEvent {
         run_ids: HashMap<String, String>,
         history_cursor: Option<String>,
         has_more_history: bool,
+        snapshot_sequence: Option<u64>,
     },
     ThreadProjectionMeta {
         thread_id: String,

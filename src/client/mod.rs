@@ -517,6 +517,10 @@ pub(super) struct Session {
     /// Side chat thread IDs the UI currently has open; kept across temporary WS disconnects
     /// so every open side chat reloads & resubscribes automatically on reconnect.
     pub(super) desired_side_threads: HashSet<String>,
+    /// Subset of `desired_side_threads` opened implicitly by a background `launchThread`
+    /// (rather than an explicit right-panel / popout / Master `SubscribeSideThread`).
+    /// Promoted out when explicitly subscribed, and closed when opened as the main thread.
+    pub(super) background_launch_side_threads: HashSet<String>,
     /// The commands whose output is on screen, by item.
     pub(super) watched_commands: HashMap<String, WatchedCommand>,
     pub(super) terminal_sub_id: Option<String>,
@@ -1200,8 +1204,23 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn subscribe_background_launch_thread(
+        &mut self,
+        thread_id: &str,
+        after_sequence: Option<u64>,
+    ) -> Result<(), String> {
+        let explicit_side = self.desired_side_threads.contains(thread_id)
+            && !self.background_launch_side_threads.contains(thread_id);
+        if !explicit_side {
+            self.background_launch_side_threads
+                .insert(thread_id.to_owned());
+        }
+        self.subscribe_side_thread(thread_id, after_sequence)
+    }
+
     pub(super) fn unsubscribe_side_thread(&mut self, thread_id: &str) {
         self.desired_side_threads.remove(thread_id);
+        self.background_launch_side_threads.remove(thread_id);
         let matching: Vec<String> = self
             .side_thread_subs
             .iter()
@@ -1700,6 +1719,7 @@ pub(super) fn emit_thread_projection(
     projection: &ThreadProjection,
     history_cursor: Option<String>,
     has_more_history: bool,
+    snapshot_sequence: Option<u64>,
     sink: &EventSink,
 ) {
     sink.record_activity(
@@ -1724,6 +1744,7 @@ pub(super) fn emit_thread_projection(
         run_ids,
         history_cursor,
         has_more_history,
+        snapshot_sequence,
     });
     sink.emit(ClientEvent::ThreadRunStopsLoaded {
         thread_id: thread_id.to_owned(),

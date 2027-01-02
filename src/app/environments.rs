@@ -117,6 +117,7 @@ pub struct EnvironmentSessionData {
     pub pending_title_regenerations: HashMap<String, String>,
     pub project_default_branches: HashMap<String, String>,
     pub background_launched_threads: HashSet<String>,
+    pub background_side_sub_threads: HashSet<String>,
     pub optimistic_running_threads: HashMap<String, Instant>,
     pub composer_content: ComposerContent,
     pub composer_drafts: ComposerDrafts,
@@ -315,6 +316,7 @@ impl Default for EnvironmentSessionData {
             pending_title_regenerations: HashMap::new(),
             project_default_branches: HashMap::new(),
             background_launched_threads: HashSet::new(),
+            background_side_sub_threads: HashSet::new(),
             optimistic_running_threads: HashMap::new(),
             composer_content: ComposerContent::default(),
             composer_drafts: ComposerDrafts::default(),
@@ -1025,6 +1027,7 @@ impl AppState {
         live.pending_title_regenerations = std::mem::take(&mut self.pending_title_regenerations);
         live.project_default_branches = std::mem::take(&mut self.project_default_branches);
         live.background_launched_threads = std::mem::take(&mut self.background_launched_threads);
+        live.background_side_sub_threads = std::mem::take(&mut self.background_side_sub_threads);
         live.optimistic_running_threads = std::mem::take(&mut self.optimistic_running_threads);
         live.composer_content = composer_content;
         live.composer_drafts = std::mem::take(&mut self.composer_drafts);
@@ -1284,6 +1287,7 @@ impl AppState {
         self.pending_title_regenerations = live.pending_title_regenerations;
         self.project_default_branches = live.project_default_branches;
         self.background_launched_threads = live.background_launched_threads;
+        self.background_side_sub_threads = live.background_side_sub_threads;
         self.optimistic_running_threads = live.optimistic_running_threads;
         self.composer_drafts = live.composer_drafts;
         self.composer_citations = live.composer_citations;
