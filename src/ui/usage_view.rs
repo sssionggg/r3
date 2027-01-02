@@ -31,7 +31,7 @@ use crate::ui::theme::{
     faint_meta, group_digits, h_rule, hash_unordered, is_dark, loading_spinner, meta_font,
     meta_medium_font, meta_text, num, provider_badge_mark, provider_chart_color,
     provider_display_name, refresh_icon_button, refresh_text_button, scroll_pane, segmented,
-    small_button, usage_colors, v_hairline,
+    small_button, small_prose, usage_colors, v_hairline,
 };
 
 const PROVIDER_ORDER: &[&str] = &[
@@ -1429,36 +1429,55 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                 };
                 let hero_sub = if is_tokens {
                     format!("{} {session_word}", group_digits(merged.sessions))
-                } else if merged.t3_cost_usd > 0.005
-                    && merged.total_cost > merged.t3_cost_usd + 0.005
-                {
-                    format!(
-                        "{} {session_word} · {} in T3 Code · estimated at API prices",
-                        group_digits(merged.sessions),
-                        format_usd(merged.t3_cost_usd),
-                    )
                 } else {
                     format!(
                         "{} {session_word} · estimated at API prices",
                         group_digits(merged.sessions)
                     )
                 };
+                let t3_cost_note = (!is_tokens
+                    && merged.t3_cost_usd > 0.005
+                    && merged.total_cost > merged.t3_cost_usd + 0.005)
+                    .then(|| format!("{} in T3 Code", format_usd(merged.t3_cost_usd)));
 
-                let left_col = if narrow { col().w_full() } else { col().w(HERO_SUMMARY_W) };
+                let left_col = if narrow {
+                    col().w_full().min_w(0.0)
+                } else {
+                    col().w(HERO_SUMMARY_W)
+                };
                 let mut left_col = left_col.shrink_by(0.0).gap(18.0).child(
                     col()
+                        .w_full()
+                        .min_w(0.0)
                         .gap(4.0)
                         .child(num(hero_value, hero_font, c.text_strong))
-                        .child(text(hero_sub).font(meta_font(k)).color(c.text_muted))
+                        .child(
+                            text(hero_sub)
+                                .w_full()
+                                .font(small_prose(k))
+                                .color(c.text_muted)
+                                .font_features([(*b"tnum", 1)])
+                                .wrap(),
+                        )
+                        .children(t3_cost_note.map(|note| {
+                            text(note)
+                                .w_full()
+                                .font(small_prose(k))
+                                .color(c.text_muted)
+                                .font_features([(*b"tnum", 1)])
+                                .wrap()
+                        }))
                         .children(priced_only.clone().filter(|_| !is_tokens).map(|note| {
                             text(note)
                                 .key("usage-priced-only")
+                                .w_full()
                                 .font(meta_medium_font(k))
                                 .color(c.text_base)
+                                .wrap()
                         })),
                 );
 
-                let mut prov_list = col().w_full().gap(14.0);
+                let mut prov_list = col().w_full().min_w(0.0).gap(14.0);
                 for p in &merged.providers {
                     let p_sessions = if p.sessions == 1 {
                         "1 session".to_owned()
@@ -1490,13 +1509,14 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                         col()
                             .key(format!("usage-prov/{}", p.provider))
                             .w_full()
+                            .min_w(0.0)
                             .gap(3.0)
                             .child(
                                 row()
                                     .w_full()
                                     .gap(7.0)
                                     .center_y()
-                                    .child(provider_badge_mark(&p.provider, 15.0, dark, k))
+                                    .child(provider_badge_mark(&p.provider, 15.0, dark, k).shrink_by(0.0))
                                     .child(
                                         text(provider_display_name(&p.provider))
                                             .font(k.ty.ui)
@@ -1508,11 +1528,13 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                                     .child(num(right_val, k.ty.ui_medium, c.text_strong)),
                             )
                             .child(
-                                row().pl(22.0).child(
+                                col().w_full().min_w(0.0).pl(22.0).child(
                                     text(subline)
-                                        .font(meta_font(k))
+                                        .w_full()
+                                        .font(small_prose(k))
                                         .color(c.text_muted)
-                                        .font_features([(*b"tnum", 1)]),
+                                        .font_features([(*b"tnum", 1)])
+                                        .wrap(),
                                 ),
                             ),
                     );
