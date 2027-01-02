@@ -4957,6 +4957,25 @@ pub(crate) fn master_sheet_width(s: &AppState, stage_w: f32, sidebar_open: bool)
     }
 }
 
+/// Returns `(sheet_left, sheet_w, bottom_margin)` for the active Hub slide-over sheet.
+pub(crate) fn master_sheet_bounds(
+    s: &AppState,
+    stage_left: f32,
+    stage_w: f32,
+) -> (f32, f32, f32) {
+    let sidebar_open = s.is_thread_list_visible();
+    let sheet_w = master_sheet_width(s, stage_w, sidebar_open);
+    let margin = if is_master_sheet_docked(stage_w, sidebar_open) {
+        0.0
+    } else if stage_w >= 760.0 {
+        10.0
+    } else {
+        6.0
+    };
+    let sheet_left = stage_left + (stage_w - sheet_w - margin).max(0.0);
+    (sheet_left, sheet_w, margin)
+}
+
 fn render_master_sheet_overlay(
     s: &AppState,
     slots: &[NeedsYouSlot],

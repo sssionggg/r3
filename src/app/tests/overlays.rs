@@ -781,3 +781,177 @@ fn pr_background_launch_toast_offers_open_action_above_pr_thread_bar() {
     assert_eq!(rt.state.selected_thread.as_deref(), Some(target_tid.as_str()));
     assert!(!shows(&rt, "banner-notice"));
 }
+
+#[test]
+fn single_line_info_toast_stays_horizontal_without_overlapping_dismiss() {
+    let mut state = AppState::new_with_fixtures();
+    state.switch_tab(WorkspaceTab::Chat);
+    let mut rt = runtime(state);
+
+    // Exact message from merge queue enqueue: 34 chars, ToastTone::Info, no subtitle/action.
+    rt.update(|s, _| s.set_notice_banner("Added PR #4118 to merge queue (#2)"));
+    settle(&mut rt);
+
+    let toast = rect_of(&rt, "banner-notice").expect("merge queue notice toast");
+    let dismiss = rect_of(&rt, "banner-notice-dismiss").expect("merge queue dismiss button");
+    let composer = rect_of(&rt, "composer-shell").expect("chat composer");
+    assert!(
+        toast.2 >= 200.0 && toast.3 < 60.0,
+        "single-line Info toast must hug its horizontal text instead of collapsing vertically, got toast={toast:?} dismiss={dismiss:?}"
+    );
+    assert!(
+        dismiss.0 >= toast.0 + toast.2 - 40.0 && dismiss.0 > toast.0 + 160.0,
+        "dismiss button must sit cleanly at the right edge of the toast, got toast={toast:?} dismiss={dismiss:?}"
+    );
+    assert!(
+        toast.1 + toast.3 <= composer.1,
+        "Chat toast {toast:?} must sit above composer-shell {composer:?}"
+    );
+
+    // Hovering pauses the toast and adds the "Paused" subtitle without collapsing or overflowing.
+    rt.update(|s, _| s.set_toast_stack_hovered(true));
+    settle(&mut rt);
+    let hovered_toast = rect_of(&rt, "banner-notice").expect("hovered notice toast");
+    assert!(
+        hovered_toast.2 >= 200.0 && hovered_toast.3 < 80.0,
+        "hovered single-line Info toast must stay wide and crisp, got {hovered_toast:?}"
+    );
+
+    // Narrow viewport: toast clamps to available width and wraps cleanly into ~2 lines, not 7.
+    let mut narrow_state = AppState::new_with_fixtures();
+    narrow_state.switch_tab(WorkspaceTab::Chat);
+    let mut narrow = sized(narrow_state, 360.0, 680.0);
+    narrow.update(|s, _| s.set_notice_banner("Added PR #4118 to merge queue (#2)"));
+    settle(&mut narrow);
+    let narrow_toast = rect_of(&narrow, "banner-notice").expect("narrow notice toast");
+    let narrow_dismiss = rect_of(&narrow, "banner-notice-dismiss").expect("narrow dismiss");
+    assert!(
+        narrow_toast.2 >= 200.0 && narrow_toast.2 <= 340.0 && narrow_toast.3 < 90.0,
+        "narrow viewport Info toast must wrap cleanly without collapsing, got toast={narrow_toast:?} dismiss={narrow_dismiss:?}"
+    );
+    assert!(
+        narrow_dismiss.0 > narrow_toast.0 + 160.0
+            && narrow_dismiss.0 + narrow_dismiss.2 <= narrow_toast.0 + narrow_toast.2,
+        "narrow dismiss button must stay inside right edge without clipping, got toast={narrow_toast:?} dismiss={narrow_dismiss:?}"
+    );
+
+    // BottomCenter composer-less page (Usage) and expanded multi-toast stack also stay horizontal.
+    rt.update(|s, _| {
+        s.set_toast_stack_hovered(false);
+        s.switch_tab(WorkspaceTab::Usage);
+        s.set_notice_banner("Pushed a1b2c3d to fix-merge-queue-toast");
+    });
+    settle(&mut rt);
+    let usage_toast = rect_of(&rt, "banner-notice").expect("Usage Success toast");
+    assert!(
+        usage_toast.2 >= 200.0 && usage_toast.3 < 60.0,
+        "BottomCenter single-line Success toast must stay wide and single-line, got {usage_toast:?}"
+    );
+
+    rt.update(|s, _| {
+        s.set_notice_banner("Added PR #4118 to merge queue (#2)");
+        s.set_toast_stack_hovered(true);
+    });
+    settle(&mut rt);
+    let expanded_front = rect_of(&rt, "banner-notice").expect("expanded front toast");
+    assert!(
+        expanded_front.2 >= 300.0 && expanded_front.3 < 70.0,
+        "expanded hovered stack must render single-line toasts at full stack width, got {expanded_front:?}"
+    );
+}
+
+#[test]
+fn hub_thread_sheet_toast_clears_native_composer_and_centers_above_it() {
+    let mut state = AppState::new_with_fixtures();
+    state.switch_tab(WorkspaceTab::Master);
+    let env_id = state.environment.environment_id.clone();
+    let tid = state.threads[0].id.clone();
+    let mut rt = runtime(state);
+
+    rt.update(|s, tx| {
+        s.push_master_sheet_thread(env_id.clone(), tid.clone());
+        s.focus_active_master_composer_in_window(tx);
+        s.composer.text = "Drafting release and\nsecond line\nthird line\nfourth line".to_owned();
+        s.set_notice_banner("Added PR #4118 to merge queue (#2)");
+    });
+    // Step enough frames for the sheet slide-in transition to settle completely.
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let toast = rect_of(&rt, "banner-notice").expect("Hub sheet notice toast");
+    let composer = rect_of(&rt, "composer-shell").expect("Hub sheet native composer-shell");
+    let toast_cx = toast.0 + toast.2 * 0.5;
+    let comp_cx = composer.0 + composer.2 * 0.5;
+    assert!(
+        toast.2 >= 200.0 && toast.3 < 60.0,
+        "Hub sheet Info toast must stay wide and horizontal, got {toast:?}"
+    );
+    assert!(
+        toast.1 + toast.3 <= composer.1 + 0.5 && (toast_cx - comp_cx).abs() <= 2.0,
+        "Hub thread sheet toast {toast:?} must sit centered strictly above multiline composer-shell {composer:?}"
+    );
+
+    // Wide docked Hub window: sheet sits beside Hub stream; toast must center inside the sheet
+    // both above its native composer and on Diff mode (no composer).
+    let mut wide_state = AppState::new_with_fixtures();
+    wide_state.switch_tab(WorkspaceTab::Master);
+    let mut wide = sized(wide_state, 1600.0, 900.0);
+    wide.update(|s, tx| {
+        s.push_master_sheet_thread(env_id.clone(), tid.clone());
+        s.focus_active_master_composer_in_window(tx);
+        s.set_notice_banner("Added PR #4118 to merge queue (#2)");
+    });
+    for _ in 0..90 {
+        wide.frame(1.0 / 60.0);
+    }
+    let docked_toast = rect_of(&wide, "banner-notice").expect("docked sheet toast");
+    let docked_comp = rect_of(&wide, "composer-shell").expect("docked sheet composer");
+    let docked_toast_cx = docked_toast.0 + docked_toast.2 * 0.5;
+    let docked_comp_cx = docked_comp.0 + docked_comp.2 * 0.5;
+    assert!(
+        docked_toast.1 + docked_toast.3 <= docked_comp.1 + 0.5
+            && (docked_toast_cx - docked_comp_cx).abs() <= 2.0,
+        "Docked Hub thread sheet toast {docked_toast:?} must center strictly above composer-shell {docked_comp:?}"
+    );
+
+    // Switch sheet to Diff mode (no bottom composer): toast pins centered inside the docked sheet.
+    wide.update(|s, _| {
+        if let Some(layer) = s.master_feed.sheet_stack.last_mut()
+            && let MasterSheetKind::Thread { show_diff, .. } = &mut layer.kind
+        {
+            *show_diff = true;
+        }
+        s.master_feed.bump();
+    });
+    settle(&mut wide);
+    let diff_toast = rect_of(&wide, "banner-notice").expect("docked diff sheet toast");
+    let sheet_key = format!("master-sheet/{env_id}/{tid}");
+    let sheet_rect = rect_of(&wide, &sheet_key).expect("docked diff sheet frame");
+    let diff_toast_cx = diff_toast.0 + diff_toast.2 * 0.5;
+    let sheet_cx = sheet_rect.0 + sheet_rect.2 * 0.5;
+    assert!(
+        diff_toast.2 >= 200.0 && diff_toast.3 < 60.0 && (diff_toast_cx - sheet_cx).abs() <= 4.0,
+        "Docked Hub diff sheet toast {diff_toast:?} must center inside sheet {sheet_rect:?}"
+    );
+
+    // Remote thread sheet: toast anchors strictly above master-sheet-reply-composer.
+    wide.update(|s, _| {
+        s.close_all_master_sheets();
+        s.push_master_sheet_thread("remote-env".to_owned(), "remote-thread-1".to_owned());
+        s.set_notice_banner("Added PR #4118 to merge queue (#2)");
+    });
+    for _ in 0..90 {
+        wide.frame(1.0 / 60.0);
+    }
+    let remote_toast = rect_of(&wide, "banner-notice").expect("remote sheet toast");
+    let remote_comp =
+        rect_of(&wide, "master-sheet-reply-composer").expect("remote sheet reply composer");
+    let remote_toast_cx = remote_toast.0 + remote_toast.2 * 0.5;
+    let remote_comp_cx = remote_comp.0 + remote_comp.2 * 0.5;
+    assert!(
+        remote_toast.1 + remote_toast.3 <= remote_comp.1 + 0.5
+            && (remote_toast_cx - remote_comp_cx).abs() <= 2.0,
+        "Remote Hub thread sheet toast {remote_toast:?} must center strictly above reply composer {remote_comp:?}"
+    );
+}
