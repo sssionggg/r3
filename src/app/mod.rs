@@ -1016,7 +1016,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub popout_composers: HashMap<String, TextEdit>,
     pub pending_popout_thread: Option<String>,
     pub(super) pending_copy: Option<String>,
-    /// Window-global Master Thread orchestrator (`⌘.` / `⌘0` floating chatbox).
+    /// Window-global Master Thread orchestrator (`⌘.` floating chatbox, `⌘1` Hub).
     pub master: MasterThreadState,
     /// App-global Master Control Center stream, Split Rail state, and composer modes (never
     /// swapped out when focusing another server).

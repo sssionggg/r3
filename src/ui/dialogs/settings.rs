@@ -715,7 +715,7 @@ const GROUPS: [(&str, Shortcuts); 5] = [
     (
         "Pages",
         &[
-            (&["⌘1"], "Threads"),
+            (&["⌘1"], "Hub"),
             (&["⌘2"], "Pull requests and issues"),
             (&["⌘3"], "Automations"),
             (&["⌘4", "⌘U"], "Usage"),
@@ -1085,7 +1085,7 @@ pub(super) fn mount_settings(
                     settings_switch(
                         "toggle-master-home-mode",
                         "Open Hub on launch",
-                        "Start directly in Hub (⌘0) with your live stream and inline Needs You actions.",
+                        "Start directly in Hub (⌘1) with your live stream and inline Needs You actions.",
                         s.persisted.master_home_mode,
                         AppState::toggle_master_home_mode,
                         k,

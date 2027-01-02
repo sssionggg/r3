@@ -3120,7 +3120,7 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         });
     }
 
-    // Start on Chat, then switch into HQ via `open_master_home` (⌘0 / clicking HQ).
+    // Start on Chat, then switch into HQ via `open_master_home` (⌘1 / clicking HQ).
     state.select_thread("t-af1".to_owned());
     let mut rt = sized(state, 1360.0, 860.0);
     rt.update(|s, tx| s.open_master_home(tx));
@@ -4532,9 +4532,9 @@ fn cmd_n_opens_new_work_over_any_tab_and_preserves_hub_sheets() {
     assert!(rt.find("master-launch-popup").is_some());
     assert!(rt.state.master_feed.new_work.input.focused);
 
-    // Background tab-switch shortcuts (e.g. Cmd+2, Cmd+0) must not fire behind the popup.
+    // Background tab-switch shortcuts (e.g. Cmd+2, Cmd+1) must not fire behind the popup.
     command(&mut rt, '2', false);
-    command(&mut rt, '0', false);
+    command(&mut rt, '1', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert!(rt.find("master-launch-popup").is_some());
 

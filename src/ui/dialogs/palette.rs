@@ -45,6 +45,7 @@ fn command_icon(action: &PaletteAction) -> &'static Icon {
         OpenThreadFind => &ICON_SEARCH,
         StashDraft => &ICON_STASH,
         ToggleVoiceDictation => &ICON_MIC,
+        SwitchTab(WorkspaceTab::Master) => &ICON_SPARK,
         OpenRightPanelLinkedPrs | SwitchTab(WorkspaceTab::PullRequests) => &ICON_PR,
         SwitchTab(WorkspaceTab::Automations) => &ICON_ZAP,
         SwitchTab(WorkspaceTab::Usage) | ToggleUsageStatusBar => &ICON_CHART,

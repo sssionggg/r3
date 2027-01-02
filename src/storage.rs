@@ -556,7 +556,7 @@ pub struct PersistedState {
     /// does not swap the user's Master conversation.
     #[serde(default)]
     pub primary_master_env_id: Option<String>,
-    /// Whether r3 opens directly on the Master Control Center (`⌘0`) on startup.
+    /// Whether r3 opens directly on Hub (`⌘1`) on startup.
     #[serde(default = "default_true")]
     pub master_home_mode: bool,
     /// User-resized width and height `(w, h)` for the floating Master chatbox.

@@ -776,7 +776,7 @@ impl AppState {
 
         // Navigation & Settings
         b.push_group("Navigation", &[
-            cmd("cmd-tab-chat", "Go to threads", "Conversation timeline & composer", Some("⌘1"), SwitchTab(WorkspaceTab::Chat)),
+            cmd("cmd-tab-hub", "Open Hub", "Live stream, Needs you actions, and thread workspace", Some("⌘1"), SwitchTab(WorkspaceTab::Master)),
             cmd("cmd-tab-prs", "Open pull requests and issues", "Review PRs, CI checks, and linked issues", Some("⌘2"), SwitchTab(WorkspaceTab::PullRequests)),
             cmd("cmd-tab-automations", "Open automations", "Review workflows and scheduled tasks", Some("⌘3"), SwitchTab(WorkspaceTab::Automations)),
             cmd("cmd-tab-usage", "Open usage and costs", "Token volume, cache savings, and spend by model", Some("⌘4"), SwitchTab(WorkspaceTab::Usage)),
@@ -1349,6 +1349,21 @@ impl AppState {
                 self.pending_focus_key = Some(row.clone());
                 self.pending_scroll_to_key = Some((row, 20.0));
                 self.open_issue_in_env(env_id, &issue);
+            }
+            PaletteAction::SwitchTab(WorkspaceTab::Master) => {
+                if self.needs_connection() {
+                    self.open_modal(ActiveModal::Connect);
+                } else {
+                    if !self.master_feed.sheet_stack.is_empty() {
+                        self.close_all_master_sheets();
+                    }
+                    self.master_feed.focused_row_key = None;
+                    if self.active_tab == WorkspaceTab::Master {
+                        self.focus_active_master_composer();
+                    } else {
+                        self.switch_tab(WorkspaceTab::Master);
+                    }
+                }
             }
             PaletteAction::SwitchTab(tab) => self.switch_tab(tab),
             PaletteAction::OpenRightPanelDiff => self.open_right_panel_diff(),
@@ -2437,12 +2452,6 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if ev.is_command('0') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !s.is_terminal_focused() {
-        if !tx.key_repeat() {
-            s.open_master_home(tx);
-        }
-        return true;
-    }
     if ev.is_command('n') && !ev.mods.alt && !s.is_terminal_focused() {
         if !tx.key_repeat() {
             s.enter_master_new_work_mode();
@@ -2755,7 +2764,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             .find(|&ch| ev.is_command(ch))
     {
         match digit {
-            '1' => s.switch_tab(WorkspaceTab::Chat),
+            '1' => {
+                if !tx.key_repeat() {
+                    s.open_master_home(tx);
+                }
+                return true;
+            }
             '2' => s.switch_tab(WorkspaceTab::PullRequests),
             '3' => s.switch_tab(WorkspaceTab::Automations),
             '4' => s.switch_tab(WorkspaceTab::Usage),

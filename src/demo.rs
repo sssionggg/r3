@@ -585,7 +585,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: concat!(
                     "The native **T3 Code (Rune)** desktop client is ported end-to-end with zero Electron or Chromium runtime.\n\n",
                     "### Ported surfaces\n",
-                    "- **Chat & Orchestration (`⌘1`):** Project-grouped sidebar (Active / Settled / Archived), inline thread controls (Pin, Settle, Fork, Rename, Archive, Delete), live model/provider & mode pickers, interactive approval & question cards, checkpoints, and streaming Markdown.\n",
+                    "- **Hub & Orchestration (`⌘1`):** Live Hub stream alongside the project-grouped thread sidebar (Active / Settled / Archived), inline thread controls (Pin, Settle, Fork, Rename, Archive, Delete), live model/provider & mode pickers, interactive approval & question cards, checkpoints, and streaming Markdown.\n",
                     "- **Diff Viewer (`⌘D` / `⌘5`):** Full virtualized **Unified / Split `DiffView`** backed by `orchestration.getFullThreadDiff`.\n",
                     "- **Workspace Files (`⌘6`):** Project directory tree, content search (`projects.searchContents`), and syntax-highlighted `CodeView`.\n",
                     "- **PTY Terminal (`⌘J`) & Right Panel (`⌥⌘B`):** Server-hosted terminal streaming via `terminal.attach` + `AnsiLogView`, live branch switcher, pull, and stacked Commit / Push / PR actions.\n",
