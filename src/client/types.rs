@@ -1745,6 +1745,8 @@ pub enum ClientEvent {
     BrowserDownloadSaved {
         to: std::path::PathBuf,
         result: Result<(), String>,
+        /// Whether macOS checks the file before it first opens. Not every disk can keep that mark.
+        quarantined: bool,
     },
     AuthAccessSnapshotLoaded(AuthAccessSnapshot),
     AuthClientUpserted(Box<AuthClientSession>),

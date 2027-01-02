@@ -19,7 +19,7 @@ use crate::protocol::{
     ThreadActivity, ThreadDetailSnapshot, git_action_done, lift_line_notes, redact_sensitive_text,
 };
 use crate::ssh::{SshTunnelManager, SshTunnelStartOutcome, SshTunnelTarget, discover_ssh_hosts};
-use crate::storage::{PersistedConnectHostSession, upsert_cached_thread_page};
+use crate::storage::PersistedConnectHostSession;
 use crate::t3_connect::{
     CachedRelayDpopToken, ClerkAuthStep, ClerkFactorOutcome, DpopKeyPair, PersistedCloudAccount,
     T3ConnectConfig, clerk_attempt_first_factor, clerk_attempt_second_factor,
@@ -535,15 +535,18 @@ fn try_ssh_route(
                 expected_environment_id: expected_environment_id.map(str::to_owned),
                 require_https: false,
             };
+            // Before `Connected`, which decides by it whose drafts and cached threads these are. A
+            // tunnel's own address is on loopback, as that of a server on this computer is.
+            sink.emit(ClientEvent::SshTunnelUpdated(Some(info)));
             match try_direct_route(cfg, false, sink) {
                 RouteAttemptOutcome::Connected(mut s) => {
                     s.connection_method = "ssh";
                     *active_ssh_target = Some(target.clone());
-                    sink.emit(ClientEvent::SshTunnelUpdated(Some(info)));
                     RouteAttemptOutcome::Connected(s)
                 }
                 other => {
                     ssh_manager.close_all();
+                    sink.emit(ClientEvent::SshTunnelUpdated(None));
                     other
                 }
             }
@@ -986,13 +989,6 @@ pub(super) fn worker_loop(
                                 let page =
                                     Arc::new(crate::protocol::CachedThreadPage::from_detail(&detail));
                                 drop(detail);
-                                let _ = upsert_cached_thread_page(
-                                    &env_id,
-                                    &thread_id,
-                                    Arc::clone(&page),
-                                    now_epoch_ms(),
-                                    false,
-                                );
                                 sink.emit(ClientEvent::IdleThreadSnapshotCached {
                                     environment_id: env_id,
                                     thread_id: thread_id.clone(),
@@ -3155,8 +3151,12 @@ pub(super) fn worker_loop(
                         let sink = sink.clone();
                         thread::spawn(move || {
                             let tab = (thread_id.as_str(), tab_id.as_str());
-                            let result = browser_files::save(&login, tab, &download, &to);
-                            sink.emit(ClientEvent::BrowserDownloadSaved { to, result });
+                            let saved = browser_files::save(&login, tab, &download, &to);
+                            sink.emit(ClientEvent::BrowserDownloadSaved {
+                                to,
+                                quarantined: *saved.as_ref().unwrap_or(&false),
+                                result: saved.map(|_| ()),
+                            });
                         });
                     }
                 }
@@ -3791,29 +3791,17 @@ pub(super) fn worker_loop(
                     }
                 }
                 ClientCommand::StartManagedLocalServer => {
-                    let fetch_local_identity = |base_url: &str| -> Result<(String, String), String> {
-                        let agent = build_http_agent(2, 5);
-                        let mut last_err = String::new();
-                        for _ in 0..5 {
-                            match fetch_descriptor(&agent, base_url) {
-                                Ok(desc) if !desc.environment_id.is_empty() => {
-                                    let label = if desc.label.trim().is_empty() {
-                                        "This computer".to_owned()
-                                    } else {
-                                        desc.label
-                                    };
-                                    return Ok((desc.environment_id, label));
-                                }
-                                Ok(_) => last_err = "Local server returned an empty environmentId.".to_owned(),
-                                Err(err) => last_err = err,
-                            }
-                            thread::sleep(Duration::from_millis(120));
+                    let normalize_label = |label: String| {
+                        if label.trim().is_empty() {
+                            "This computer".to_owned()
+                        } else {
+                            label
                         }
-                        Err(format!("Could not verify local server identity: {last_err}"))
                     };
-                    if let Some(srv) = local_server.as_ref() {
-                        match fetch_local_identity(&srv.base_url) {
+                    let reused = if let Some(srv) = local_server.as_mut() {
+                        match srv.verify_alive() {
                             Ok((environment_id, label)) => {
+                                let label = normalize_label(label);
                                 sink.emit(ClientEvent::LocalServerState {
                                     running: true,
                                     base_url: Some(srv.base_url.clone()),
@@ -3824,38 +3812,39 @@ pub(super) fn worker_loop(
                                     base_url: srv.base_url.clone(),
                                     bearer_token: srv.bearer_token.clone(),
                                 });
+                                true
                             }
-                            Err(err) => sink.emit(ClientEvent::Error(redact_sensitive_text(&err))),
+                            Err(_) => {
+                                // Child exited or port changed hands: never hand out its token.
+                                if let Some(mut stale) = local_server.take() {
+                                    stale.stop();
+                                }
+                                false
+                            }
                         }
                     } else {
+                        false
+                    };
+                    if !reused {
                         match ManagedLocalServer::start(None) {
-                            Ok(mut srv) => match fetch_local_identity(&srv.base_url) {
-                                Ok((environment_id, label)) => {
-                                    sink.emit(ClientEvent::LocalServerState {
-                                        running: true,
-                                        base_url: Some(srv.base_url.clone()),
-                                    });
-                                    sink.emit(ClientEvent::ManagedLocalServerStarted {
-                                        environment_id,
-                                        label,
-                                        base_url: srv.base_url.clone(),
-                                        bearer_token: srv.bearer_token.clone(),
-                                    });
-                                    sink.emit(ClientEvent::Notice(format!(
-                                        "Managed local server running ({})",
-                                        srv.base_dir.display()
-                                    )));
-                                    local_server = Some(srv);
-                                }
-                                Err(err) => {
-                                    srv.stop();
-                                    sink.emit(ClientEvent::LocalServerState {
-                                        running: false,
-                                        base_url: None,
-                                    });
-                                    sink.emit(ClientEvent::Error(redact_sensitive_text(&err)));
-                                }
-                            },
+                            Ok(srv) => {
+                                let label = normalize_label(srv.label.clone());
+                                sink.emit(ClientEvent::LocalServerState {
+                                    running: true,
+                                    base_url: Some(srv.base_url.clone()),
+                                });
+                                sink.emit(ClientEvent::ManagedLocalServerStarted {
+                                    environment_id: srv.environment_id.clone(),
+                                    label,
+                                    base_url: srv.base_url.clone(),
+                                    bearer_token: srv.bearer_token.clone(),
+                                });
+                                sink.emit(ClientEvent::Notice(format!(
+                                    "Managed local server running ({})",
+                                    srv.base_dir.display()
+                                )));
+                                local_server = Some(srv);
+                            }
                             Err(err) => {
                                 sink.emit(ClientEvent::LocalServerState {
                                     running: false,

@@ -444,6 +444,21 @@ struct RelayDpopTokenResponse {
     expires_in: u64,
 }
 
+/// The longest r3 relies on one token, whatever the server that issued it says.
+const MAX_TOKEN_TTL_SECS: u64 = 86_400;
+
+/// How long a token is good for, from the seconds its server gave. That number can be anything.
+pub(crate) fn token_ttl(expires_in: u64) -> Duration {
+    Duration::from_secs(expires_in.clamp(60, MAX_TOKEN_TTL_SECS))
+}
+
+/// When something good for `ttl` from now runs out. Adding a server's number to an `Instant`
+/// unchecked panics when it is large enough.
+pub(crate) fn expires_after(ttl: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(ttl.min(Duration::from_secs(MAX_TOKEN_TTL_SECS))).unwrap_or(now)
+}
+
 #[derive(Clone)]
 pub struct CachedRelayDpopToken {
     pub access_token: String,
@@ -964,7 +979,7 @@ pub fn relay_exchange_dpop_token(
 
     Ok(CachedRelayDpopToken {
         access_token: parsed.access_token,
-        expires_at: Instant::now() + Duration::from_secs(parsed.expires_in),
+        expires_at: expires_after(token_ttl(parsed.expires_in)),
         scope: scope.to_owned(),
     })
 }
@@ -1077,6 +1092,20 @@ mod tests {
             Some("https://clerk.t3.codes")
         );
         assert!(clerk_frontend_api_from_publishable_key("pk_live_not!valid").is_none());
+    }
+
+    #[test]
+    fn token_lifetimes_from_a_server_are_bounded() {
+        assert_eq!(token_ttl(0), Duration::from_secs(60));
+        assert_eq!(token_ttl(3600), Duration::from_secs(3600));
+        assert_eq!(token_ttl(u64::MAX), Duration::from_secs(86_400));
+
+        let now = Instant::now();
+        for ttl in [token_ttl(u64::MAX), Duration::from_millis(u64::MAX), Duration::MAX] {
+            let at = expires_after(ttl);
+            assert!(at > now, "a long lifetime is still one");
+            assert!(at <= Instant::now() + Duration::from_secs(86_400));
+        }
     }
 
     #[test]

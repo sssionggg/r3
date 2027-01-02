@@ -4168,8 +4168,8 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     t_crawler.pull_requests.push(crate::protocol::ThreadPullRequestLink {
         host: "github.com".to_owned(),
         repository: "acme/market-svc".to_owned(),
-        number: 4072,
-        url: "https://github.com/acme/market-svc/pull/4072".to_owned(),
+        number: 1072,
+        url: "https://github.com/acme/market-svc/pull/1072".to_owned(),
         snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
             state: Some("merged".to_owned()),
             title: Some("Market crawler memory optimization".to_owned()),
@@ -4205,12 +4205,12 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
 
     let now_ms = 1_798_607_500_000i64;
     state.master_feed.entries.push(MasterFeedEntry {
-        id: "ev-pr-4072".to_owned(),
+        id: "ev-pr-1072".to_owned(),
         env_id: "env-home".to_owned(),
         thread_id: "t-crawler".to_owned(),
         kind: MasterFeedKind::PrChanged {
             repository: "acme/market-svc".to_owned(),
-            number: 4072,
+            number: 1072,
             change: PrFlipKind::Merged,
         },
         happened_ms: now_ms - 1_000,
@@ -4268,8 +4268,8 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     // Left hit areas and right action buttons must never overlap (zero click-through collision).
     for (left_key, right_key) in [
         (
-            "master-receipt-peek/tail/ev-pr-4072",
-            "master-receipt-open/tail/ev-pr-4072",
+            "master-receipt-peek/tail/ev-pr-1072",
+            "master-receipt-open/tail/ev-pr-1072",
         ),
         (
             "master-receipt-peek/tail/ev-pr-4039",
@@ -4309,7 +4309,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
     // 2. Clicking the left side of a merged PR row linked to a thread peeks the associated thread.
-    rt.click("master-receipt-peek/tail/ev-pr-4072");
+    rt.click("master-receipt-peek/tail/ev-pr-1072");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(
@@ -4323,12 +4323,12 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
     // 3. Clicking `Open PR` on the right still opens the PR Slide-Over Sheet (no click-through).
-    rt.click("master-receipt-open/tail/ev-pr-4072");
+    rt.click("master-receipt-open/tail/ev-pr-1072");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(
         rt.state.master_top_sheet_pr(),
-        Some(("env-home", "acme/market-svc#4072"))
+        Some(("env-home", "acme/market-svc#1072"))
     );
     assert_eq!(rt.state.master_top_sheet_thread(), None);
 
@@ -4702,9 +4702,9 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
         t.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
         t.pull_requests.push(crate::protocol::ThreadPullRequestLink {
             host: "github.com".to_owned(),
-            repository: "acme/helm-charts".to_owned(),
+            repository: "acme/deploy-charts".to_owned(),
             number: num,
-            url: format!("https://github.com/acme/helm-charts/pull/{num}"),
+            url: format!("https://github.com/acme/deploy-charts/pull/{num}"),
             snapshot: snap.map(Box::new),
             ..Default::default()
         });
@@ -4712,18 +4712,18 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
     };
 
     // 1. Live PullRequestEntry cases: approved + passing checks, but non-mergeable.
-    add_thread_with_pr(&mut state, "t-conf", "Conflicting PR", 4079, None);
-    add_thread_with_pr(&mut state, "t-dirty", "Dirty mergeState PR", 4080, None);
-    add_thread_with_pr(&mut state, "t-blocked", "Blocked PR", 4081, None);
-    add_thread_with_pr(&mut state, "t-behind", "Behind PR", 4082, None);
-    add_thread_with_pr(&mut state, "t-mq", "Unmergeable MQ PR", 4083, None);
+    add_thread_with_pr(&mut state, "t-conf", "Conflicting PR", 1079, None);
+    add_thread_with_pr(&mut state, "t-dirty", "Dirty mergeState PR", 1080, None);
+    add_thread_with_pr(&mut state, "t-blocked", "Blocked PR", 1081, None);
+    add_thread_with_pr(&mut state, "t-behind", "Behind PR", 1082, None);
+    add_thread_with_pr(&mut state, "t-mq", "Unmergeable MQ PR", 1083, None);
     // 2. Fallback snapshot-only PR (not in pull_requests) with conflicting mergeability + stale
     //    persisted ReadyToMerge feed entry.
     add_thread_with_pr(
         &mut state,
         "t-snap-conf",
         "Snapshot conflicting PR",
-        4084,
+        1084,
         Some(crate::protocol::ThreadPullRequestSnapshot {
             state: Some("open".to_owned()),
             review_decision: Some("APPROVED".to_owned()),
@@ -4737,7 +4737,7 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
         &mut state,
         "t-detail-dirty",
         "Detail dirty PR",
-        4085,
+        1085,
         Some(crate::protocol::ThreadPullRequestSnapshot {
             state: Some("open".to_owned()),
             review_decision: Some("approved".to_owned()),
@@ -4746,11 +4746,11 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
         }),
     );
     // 4. Clean mergeable approved PR for positive control.
-    add_thread_with_pr(&mut state, "t-clean", "Clean ready PR", 4086, None);
+    add_thread_with_pr(&mut state, "t-clean", "Clean ready PR", 1086, None);
 
     let approved_pr = |num: u64, mergeability: &str, rebase_required: Option<bool>| PullRequestEntry {
         project_id: "proj-t3code".to_owned(),
-        repository: "acme/helm-charts".to_owned(),
+        repository: "acme/deploy-charts".to_owned(),
         number: num,
         title: format!("PR #{num}"),
         state: "open".to_owned(),
@@ -4762,13 +4762,13 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
     };
     state
         .pull_requests
-        .push(approved_pr(4079, "conflicting", None));
-    state.pull_requests.push(approved_pr(4080, "DIRTY", None));
-    state.pull_requests.push(approved_pr(4081, "BLOCKED", None));
+        .push(approved_pr(1079, "conflicting", None));
+    state.pull_requests.push(approved_pr(1080, "DIRTY", None));
+    state.pull_requests.push(approved_pr(1081, "BLOCKED", None));
     state
         .pull_requests
-        .push(approved_pr(4082, "mergeable", Some(true)));
-    let mut mq_pr = approved_pr(4083, "mergeable", None);
+        .push(approved_pr(1082, "mergeable", Some(true)));
+    let mut mq_pr = approved_pr(1083, "mergeable", None);
     mq_pr.merge_queue = Some(Box::new(crate::protocol::PullRequestMergeQueueEntry {
         state: "unmergeable".to_owned(),
         position: 1,
@@ -4776,19 +4776,19 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
     state.pull_requests.push(mq_pr);
     state
         .pull_requests
-        .push(approved_pr(4086, "mergeable", Some(false)));
+        .push(approved_pr(1086, "mergeable", Some(false)));
 
     let mut dirty_view = crate::app::OpenPullRequestView::new(
         "proj-t3code".to_owned(),
         Some("github.com".to_owned()),
-        "acme/helm-charts".to_owned(),
-        4085,
-        "https://github.com/acme/helm-charts/pull/4085".to_owned(),
+        "acme/deploy-charts".to_owned(),
+        1085,
+        "https://github.com/acme/deploy-charts/pull/1085".to_owned(),
     );
     dirty_view.detail = Some(crate::protocol::PullRequestDetail {
         project_id: "proj-t3code".to_owned(),
-        repository: "acme/helm-charts".to_owned(),
-        number: 4085,
+        repository: "acme/deploy-charts".to_owned(),
+        number: 1085,
         title: "Detail dirty PR".to_owned(),
         state: "open".to_owned(),
         review_decision: Some("approved".to_owned()),
@@ -4802,14 +4802,14 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
 
     let now_ms = 1_798_607_500_000i64;
     for (idx, (tid, num)) in [
-        ("t-conf", 4079u64),
-        ("t-dirty", 4080),
-        ("t-blocked", 4081),
-        ("t-behind", 4082),
-        ("t-mq", 4083),
-        ("t-snap-conf", 4084),
-        ("t-detail-dirty", 4085),
-        ("t-clean", 4086),
+        ("t-conf", 1079u64),
+        ("t-dirty", 1080),
+        ("t-blocked", 1081),
+        ("t-behind", 1082),
+        ("t-mq", 1083),
+        ("t-snap-conf", 1084),
+        ("t-detail-dirty", 1085),
+        ("t-clean", 1086),
     ]
     .into_iter()
     .enumerate()
@@ -4837,7 +4837,7 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
             env_id: "env-home".to_owned(),
             thread_id: tid.to_owned(),
             kind: MasterFeedKind::PrChanged {
-                repository: "acme/helm-charts".to_owned(),
+                repository: "acme/deploy-charts".to_owned(),
                 number: num,
                 change: PrFlipKind::ReadyToMerge,
             },
@@ -4896,21 +4896,21 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
             "{tid} must not render green ready pill"
         );
     }
-    assert!(rt.find("master-row-pr/env-home/t-conf/4079").is_some());
-    assert!(rt.find("master-row-pr/env-home/t-blocked/4081").is_some());
-    assert!(rt.find("master-row-pr/env-home/t-behind/4082").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-conf/1079").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-blocked/1081").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-behind/1082").is_some());
     assert!(rt.find("master-row-pr-ready/env-home/t-clean").is_some());
-    assert!(shows_text(&rt, "#4079 conflicts"));
-    assert!(shows_text(&rt, "#4081 blocked"));
-    assert!(shows_text(&rt, "#4082 behind"));
-    assert!(shows_text(&rt, "#4086 ready"));
+    assert!(shows_text(&rt, "#1079 conflicts"));
+    assert!(shows_text(&rt, "#1081 blocked"));
+    assert!(shows_text(&rt, "#1082 behind"));
+    assert!(shows_text(&rt, "#1086 ready"));
 
-    // Live transition: #4086 goes from mergeable (ready) -> conflicting; must supersede ReadyToMerge
+    // Live transition: #1086 goes from mergeable (ready) -> conflicting; must supersede ReadyToMerge
     // and emit PrFlipKind::Conflicting.
     let before = rt.state.pull_requests.as_slice().to_vec();
     rt.state.observe_master_pr_changes("env-home", &before);
     for p in rt.state.pull_requests.iter_mut() {
-        if p.number == 4086 {
+        if p.number == 1086 {
             p.mergeability = "conflicting".to_owned();
         }
     }
@@ -4921,7 +4921,7 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
             && matches!(
                 e.kind,
                 MasterFeedKind::PrChanged {
-                    number: 4086,
+                    number: 1086,
                     change: PrFlipKind::Conflicting,
                     ..
                 }
@@ -4932,7 +4932,7 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
             && matches!(
                 e.kind,
                 MasterFeedKind::PrChanged {
-                    number: 4086,
+                    number: 1086,
                     change: PrFlipKind::ReadyToMerge,
                     ..
                 }
@@ -4940,7 +4940,7 @@ fn hub_conflicted_dirty_blocked_and_behind_prs_never_show_ready() {
     }));
     settle_frames(&mut rt, 2);
     assert!(rt.find("master-row-pr-ready/env-home/t-clean").is_none());
-    assert!(shows_text(&rt, "#4086 conflicts"));
+    assert!(shows_text(&rt, "#1086 conflicts"));
 }
 
 #[test]
@@ -4954,10 +4954,10 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
     state.persisted.primary_master_env_id = Some("env-home".to_owned());
     state.projects = vec![ProjectShell {
         id: "proj-helm".to_owned(),
-        title: "jupiter-helm-charts".to_owned(),
-        workspace_root: "/tmp/jupiter-helm-charts".to_owned(),
+        title: "deploy-charts".to_owned(),
+        workspace_root: "/tmp/deploy-charts".to_owned(),
         repository_identity: Some(Box::new(RepositoryIdentity {
-            canonical_key: "github.com/acme/jupiter-helm-charts".to_owned(),
+            canonical_key: "github.com/acme/deploy-charts".to_owned(),
             provider: Some("github".to_owned()),
         })),
         ..Default::default()
@@ -4974,9 +4974,9 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
         t.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
         t.pull_requests.push(crate::protocol::ThreadPullRequestLink {
             host: "github.com".to_owned(),
-            repository: "acme/jupiter-helm-charts".to_owned(),
+            repository: "acme/deploy-charts".to_owned(),
             number: num,
-            url: format!("https://github.com/acme/jupiter-helm-charts/pull/{num}"),
+            url: format!("https://github.com/acme/deploy-charts/pull/{num}"),
             snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
                 state: Some("open".to_owned()),
                 review_decision: Some("approved".to_owned()),
@@ -4990,18 +4990,18 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
     };
 
     // Simulate startup stale thread snapshots + persisted ReadyToMerge entries for
-    // #4079 and #4072 (both already merged externally on GitHub before startup), plus #4099
+    // #1079 and #1072 (both already merged externally on GitHub before startup), plus #1099
     // (a brand-new PR still indexing on GitHub Search).
     state
         .threads
-        .push(make_open_thread("t-4079", "Rightsize market-crawler", 4079));
+        .push(make_open_thread("t-1079", "Resize worker pool", 1079));
     state
         .threads
-        .push(make_open_thread("t-4072", "Tune indexer memory", 4072));
+        .push(make_open_thread("t-1072", "Tune cache memory", 1072));
     state
         .threads
-        .push(make_open_thread("t-4099", "Brand new PR", 4099));
-    // Also attach a live pooled server referencing the same shared repo PR #4079 so cross-env
+        .push(make_open_thread("t-1099", "Brand new PR", 1099));
+    // Also attach a live pooled server referencing the same shared repo PR #1079 so cross-env
     // absence tracking is verified too.
     let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
     let mut remote = OtherServer::new("env-remote".to_owned(), "Remote".to_owned());
@@ -5009,15 +5009,15 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
     remote.bridge = Some(bridge_remote);
     remote.projects = vec![ProjectShell {
         id: "proj-helm-remote".to_owned(),
-        title: "jupiter-helm-charts".to_owned(),
-        workspace_root: "/srv/jupiter-helm-charts".to_owned(),
+        title: "deploy-charts".to_owned(),
+        workspace_root: "/srv/deploy-charts".to_owned(),
         repository_identity: Some(Box::new(RepositoryIdentity {
-            canonical_key: "github.com/acme/jupiter-helm-charts".to_owned(),
+            canonical_key: "github.com/acme/deploy-charts".to_owned(),
             provider: Some("github".to_owned()),
         })),
         ..Default::default()
     }];
-    let mut remote_thr = make_open_thread("t-remote-4079", "Remote mirror #4079", 4079);
+    let mut remote_thr = make_open_thread("t-remote-1079", "Remote mirror #1079", 1079);
     remote_thr.project_id = "proj-helm-remote".to_owned();
     remote.threads = vec![remote_thr];
     remote.mark_way_synced();
@@ -5033,10 +5033,10 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
 
     let now_ms = 1_798_607_500_000i64;
     for (idx, (env, tid, num)) in [
-        ("env-home", "t-4079", 4079u64),
-        ("env-home", "t-4072", 4072),
-        ("env-home", "t-4099", 4099),
-        ("env-remote", "t-remote-4079", 4079),
+        ("env-home", "t-1079", 1079u64),
+        ("env-home", "t-1072", 1072),
+        ("env-home", "t-1099", 1099),
+        ("env-remote", "t-remote-1079", 1079),
     ]
     .into_iter()
     .enumerate()
@@ -5046,7 +5046,7 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
             env_id: env.to_owned(),
             thread_id: tid.to_owned(),
             kind: MasterFeedKind::PrChanged {
-                repository: "acme/jupiter-helm-charts".to_owned(),
+                repository: "acme/deploy-charts".to_owned(),
                 number: num,
                 change: PrFlipKind::ReadyToMerge,
             },
@@ -5082,10 +5082,10 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
         .expect("Connected off PR tab must send an epoch-tracked open-PR refresh");
 
     // Simulate warm-cache PR hydration during Connected (before the open-PR list response arrives).
-    for num in [4079u64, 4072] {
+    for num in [1079u64, 1072] {
         state.pull_requests.push(PullRequestEntry {
             project_id: "proj-helm".to_owned(),
-            repository: "acme/jupiter-helm-charts".to_owned(),
+            repository: "acme/deploy-charts".to_owned(),
             number: num,
             title: format!("Cached PR #{num}"),
             state: "open".to_owned(),
@@ -5102,7 +5102,7 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
             entries: Vec::new(),
             errors: vec![PullRequestListProjectError {
                 project_id: "proj-helm".to_owned(),
-                project_title: "jupiter-helm-charts".to_owned(),
+                project_title: "deploy-charts".to_owned(),
                 message: "temporary error".to_owned(),
             }],
             truncated: false,
@@ -5113,8 +5113,8 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
         next_page: None,
     });
     assert!(
-        state.pull_requests.iter().any(|p| p.number == 4079),
-        "errored project must not prune warm-cached open PR #4079"
+        state.pull_requests.iter().any(|p| p.number == 1079),
+        "errored project must not prune warm-cached open PR #1079"
     );
     let _ = super::harness::commands(&rx);
 
@@ -5136,7 +5136,7 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
     });
     assert!(
         state.pull_requests.is_empty(),
-        "clean open-PR refresh must prune stale warm-cached open PRs #4079 and #4072"
+        "clean open-PR refresh must prune stale warm-cached open PRs #1079 and #1072"
     );
 
     // Bounded summary verification must have been dispatched for absent open linked PRs.
@@ -5147,13 +5147,13 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
             _ => None,
         })
         .collect();
-    assert!(summary_nums.contains(&4079), "must verify absent #4079: {summary_nums:?}");
-    assert!(summary_nums.contains(&4072), "must verify absent #4072: {summary_nums:?}");
-    assert!(summary_nums.contains(&4099), "must verify absent #4099: {summary_nums:?}");
+    assert!(summary_nums.contains(&1079), "must verify absent #1079: {summary_nums:?}");
+    assert!(summary_nums.contains(&1072), "must verify absent #1072: {summary_nums:?}");
+    assert!(summary_nums.contains(&1099), "must verify absent #1099: {summary_nums:?}");
 
-    // Hub immediately drops `#4079 ready` and `#4072 ready` on BOTH focused and pooled threads!
+    // Hub immediately drops `#1079 ready` and `#1072 ready` on BOTH focused and pooled threads!
     let proj = state.project_hq_stream();
-    for tid in ["t-4079", "t-4072", "t-remote-4079"] {
+    for tid in ["t-1079", "t-1072", "t-remote-1079"] {
         let has_ready = proj
             .bands
             .iter()
@@ -5165,25 +5165,25 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
         );
     }
 
-    // 4. Authoritative `PullRequestSummaryLoaded` confirms #4079 merged -> thread snapshot and
-    //    sidebar badge turn "merged"; #4099 returns open -> restored from pr_absent_from_open!
+    // 4. Authoritative `PullRequestSummaryLoaded` confirms #1079 merged -> thread snapshot and
+    //    sidebar badge turn "merged"; #1099 returns open -> restored from pr_absent_from_open!
     state.apply_event(ClientEvent::PullRequestSummaryLoaded {
-        key: "acme/jupiter-helm-charts#4079".to_owned(),
+        key: "acme/deploy-charts#1079".to_owned(),
         summary: Box::new(PullRequestEntry {
             project_id: "proj-helm".to_owned(),
-            repository: "acme/jupiter-helm-charts".to_owned(),
-            number: 4079,
-            title: "Rightsize market-crawler".to_owned(),
+            repository: "acme/deploy-charts".to_owned(),
+            number: 1079,
+            title: "Resize worker pool".to_owned(),
             state: "merged".to_owned(),
             ..Default::default()
         }),
     });
     state.apply_event(ClientEvent::PullRequestSummaryLoaded {
-        key: "acme/jupiter-helm-charts#4099".to_owned(),
+        key: "acme/deploy-charts#1099".to_owned(),
         summary: Box::new(PullRequestEntry {
             project_id: "proj-helm".to_owned(),
-            repository: "acme/jupiter-helm-charts".to_owned(),
-            number: 4099,
+            repository: "acme/deploy-charts".to_owned(),
+            number: 1099,
             title: "Brand new PR".to_owned(),
             state: "open".to_owned(),
             checks_state: Some("passing".to_owned()),
@@ -5192,58 +5192,58 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
             ..Default::default()
         }),
     });
-    let t_4079 = state.thread_by_id("t-4079").expect("t-4079");
+    let t_1079 = state.thread_by_id("t-1079").expect("t-1079");
     assert_eq!(
         state
-            .resolved_thread_pr_badge(None, t_4079)
+            .resolved_thread_pr_badge(None, t_1079)
             .map(|b| b.state),
         Some("merged".to_owned()),
         "sidebar PR badge must turn merged after PullRequestSummaryLoaded"
     );
-    let t_4099 = state.thread_by_id("t-4099").expect("t-4099");
-    let facts_4099 = state.thread_pr_facts_in_env("env-home", t_4099, &[]);
+    let t_1099 = state.thread_by_id("t-1099").expect("t-1099");
+    let facts_1099 = state.thread_pr_facts_in_env("env-home", t_1099, &[]);
     assert_eq!(
-        facts_4099.first().map(|p| p.state),
+        facts_1099.first().map(|p| p.state),
         Some(HqPrState::ReadyToMerge),
-        "brand-new open PR #4099 confirmed open by summary must restore cleanly"
+        "brand-new open PR #1099 confirmed open by summary must restore cleanly"
     );
 
-    // 5. Merging #4099 directly via r3 (`finish_pr_action("merge")`) immediately drops `#4099 ready`
+    // 5. Merging #1099 directly via r3 (`finish_pr_action("merge")`) immediately drops `#1099 ready`
     //    in Hub and updates sidebar badge without waiting for a PR list poll.
-    let mut view_4099 = crate::app::OpenPullRequestView::new(
+    let mut view_1099 = crate::app::OpenPullRequestView::new(
         "proj-helm".to_owned(),
         Some("github.com".to_owned()),
-        "acme/jupiter-helm-charts".to_owned(),
-        4099,
-        "https://github.com/acme/jupiter-helm-charts/pull/4099".to_owned(),
+        "acme/deploy-charts".to_owned(),
+        1099,
+        "https://github.com/acme/deploy-charts/pull/1099".to_owned(),
     );
-    view_4099.fallback_state = Some("open".to_owned());
-    let key_4099 = view_4099.key.clone();
-    state.active_pr_view = Some(view_4099);
-    state.finish_pr_action(&key_4099, "merge");
-    let t_4099_after = state.thread_by_id("t-4099").expect("t-4099");
+    view_1099.fallback_state = Some("open".to_owned());
+    let key_1099 = view_1099.key.clone();
+    state.active_pr_view = Some(view_1099);
+    state.finish_pr_action(&key_1099, "merge");
+    let t_1099_after = state.thread_by_id("t-1099").expect("t-1099");
     assert!(
         state
-            .thread_pr_facts_in_env("env-home", t_4099_after, &[])
+            .thread_pr_facts_in_env("env-home", t_1099_after, &[])
             .is_empty(),
-        "r3 merge action must immediately drop #4099 ready in Hub"
+        "r3 merge action must immediately drop #1099 ready in Hub"
     );
     assert_eq!(
         state
-            .resolved_thread_pr_badge(None, t_4099_after)
+            .resolved_thread_pr_badge(None, t_1099_after)
             .map(|b| b.state),
         Some("merged".to_owned()),
         "r3 merge action must immediately update sidebar badge to merged"
     );
 
     // 6. Loading a PR detail that reveals conflicts immediately flips Hub from ready -> conflicts.
-    let mut t_4100 = make_open_thread("t-4100", "Detail conflict reveal", 4100);
-    t_4100.latest_run_completed_at = Some("2026-12-30T05:05:00Z".to_owned().into());
-    state.threads.push(t_4100);
+    let mut t_1100 = make_open_thread("t-1100", "Detail conflict reveal", 1100);
+    t_1100.latest_run_completed_at = Some("2026-12-30T05:05:00Z".to_owned().into());
+    state.threads.push(t_1100);
     state.pull_requests.push(PullRequestEntry {
         project_id: "proj-helm".to_owned(),
-        repository: "acme/jupiter-helm-charts".to_owned(),
-        number: 4100,
+        repository: "acme/deploy-charts".to_owned(),
+        number: 1100,
         title: "Detail conflict reveal".to_owned(),
         state: "open".to_owned(),
         checks_state: Some("passing".to_owned()),
@@ -5252,11 +5252,11 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
         ..Default::default()
     });
     state.apply_event(ClientEvent::PullRequestDetailLoaded {
-        key: "acme/jupiter-helm-charts#4100".to_owned(),
+        key: "acme/deploy-charts#1100".to_owned(),
         detail: Box::new(crate::protocol::PullRequestDetail {
             project_id: "proj-helm".to_owned(),
-            repository: "acme/jupiter-helm-charts".to_owned(),
-            number: 4100,
+            repository: "acme/deploy-charts".to_owned(),
+            number: 1100,
             title: "Detail conflict reveal".to_owned(),
             state: "open".to_owned(),
             review_decision: Some("approved".to_owned()),
@@ -5264,10 +5264,10 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
             ..Default::default()
         }),
     });
-    let t_4100_after = state.thread_by_id("t-4100").expect("t-4100");
-    let facts_4100 = state.thread_pr_facts_in_env("env-home", t_4100_after, &[]);
+    let t_1100_after = state.thread_by_id("t-1100").expect("t-1100");
+    let facts_1100 = state.thread_pr_facts_in_env("env-home", t_1100_after, &[]);
     assert_eq!(
-        facts_4100.first().map(|p| p.state),
+        facts_1100.first().map(|p| p.state),
         Some(HqPrState::Conflicting),
         "PullRequestDetailLoaded revealing conflicts must immediately drop ready and show conflicts"
     );
@@ -5788,9 +5788,9 @@ fn hub_cmd_brackets_and_toolbar_track_sheets_and_cross_tab() {
     let sample_pr = ResolvedThreadPr {
         project_id: "proj-t3code".to_owned(),
         host: Some("github.com".to_owned()),
-        repository: "sssionggg/r3".to_owned(),
+        repository: "acme/r3".to_owned(),
         number: 1423,
-        url: "https://github.com/sssionggg/r3/pull/1423".to_owned(),
+        url: "https://github.com/acme/r3/pull/1423".to_owned(),
         state: Some("open".to_owned()),
         is_draft: false,
         title: Some("Hub nav history PR".to_owned()),
@@ -6047,6 +6047,97 @@ fn hub_cmd_brackets_and_toolbar_track_sheets_and_cross_tab() {
         "Back must skip deleted Hub sheet threads and land on the previous valid sheet"
     );
     assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_new_work_only_transfers_staged_files_on_send() {
+    let (mut state, home) = live();
+    state.environment.environment_id = "home".into();
+    state.persisted.primary_master_env_id = Some("home".into());
+    let (bridge, remote) = crate::client::ServerBridge::recording();
+    let mut other = OtherServer::new("other".into(), "Other".into());
+    other.reach = Reach::Live;
+    other.bridge = Some(bridge);
+    other.projects.push(ProjectShell {
+        id: "project".into(),
+        title: "Project".into(),
+        workspace_root: "/srv/project".into(),
+        ..Default::default()
+    });
+    state.other_servers.list_mut().push(other);
+    state.enter_master_new_work_mode();
+    state.master_feed.new_work.attachments.push(ComposerAttachment {
+        local_id: "file".into(),
+        kind: "file".into(),
+        name: "draft.txt".into(),
+        mime_type: "text/plain".into(),
+        size_bytes: 7,
+        preview: None,
+        raw_bytes: Some(Arc::from(&b"private"[..])),
+        status: ComposerAttachmentStatus::Ready("home-id".into()),
+    });
+    state.master_feed.attachment_envs.insert("file".into(), "home".into());
+    for env in ["other", "home", "other"] {
+        state.set_master_new_work_env(env);
+        assert_eq!(state.master_new_work_env_id(), env);
+        assert_eq!(state.master_feed.attachment_envs["file"], "home");
+    }
+    let mut rt = mount_sized(state, 1280.0, 820.0);
+    rt.update(|s, tx| {
+        s.master_feed.new_work.input = crate::composer_md::new_edit("/plan");
+        assert!(!s.submit_master_new_work_popup(false, tx));
+    });
+    assert!(!remote.try_iter().chain(home.try_iter()).any(|cmd| matches!(
+        cmd,
+        ClientCommand::UploadAttachment { .. } | ClientCommand::DeletePendingAttachment(_)
+    )));
+
+    rt.update(|s, tx| {
+        s.master_feed.new_work.input = crate::composer_md::new_edit("Read this file");
+        let bytes = s.master_feed.new_work.attachments[0].raw_bytes.take();
+        assert!(!s.submit_master_new_work_popup(false, tx), "missing file must block the launch");
+        assert_eq!(s.master_feed.attachment_envs["file"], "home");
+        assert!(!remote.try_iter().any(|cmd| matches!(
+            cmd,
+            ClientCommand::UploadAttachment { .. } | ClientCommand::LaunchThread(_)
+        )));
+        s.master_feed.new_work.attachments[0].raw_bytes = bytes;
+        assert!(!s.submit_master_new_work_popup(false, tx), "wait for the destination ID");
+        let rotated_id = s.master_feed.new_work.attachments[0].local_id.clone();
+        assert_ne!(rotated_id, "file", "retargeting must rotate local_id so late replies cannot collide");
+        assert!(!s.master_feed.attachment_envs.contains_key("file"));
+        assert_eq!(s.master_feed.attachment_envs[&rotated_id], "other");
+    });
+    let uploads: Vec<_> = remote.try_iter().filter_map(|cmd| match cmd {
+        ClientCommand::UploadAttachment { bytes, .. } => Some(bytes),
+        ClientCommand::LaunchThread(_) => panic!("sent the original server's attachment ID"),
+        _ => None,
+    }).collect();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].as_ref(), b"private");
+    assert!(home.try_iter().any(|cmd| matches!(
+        cmd, ClientCommand::DeletePendingAttachment(id) if id == "home-id"
+    )));
+    rt.update(|s, tx| {
+        let rotated_id = s.master_feed.new_work.attachments[0].local_id.clone();
+        // A late reply from the previous server carrying the old local_id must be ignored.
+        s.apply_event(ClientEvent::AttachmentUploadReady {
+            local_id: "file".into(),
+            attachment_id: "stale-home-id".into(),
+        });
+        assert_eq!(
+            s.master_feed.new_work.attachments[0].status,
+            ComposerAttachmentStatus::Uploading
+        );
+        s.hear_other_server("other", ClientEvent::AttachmentUploadReady {
+            local_id: rotated_id,
+            attachment_id: "other-id".into(),
+        });
+        assert!(s.submit_master_new_work_popup(false, tx));
+    });
+    assert!(remote.try_iter().any(|cmd| matches!(
+        cmd, ClientCommand::LaunchThread(req) if req.attachments[0].id == "other-id"
+    )));
 }
 
 #[test]
@@ -8462,6 +8553,160 @@ fn hub_custom_events_remote_prefetch_triage_keys_and_clear_read_undo() {
         "`e` triage key must resolve custom event into Receipts"
     );
     assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_keys_are_scoped_to_the_verified_server_and_source() {
+    use crate::hub_events::{CustomEventAction, HubEventProvenance};
+
+    let (mut state, _sent) = live();
+    let origin = |env: &str| HubEventOrigin {
+        env_id: env.into(),
+        thread_id: "worker".into(),
+        message_id: None,
+        run_id: None,
+        default_suppress_thread_row: false,
+        allow_alert: false,
+    };
+    let event = |title: &str| CustomEventInput {
+        env_id: Some("server-a".into()),
+        thread_id: Some("spoofed".into()),
+        ..hub_event("same", title, CustomEventLevel::Unread)
+    };
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            repo: Some("acme/private".into()),
+            pr: Some(44),
+            url: Some("https://example.org/private".into()),
+            prompt: Some("private prompt".into()),
+            ..event("A")
+        }],
+        Some(origin("server-a")),
+    );
+    state.push_hub_custom_events(
+        vec![
+            event("CLI A"),
+            CustomEventInput { env_id: None, ..event("CLI local") },
+        ],
+        None,
+    );
+    let before = state.master_feed.custom_events.as_slice().to_vec();
+    assert_eq!(before.len(), 3);
+    let b = origin("  server-b  ");
+    let action = |action| CustomEventInput {
+        action,
+        title: None,
+        ..event("ignored")
+    };
+    for verb in [CustomEventAction::Dismiss, CustomEventAction::Resolve] {
+        state.push_hub_custom_events(vec![action(verb)], Some(b.clone()));
+        assert_eq!(state.master_feed.custom_events.as_slice(), before);
+    }
+    state.push_hub_custom_events(
+        vec![CustomEventInput { happened_ms: Some(i64::MAX), ..event("B") }],
+        Some(b.clone()),
+    );
+    let row = &state.master_feed.custom_events[3];
+    assert_eq!(row.env_id.as_deref(), Some("server-b"));
+    assert_eq!(row.thread_id.as_deref(), Some("worker"));
+    assert!(row.happened_ms <= crate::protocol::epoch_ms_now());
+    assert!(row.repo.is_none() && row.pr.is_none() && row.url.is_none() && row.prompt.is_none());
+    let saved = serde_json::to_string(row).unwrap();
+    let restored: crate::hub_events::HubCustomEvent = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.provenance, HubEventProvenance::Thread);
+
+    state.push_hub_custom_events(vec![event("B updated")], Some(b.clone()));
+    assert_eq!(state.master_feed.custom_events[3].title, "B updated");
+    state.push_hub_custom_events(vec![action(CustomEventAction::Resolve)], Some(b.clone()));
+    assert!(state.master_feed.custom_events[3].resolved);
+    state.push_hub_custom_events(vec![action(CustomEventAction::Dismiss)], Some(b));
+    assert!(state.master_feed.custom_events[3].dismissed);
+    assert_eq!(&state.master_feed.custom_events.as_slice()[..3], before);
+
+    // CLI updates may explicitly target the same server as a thread, but own a separate key.
+    state.push_hub_custom_events(vec![event("CLI updated")], None);
+    state.push_hub_custom_events(vec![action(CustomEventAction::Dismiss)], None);
+    assert_eq!(state.master_feed.custom_events[0], before[0]);
+    assert_eq!(state.master_feed.custom_events[1].title, "CLI updated");
+    assert!(state.master_feed.custom_events[1].dismissed);
+    assert_eq!(state.master_feed.custom_events[2], before[2]);
+
+    // Old replies could spoof both IDs. Neither a CLI command nor a reply can claim one.
+    let mut legacy = before[0].clone();
+    legacy.id = "old".into();
+    legacy.title = "Unverified history".into();
+    legacy.provenance = HubEventProvenance::Unverified;
+    legacy.restore_metadata(crate::protocol::epoch_ms_now());
+    state.master_feed.custom_events.push(legacy);
+    state.persisted.primary_master_env_id = Some("server-a".into());
+    state.push_hub_custom_events(vec![event("New A")], Some(origin("server-a")));
+    state.push_hub_custom_events(vec![event("New CLI")], None);
+    assert_eq!(state.custom_hub_event("old").unwrap().title, "Unverified history");
+    let context = state.build_master_context_block(&[]);
+    assert!(context.contains("New A") && context.contains("New CLI"));
+    assert!(!context.contains("Unverified history"));
+}
+
+#[test]
+fn hub_scanners_override_forged_origin_and_time_in_previews_and_messages() {
+    use crate::protocol::{LatestVisibleMessage, epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "actual".into();
+    let now = epoch_ms_now();
+    let block = |title: &str| format!(
+        "~~~r3-hub\n{{\"key\":\"watch\",\"title\":\"{title}\",\"env_id\":\"fake\",\"thread_id\":\"fake\",\"happened_ms\":9223372036854775807}}\n~~~"
+    );
+    let mut worker = test_thread("worker", "proj-t3code", "Worker");
+    worker.latest_visible_message = Some(Box::new(LatestVisibleMessage {
+        role: "assistant".into(),
+        text: block("preview"),
+        updated_at: iso8601_utc_from_epoch_ms(now - 5_000),
+    }));
+    state.threads.push(worker);
+    state.scan_thread_preview_or_prefetch_hub_events("actual", "worker", false, false);
+    let preview = &state.master_feed.custom_events[0];
+    assert_eq!(preview.env_id.as_deref(), Some("actual"));
+    assert_eq!(preview.thread_id.as_deref(), Some("worker"));
+    assert_eq!(preview.happened_ms, now - 5_000);
+    let item = TimelineItem::AssistantMessage {
+        id: "next".into(),
+        message_id: "message".into(),
+        text: block("updated"),
+        streaming: false,
+        timestamp: iso8601_utc_from_epoch_ms(now - 1_000),
+        meta: None,
+    };
+    state.scan_thread_hub_events_in_slice("actual", "worker", &[item], false);
+    assert_eq!(state.master_feed.custom_events.len(), 1);
+    let updated = &state.master_feed.custom_events[0];
+    assert_eq!(updated.title, "updated");
+    assert_eq!(updated.happened_ms, now - 1_000);
+    assert_eq!(updated.env_id.as_deref(), Some("actual"));
+    assert_eq!(updated.thread_id.as_deref(), Some("worker"));
+}
+
+#[test]
+fn hub_event_open_tooltip_shows_the_destination_without_credentials() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            url: Some("https://trusted.example:password@actual.example:8443/login?sig=secret".into()),
+            summary: Some("Review the report".into()),
+            ..hub_event("link", "Report", CustomEventLevel::Unread)
+        }],
+        None,
+    );
+    let id = event_id(&state, "link");
+    let mut rt = sized(state, 1360.0, 900.0);
+    rt.update(|s, _| s.master_peek_custom_event(&id));
+    settle_frames(&mut rt, 40);
+    let (x, y) = rt.find("hub-event-open").unwrap();
+    rt.pointer_move(x, y);
+    settle_frames(&mut rt, 20);
+    let tip = rt.state.active_tooltip.as_ref().expect("destination before clicking");
+    assert_eq!(tip.anchor_key, "hub-event-open");
+    assert_eq!(tip.action, "Open https://actual.example:8443");
 }
 
 #[test]

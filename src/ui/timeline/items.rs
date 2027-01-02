@@ -2194,7 +2194,7 @@ pub(super) fn render_timeline_item_content(
                 )
                 .children(can_roll_back.then(|| {
                     row()
-                        .key(format!("chk-rb-{id}"))
+                        .key(format!("chk-rb/{id}"))
                         .role("button")
                         .label(format!("Roll back to turn {turn_count}"))
                         .px(6.0)
@@ -2243,7 +2243,7 @@ pub(super) fn render_timeline_item_content(
                         .child(
                             // Every change so far, not this turn's.
                             small_button(
-                                format!("chk-diff-{id}"),
+                                format!("chk-diff/{id}"),
                                 "View thread diff",
                                 ButtonVariant::Ghost,
                             )
@@ -2254,7 +2254,7 @@ pub(super) fn render_timeline_item_content(
                         )
                         .child(flush_end(
                             small_button(
-                                format!("chk-rb-{id}"),
+                                format!("chk-rb/{id}"),
                                 "Roll back",
                                 ButtonVariant::Ghost,
                             )

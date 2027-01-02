@@ -15,7 +15,10 @@ use rune_notify::Permission;
 use super::sidebar_index::child_asks_among;
 use super::work_news::{EnvThreadKey, Why, asks, sights_of};
 use super::{AppState, OtherServer, Reach, WorkspaceTab};
-use crate::protocol::{ParsedThreadLink, ThreadShell, single_line_title};
+use crate::protocol::{
+    ParsedThreadLink, ThreadShell, is_unsafe_display_char, redact_sensitive_text, single_line_title,
+    truncate_title_seed,
+};
 use crate::storage::AlertWhen;
 
 /// macOS may still be putting a banner up when r3 comes to the front. Taking it back then leaves
@@ -24,6 +27,15 @@ const SHOWN_AT_LEAST: Duration = Duration::from_secs(6);
 
 const THREAD_INFO: &str = "thread";
 const SERVER_INFO: &str = "server";
+
+fn hub_alert_text(raw: &str, limit: usize) -> String {
+    let visible: String = raw
+        .chars()
+        .filter(|&c| c.is_whitespace() || !is_unsafe_display_char(c))
+        .collect();
+    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_title_seed(&redact_sensitive_text(&line), limit)
+}
 
 /// What came back from the system.
 #[derive(Debug)]
@@ -254,15 +266,10 @@ impl AppState {
             .filter(|b| !b.is_empty())
             .or((!ev.source.is_empty()).then_some(ev.source.as_str()))
             .unwrap_or("Event");
-        let title = format!("Hub · {label}");
-        let body = match ev.summary.as_deref().filter(|s| !s.is_empty()) {
-            Some(summary) => format!("{} — {summary}", ev.title),
-            None => ev.title.clone(),
-        };
         let alert = Alert {
             thread_id: format!("__hub_event__:{}", ev.id),
-            title,
-            body,
+            title: format!("Hub · {}", hub_alert_text(label, 32)),
+            body: hub_alert_text(&ev.title, 72),
             sound: self.persisted.alert_sound,
         };
         let server_id = ev

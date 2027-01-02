@@ -934,7 +934,7 @@ fn task_row(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
     let saving = s.new_task.saving && is_in_form;
 
     let mut item = col()
-        .key(format!("sched-{}", task.id))
+        .key(format!("sched/{}", task.id))
         .w_full()
         .px(16.0)
         .py(12.0)
@@ -1088,8 +1088,11 @@ fn webhook_section(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
                     ButtonVariant::Outline,
                 )
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    tx.copy(copy_url.clone());
-                    s.set_notice_banner("Webhook URL copied");
+                    let _ = tx.copy_secret(
+                        copy_url.clone(),
+                        std::time::Duration::from_secs(60),
+                    );
+                    s.set_notice_banner("Webhook URL copied (clears in 60s)");
                 })
                 .build(k),
             );

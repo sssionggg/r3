@@ -215,13 +215,16 @@ fn website(site: &str, place: Whereabouts, what: Vec<String>, is_site: bool, k: 
     let mut words = if is_site {
         format!(
             "Once allowed, this panel’s code can send any request to {host} — including r3 \
-             metadata it can see, such as thread, project, and PR titles (never secrets)."
+             metadata it can see, such as thread, project, and PR titles, workspace paths, usage \
+             limits, and focused-server Hub events (known token formats are redacted on a \
+             best-effort basis; saved credentials are never exposed)."
         )
     } else {
         format!(
             "Opening this link can pass {host} anything the panel’s code put in the URL — \
-             including r3 metadata it can see, such as thread, project, and PR titles (never \
-             secrets)."
+             including r3 metadata it can see, such as thread, project, and PR titles, workspace \
+             paths, usage limits, and focused-server Hub events (known token formats are redacted \
+             on a best-effort basis; saved credentials are never exposed)."
         )
     };
     match place {

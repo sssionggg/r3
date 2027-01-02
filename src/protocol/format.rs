@@ -848,6 +848,8 @@ pub fn redact_sensitive_text(input: &str) -> String {
         "/webhooks/",
         "/hooks/",
     ];
+    let pre = redact_private_key_blocks(input);
+    let input = pre.as_str();
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
@@ -890,7 +892,137 @@ pub fn redact_sensitive_text(input: &str) -> String {
     }
 
     let out = redact_url_userinfo(&out);
-    redact_raw_jwts(&out)
+    let out = redact_raw_jwts(&out);
+    redact_prefixed_tokens(&out)
+}
+
+fn redact_private_key_blocks(input: &str) -> String {
+    if !input.contains("PRIVATE KEY-----") {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find("-----BEGIN ") {
+        let start = cursor + rel;
+        let rest = &input[start..];
+        let Some(hdr_end_rel) = rest.find("-----") else {
+            break;
+        };
+        // Find the closing "-----" of the BEGIN header line.
+        let after_begin = &rest[11..];
+        let Some(close_hdr) = after_begin.find("-----") else {
+            out.push_str(&input[cursor..start + 11]);
+            cursor = start + 11;
+            continue;
+        };
+        let label = &after_begin[..close_hdr];
+        let _ = hdr_end_rel;
+        if !label.ends_with("PRIVATE KEY") || label.contains('\n') || label.len() > 48 {
+            out.push_str(&input[cursor..start + 11]);
+            cursor = start + 11;
+            continue;
+        }
+        out.push_str(&input[cursor..start]);
+        out.push_str("[REDACTED]");
+        let body_start = start + 11 + close_hdr + 5;
+        let end_marker = format!("-----END {label}-----");
+        if let Some(end_rel) = input[body_start..].find(&end_marker) {
+            cursor = body_start + end_rel + end_marker.len();
+        } else {
+            // Truncated private key block: redact to end of input.
+            return out;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn is_token_body_char(b: u8, allow_hyphen: bool) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || (allow_hyphen && b == b'-')
+}
+
+fn is_token_left_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || matches!(bytes[idx - 1], b'_' | b'-'))
+}
+
+fn redact_prefixed_tokens(input: &str) -> String {
+    // Prefix rules: (prefix, min_suffix_len, allow_hyphen, exact_aws_key_id)
+    const RULES: &[(&str, usize, bool, bool)] = &[
+        ("github_pat_", 16, false, false),
+        ("ghp_", 16, false, false),
+        ("gho_", 16, false, false),
+        ("ghu_", 16, false, false),
+        ("ghs_", 16, false, false),
+        ("ghr_", 16, false, false),
+        ("sk-ant-", 12, true, false),
+        ("sk-proj-", 12, true, false),
+        ("sk-svcacct-", 12, true, false),
+        ("sk-live-", 12, true, false),
+        ("sk-test-", 12, true, false),
+        ("sk-", 20, true, false),
+        ("sk_live_", 16, false, false),
+        ("rk_live_", 16, false, false),
+        ("sk_test_", 16, false, false),
+        ("rk_test_", 16, false, false),
+        ("xoxb-", 10, true, false),
+        ("xoxp-", 10, true, false),
+        ("xoxa-", 10, true, false),
+        ("xoxr-", 10, true, false),
+        ("xoxs-", 10, true, false),
+        ("xapp-", 10, true, false),
+        ("AIza", 25, true, false),
+        ("tskey-", 10, true, false),
+        ("hf_", 20, false, false),
+        ("AKIA", 16, false, true),
+        ("ASIA", 16, false, true),
+        ("AIDA", 16, false, true),
+        ("AROA", 16, false, true),
+    ];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched_end = None;
+        if is_token_left_boundary(bytes, i) {
+            for &(prefix, min_suffix, allow_hyphen, exact_aws) in RULES {
+                if bytes[i..].starts_with(prefix.as_bytes()) {
+                    let start = i + prefix.len();
+                    let mut end = start;
+                    if exact_aws {
+                        while end < bytes.len()
+                            && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit())
+                        {
+                            end += 1;
+                        }
+                        let right_ok = end == bytes.len()
+                            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                        if end - start == min_suffix && right_ok {
+                            matched_end = Some(end);
+                            break;
+                        }
+                    } else {
+                        while end < bytes.len() && is_token_body_char(bytes[end], allow_hyphen) {
+                            end += 1;
+                        }
+                        if end - start >= min_suffix {
+                            matched_end = Some(end);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(end) = matched_end {
+            out.push_str("[REDACTED]");
+            i = end;
+        } else {
+            let ch = input[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn redact_url_userinfo(input: &str) -> String {

@@ -1318,7 +1318,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                 el().size(7.0, 7.0).radius(3.5).fill(color)
             };
             let mut pill = row()
-                .key(format!("usage-filter-{prov}"))
+                .key(format!("usage-filter/{prov}"))
                 .role("button")
                 .label(format!("Toggle {}", provider_display_name(prov)))
                 .a11y_selected(!hidden)

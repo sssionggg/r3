@@ -429,7 +429,7 @@ impl OtherServers {
         self.list.iter().find(|o| o.id == id)
     }
 
-    fn get_mut(&mut self, id: &str) -> Option<&mut OtherServer> {
+    pub(super) fn get_mut(&mut self, id: &str) -> Option<&mut OtherServer> {
         self.list_mut().iter_mut().find(|o| o.id == id)
     }
 
@@ -813,6 +813,7 @@ impl AppState {
         server.try_again_at = None;
         server.reach = Reach::Connecting;
         server.live.connection = ConnectionState::Connecting(format!("Connecting to {name}…"));
+        server.live.active_ssh_tunnel = None;
         server.way = Some(way.clone());
         match (way, account, key, multi_targets) {
             (Way::Direct(cfg), ..) => bridge.send(ClientCommand::Connect(cfg)),
@@ -1512,7 +1513,13 @@ impl AppState {
                     .attachments
                     .iter_mut()
                     .chain(self.master_feed.new_work.attachments.iter_mut())
-                    .find(|a| a.local_id == *local_id)
+                    .chain(
+                        self.other_servers
+                            .list_mut()
+                            .iter_mut()
+                            .flat_map(|s| s.live.master.attachments.iter_mut()),
+                    )
+                    .find(|a| a.local_id == *local_id && a.status == ComposerAttachmentStatus::Uploading)
                 {
                     att.status = ComposerAttachmentStatus::Ready(attachment_id.clone());
                 }
@@ -1533,7 +1540,13 @@ impl AppState {
                     .attachments
                     .iter_mut()
                     .chain(self.master_feed.new_work.attachments.iter_mut())
-                    .find(|a| a.local_id == *local_id)
+                    .chain(
+                        self.other_servers
+                            .list_mut()
+                            .iter_mut()
+                            .flat_map(|s| s.live.master.attachments.iter_mut()),
+                    )
+                    .find(|a| a.local_id == *local_id && a.status == ComposerAttachmentStatus::Uploading)
                 {
                     att.status = ComposerAttachmentStatus::Failed(error.clone());
                 }
@@ -1561,6 +1574,7 @@ impl AppState {
         let mut bump_master_feed = false;
         let mut clear_prefetches = false;
         let mut resubscribe_home_master = false;
+        let mut is_back = false;
         let Some(server) = self.other_servers.get_mut(id) else { return };
         // Which thread there may be news of: one of them, or any.
         let news: Option<String> = match event {
@@ -1588,6 +1602,8 @@ impl AppState {
                     cat.machine_kind = Some(mk);
                 }
                 self.remember_server_name(id, &label);
+                self.bind_pooled_server_key(id);
+                self.upload_pending_hub_attachments(id);
                 return;
             }
             ClientEvent::RouteUpgraded {
@@ -1605,6 +1621,21 @@ impl AppState {
                 server.live.active_route_id = Some(route_id);
                 server.live.connected_via_t3_connect = via_t3_connect;
                 server.live.refused_route_ids.clear();
+                // Always reconcile the verified cache/draft scope when the active route changes.
+                if let Some(next_key) = Self::server_scope_key(
+                    &self.persisted,
+                    &server.id,
+                    server.live.connected_via_t3_connect,
+                    server.live.active_ssh_tunnel.as_ref(),
+                    &server.live.connection,
+                ) {
+                    if !server.live.drafts_hydrated {
+                        self.bind_pooled_server_key(id);
+                    } else {
+                        server.live.last_connected_server_key = Some(next_key.clone());
+                        server.live.draft_server_key = Some(next_key);
+                    }
+                }
                 return;
             }
             ClientEvent::RouteStatusUpdated {
@@ -2130,6 +2161,15 @@ impl AppState {
                 {
                     self.finish_master_waiting_prefetch(id, &thread_id);
                     return;
+                }
+                if let Some(scope) = server.live.draft_server_key.as_deref() {
+                    crate::storage::upsert_cached_thread_page(
+                        id,
+                        scope,
+                        &thread_id,
+                        std::sync::Arc::clone(&page),
+                        super::master_feed::now_epoch_ms() as u64,
+                    );
                 }
                 let hub_scan_items = page
                     .items
@@ -2802,6 +2842,7 @@ impl AppState {
                     if is_home_env {
                         resubscribe_home_master = true;
                     }
+                    is_back = true;
                     None
                 }
             }
@@ -3025,6 +3066,10 @@ impl AppState {
                 refresh_queued_change_err = Some((command_id, result.err()));
                 None
             }
+            ClientEvent::BrowserDownloadSaved { to, result, quarantined } => {
+                self.handle_browser_download_saved(to, result, quarantined);
+                return;
+            }
             _ => return,
         };
         if let Some(revoked_url) = revoked_url_to_scrub {
@@ -3149,6 +3194,9 @@ impl AppState {
         }
         if resubscribe_home_master && self.is_master_conversation_shown() {
             self.ensure_master_subscribed();
+        }
+        if is_back {
+            self.upload_pending_hub_attachments(id);
         }
     }
 

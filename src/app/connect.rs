@@ -10,6 +10,7 @@ use crate::client::{
 };
 use crate::protocol::{AuthSessionState, EnvironmentDescriptor, ScriptSettings};
 use crate::storage::{SavedEnvironment, clear_warm_cache, ensure_dpop_key};
+use super::env_catalog::normalize_origin;
 use crate::t3_connect::{
     ClerkAuthStep, DpopKeyPair, PersistedCloudAccount,
 };
@@ -32,7 +33,105 @@ pub(super) fn is_loopback_origin(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// What the connection says while `t3 serve` starts on this computer, before there is an address.
+const STARTING_LOCAL_SERVER: &str = "Starting local t3 serve…";
+
 impl AppState {
+    /// The origin of the address or pairing link in the form, once it is one.
+    fn typed_origin(&self) -> Option<String> {
+        let typed = &self.server_url.text;
+        let url = parse_pairing_url(typed).map_or_else(|| typed.clone(), |(origin, _)| origin);
+        normalize_origin(&crate::client::normalize_base_url(&url).ok()?)
+    }
+
+    /// Puts a token or code nobody typed in the form, for the address that is in it.
+    pub(super) fn fill_in_credential(&mut self, credential: String) {
+        self.credential = TextEdit::new(credential);
+        self.credential_origin = self.typed_origin();
+        self.credential_filled_in = true;
+    }
+
+    pub(super) fn clear_credential(&mut self) {
+        self.credential = TextEdit::new("");
+        self.credential_origin = None;
+        self.credential_filled_in = false;
+    }
+
+    /// Drops a token or code that r3 filled in, after connecting with it failed. What the user
+    /// typed stays, to be corrected.
+    pub(super) fn clear_filled_in_credential(&mut self) {
+        if self.credential_filled_in {
+            self.clear_credential();
+        }
+    }
+
+    /// The user changed the token or code, which is then for the address above it.
+    pub fn credential_edited(&mut self) {
+        self.credential_origin = self.typed_origin();
+        self.credential_filled_in = false;
+    }
+
+    /// The user changed the address. Extract a pasted pairing link immediately so its token is
+    /// bound to the link's origin before any further edit, and drop credentials bound elsewhere.
+    pub fn server_url_edited(&mut self) {
+        if let Some((origin, code)) = parse_pairing_url(&self.server_url.text) {
+            self.server_url = TextEdit::new(origin);
+            self.fill_in_credential(code);
+            self.auth_mode = AuthMode::PairingCode;
+            return;
+        }
+        if let Some(origin) = self.typed_origin()
+            && self.credential_origin.as_ref().is_some_and(|bound| *bound != origin)
+        {
+            self.clear_credential();
+        }
+    }
+
+    /// The user changed the SSH host or port; drop any previously entered SSH token or pairing code.
+    pub fn ssh_target_edited(&mut self) {
+        self.ssh_credential = TextEdit::new("");
+    }
+
+    pub(super) fn is_starting_local_server(&self) -> bool {
+        matches!(&self.connection, ConnectionState::Connecting(s) if s == STARTING_LOCAL_SERVER)
+    }
+
+    /// A token that server `env_id` on this computer gave r3, to use on whatever port it has now.
+    /// Anything on this computer can say it has that ID, so a token for a remote server, or one
+    /// that only ever went over HTTPS, is never one of these.
+    pub(super) fn reusable_loopback_token(&self, env_id: &str) -> Option<String> {
+        if env_id.is_empty() {
+            return None;
+        }
+        let saved = self.persisted.saved_environments.iter().find(|e| {
+            e.id == env_id
+                && !e.bearer_token.is_empty()
+                && !e.paired_over_https
+                && is_loopback_origin(&e.base_url)
+        });
+        if let Some(saved) = saved {
+            return Some(saved.bearer_token.clone());
+        }
+        let routes = self
+            .persisted
+            .environment_catalog
+            .iter()
+            .filter(|c| c.environment_id == env_id)
+            .flat_map(|c| &c.routes);
+        routes
+            .filter(|r| r.ssh_target.is_none())
+            .filter(|r| r.base_url.as_deref().is_some_and(is_loopback_origin))
+            .find_map(|r| match &r.auth {
+                // One borrowed from another route was given for that route.
+                crate::storage::RouteAuth::Bearer {
+                    token,
+                    paired_over_https: false,
+                    shared_from_route_id: None,
+                } if !token.is_empty() => Some(token.clone()),
+                _ => None,
+            })
+    }
+
     /// Unsaved work that will be lost on quit (`leaving_server == false`) or when disconnecting /
     /// switching servers (`leaving_server == true`). Brand-new unsaved scheduled task forms survive
     /// a server switch (only edits to an existing server's tasks are dropped), so they count only
@@ -265,7 +364,7 @@ impl AppState {
                 self.connect_cloud_now(environment_id, label)
             }
             LeaveServer::StartLocal => {
-                self.begin_connecting("Starting local t3 serve…".to_owned());
+                self.begin_connecting(STARTING_LOCAL_SERVER.to_owned());
                 if let Some(hb) = self.host_bridge() {
                     hb.send(ClientCommand::StartManagedLocalServer);
                 }
@@ -415,6 +514,7 @@ impl AppState {
             let bridge = self.spawn_foreground_bridge();
             bridge.send(request.clone().into_command());
             self.pending_additive_bridge = Some(bridge);
+            self.pending_additive_ssh_tunnel = None;
             self.pending_additive_status = Some(status);
             self.pending_additive_request = Some(request);
             return;
@@ -457,7 +557,6 @@ impl AppState {
         self.reset_runtime_requests();
         self.connection = ConnectionState::Disconnected;
         self.connected_via_t3_connect = false;
-        self.last_connected_server_key = None;
     }
 
     /// Says what went wrong where it will be seen: in the Connect dialog while that is open.
@@ -472,7 +571,7 @@ impl AppState {
     /// Closes the Connect dialog. A connection being made goes on without it.
     pub fn close_connect(&mut self) {
         self.credential_visible = false;
-        self.credential = TextEdit::new("");
+        self.clear_credential();
         self.ssh_credential = TextEdit::new("");
         self.ssh_password_input = TextEdit::new("");
         self.connect_error = None;
@@ -583,33 +682,159 @@ impl AppState {
         );
     }
 
-    /// Forgets one saved SSH server, and not another account or port on the same host.
+    /// Requests forgetting a saved SSH server, routing through the unsaved-work confirmation
+    /// dialog when removing it would discard unsaved edits in a pooled session.
+    pub fn request_remove_saved_ssh_target(&mut self, target: crate::ssh::SshTunnelTarget) {
+        let mut candidate_envs: HashSet<String> = self
+            .persisted
+            .saved_ssh_targets
+            .iter()
+            .filter(|t| t.is_target(&target))
+            .filter_map(|t| t.environment_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        for cat in &self.persisted.environment_catalog {
+            if cat
+                .routes
+                .iter()
+                .any(|r| r.ssh_target.as_ref().is_some_and(|s| s.is_target(&target)))
+            {
+                candidate_envs.insert(cat.environment_id.clone());
+            }
+        }
+        for env_id in candidate_envs {
+            let has_other_route = self
+                .persisted
+                .environment_catalog
+                .iter()
+                .find(|c| c.environment_id == env_id)
+                .is_some_and(|c| {
+                    c.is_local
+                        || c.routes
+                            .iter()
+                            .any(|r| !r.ssh_target.as_ref().is_some_and(|s| s.is_target(&target)))
+                })
+                || self.persisted.saved_environments.iter().any(|e| e.id == env_id)
+                || self.persisted.opened_connect_servers.contains_key(&env_id);
+            if !has_other_route {
+                let action = LeaveServer::RemoveEnvironment(env_id);
+                if !self.unsaved_work_items_for_action(&action).is_empty() {
+                    self.request_leave(action, false);
+                    return;
+                }
+            }
+        }
+        self.remove_saved_ssh_target(&target);
+    }
+
+    /// Forgets one saved SSH server, and not another account or port on the same host. A server
+    /// that was only reached through it is forgotten too.
     pub fn remove_saved_ssh_target(&mut self, target: &crate::ssh::SshTunnelTarget) {
-        let removed_envs: Vec<String> = self
+        let same_ssh_target = |a: &crate::ssh::SshTunnelTarget, b: &crate::ssh::SshTunnelTarget| {
+            a.host.eq_ignore_ascii_case(&b.host)
+                && a.user == b.user
+                && a.ssh_port.unwrap_or(22) == b.ssh_port.unwrap_or(22)
+                && a.remote_port == b.remote_port
+        };
+        if matches!(
+            &self.connect_request,
+            Some(ConnectRequest::Ssh { target: in_flight, .. }) if same_ssh_target(in_flight, target)
+        ) {
+            self.cancel_connecting();
+        }
+        if matches!(
+            &self.pending_additive_request,
+            Some(ConnectRequest::Ssh { target: in_flight, .. }) if same_ssh_target(in_flight, target)
+        ) {
+            self.pending_additive_request = None;
+            self.pending_additive_bridge = None;
+            self.pending_additive_status = None;
+        }
+        let mut reached: HashSet<String> = self
             .persisted
             .saved_ssh_targets
             .iter()
             .filter(|t| t.is_target(target))
             .filter_map(|t| t.environment_id.clone())
+            .filter(|id| !id.is_empty())
             .collect();
-        let ssh_suffix = format!(
-            "@ssh:{}:{}:{}",
-            target.destination(),
-            target.ssh_port.unwrap_or(22),
-            target.remote_port
-        );
         self.persisted.saved_ssh_targets.retain(|t| !t.is_target(target));
-        for env_id in &removed_envs {
-            self.persisted.queued_thread_changes.retain(|q| q.environment_id != *env_id);
-            self.master_feed.forget_env(env_id);
-            if self.environment.environment_id != *env_id && self.bridge.is_some() {
-                crate::storage::clear_warm_cache_for_env(env_id);
+        // The catalog has its own copy of the target and its token. While that is there, r3 keeps
+        // connecting to it in the background.
+        for cat in &mut self.persisted.environment_catalog {
+            let before = cat.routes.len();
+            cat.routes.retain(|r| !r.ssh_target.as_ref().is_some_and(|s| s.is_target(target)));
+            if cat.routes.len() != before {
+                reached.insert(cat.environment_id.clone());
             }
         }
-        self.draft_keeper
-            .files
-            .forget_matching(|key| key.ends_with(&ssh_suffix));
+        self.persisted.environment_catalog.retain(|cat| {
+            !cat.routes.is_empty() || cat.is_local || !reached.contains(&cat.environment_id)
+        });
+        for env_id in &reached {
+            let is_still_saved = self
+                .persisted
+                .environment_catalog
+                .iter()
+                .any(|c| c.environment_id == *env_id)
+                || self.persisted.saved_environments.iter().any(|e| e.id == *env_id)
+                || self.persisted.opened_connect_servers.contains_key(env_id);
+            if !is_still_saved {
+                let scopes = self.scopes_of_server(env_id);
+                self.forget_server_data(env_id, &scopes);
+            }
+        }
+        let ssh_scope = super::ssh_scope_key(
+            "",
+            &target.destination(),
+            target.ssh_port,
+            target.remote_port,
+        );
+        self.draft_keeper.files.forget_matching(|key| key.ends_with(&ssh_scope));
         self.save_persisted();
+    }
+
+    /// Every key the drafts of `env_id` may be kept under. Ask before its saved routes are removed.
+    pub(super) fn scopes_of_server(&self, env_id: &str) -> Vec<String> {
+        let mut scopes = Self::saved_scope_keys(&self.persisted, env_id);
+        if let Some(server) = self.other_servers.get(env_id) {
+            scopes.extend(server.live.draft_server_key.clone());
+        }
+        if self.environment.environment_id == env_id {
+            scopes.extend(self.draft_server_key());
+        }
+        scopes
+    }
+
+    /// Lets go of what r3 keeps about a server, now that no way to it is saved. The open one keeps
+    /// what it still shows.
+    pub(super) fn forget_server_data(&mut self, env_id: &str, scopes: &[String]) {
+        self.persisted.opened_connect_servers.remove(env_id);
+        self.persisted.cached_connect_sessions.remove(env_id);
+        self.persisted.queued_thread_changes.retain(|q| q.environment_id != env_id);
+        self.persisted.hidden_servers.retain(|hidden| hidden != env_id);
+        self.persisted.excluded_sidebar_environments.retain(|hidden| hidden != env_id);
+        self.other_servers.list_mut().retain(|o| o.id != env_id);
+        self.master_feed.forget_env(env_id);
+        self.fail_hub_attachments_without_server();
+        self.work_news.forget_env(env_id);
+        if self.persisted.primary_master_env_id.as_deref() == Some(env_id) {
+            self.persisted.primary_master_env_id = None;
+        }
+        if self.environment.environment_id == env_id {
+            return;
+        }
+        let connect = format!("{env_id}@connect:");
+        let ssh = format!("{env_id}@ssh:");
+        self.draft_keeper.files.forget_matching(|key| {
+            key == env_id
+                || key.starts_with(&connect)
+                || key.starts_with(&ssh)
+                || scopes.iter().any(|scope| scope == key)
+        });
+        if self.bridge.is_some() {
+            crate::storage::clear_warm_cache_for_env(env_id);
+        }
     }
 
     pub fn submit_ssh_password_prompt(&mut self) {
@@ -674,21 +899,20 @@ impl AppState {
             return;
         };
         self.suppress_auto_connect = false;
-        // Reuse existing loopback-paired saved token if we already paired with this exact
-        // loopback environmentId. Never downgrade an HTTPS-paired or remote-origin token onto a
-        // discovered local endpoint.
-        if let Some(saved) = self.persisted.saved_environments.iter().find(|e| {
-            e.id == srv.environment_id
-                && !e.bearer_token.is_empty()
-                && !e.paired_over_https
-                && is_loopback_origin(&e.base_url)
-        }) {
-            let saved = SavedEnvironment { base_url: srv.origin, ..saved.clone() };
-            self.connect_saved_environment(saved);
+        // Never downgrade an HTTPS-paired or remote-origin token onto a discovered local endpoint.
+        if let Some(bearer_token) = self.reusable_loopback_token(&srv.environment_id) {
+            self.connect_saved_environment(SavedEnvironment {
+                id: srv.environment_id,
+                label: srv.label,
+                base_url: srv.origin,
+                bearer_token,
+                managed_local: false,
+                paired_over_https: false,
+            });
             return;
         }
         self.server_url = TextEdit::new(srv.origin.clone());
-        self.credential = TextEdit::new("");
+        self.clear_credential();
         self.send_connect_request(
             format!("Attaching to {}…", srv.origin),
             ConnectRequest::LocalServer(srv),
@@ -700,7 +924,7 @@ impl AppState {
             return;
         };
         self.server_url = TextEdit::new(srv.origin);
-        self.credential = TextEdit::new("");
+        self.clear_credential();
         self.auth_mode = AuthMode::PairingCode;
         self.credential.focused = true;
     }
@@ -1126,7 +1350,7 @@ impl AppState {
         // Support pasting a full `t3 pair` URL (`https://env.t3.codes/pair#token=...`) or `t3code://pair?...` link.
         if let Some((origin, code)) = parse_pairing_url(&self.server_url.text) {
             self.server_url = TextEdit::new(origin);
-            self.credential = TextEdit::new(code);
+            self.fill_in_credential(code);
             self.auth_mode = AuthMode::PairingCode;
         }
         let raw_url = match crate::client::normalize_base_url(&self.server_url.text) {
@@ -1136,6 +1360,10 @@ impl AppState {
                 return;
             }
         };
+        self.server_url_edited();
+        if self.credential_origin.is_none() && !self.credential.text.is_empty() {
+            self.credential_origin = self.typed_origin();
+        }
         let saved = self
             .persisted
             .saved_environments
@@ -1162,6 +1390,32 @@ impl AppState {
         self.send_connect_request(cfg.base_url.trim().to_owned(), ConnectRequest::Direct(cfg));
     }
 
+    /// Connects to the local server r3 just started. Its token goes straight into the request and
+    /// never in the form, where it would be sent to whichever URL is typed next.
+    pub(super) fn connect_managed_local_server(
+        &mut self,
+        environment_id: String,
+        base_url: String,
+        bearer_token: String,
+    ) {
+        self.server_url = TextEdit::new(base_url.clone());
+        self.clear_credential();
+        self.auth_mode = AuthMode::BearerToken;
+        let request = ConnectRequest::Direct(ConnectConfig {
+            base_url: base_url.clone(),
+            credential: bearer_token,
+            auth_mode: AuthMode::BearerToken,
+            expected_environment_id: Some(environment_id),
+            require_https: false,
+        });
+        if self.is_starting_local_server() {
+            // Leaving the last server for this one was settled before it was started.
+            self.leave_server(LeaveServer::Connect(base_url, request));
+        } else {
+            self.send_connect_request(base_url, request);
+        }
+    }
+
     /// Repeats the connection that was refused, now accepting the server that answered it and
     /// no other.
     pub fn trust_mismatched_environment(&mut self) {
@@ -1182,7 +1436,7 @@ impl AppState {
             return;
         }
         self.server_url = TextEdit::new(env.base_url.clone());
-        self.credential = TextEdit::new("");
+        self.clear_credential();
         self.auth_mode = AuthMode::BearerToken;
         let cfg = ConnectConfig {
             base_url: env.base_url,
@@ -1195,42 +1449,13 @@ impl AppState {
     }
 
     pub fn remove_saved_environment(&mut self, id: &str) {
-        let removed_urls: Vec<String> = self
-            .persisted
-            .saved_environments
-            .iter()
-            .filter(|e| e.id == id)
-            .map(|e| e.base_url.trim_end_matches('/').to_owned())
-            .collect();
+        let scopes = self.scopes_of_server(id);
         self.persisted.saved_environments.retain(|e| e.id != id);
         self.persisted
             .saved_ssh_targets
             .retain(|s| s.environment_id.as_deref() != Some(id));
-        self.persisted.opened_connect_servers.remove(id);
-        self.persisted.cached_connect_sessions.remove(id);
         self.persisted.environment_catalog.retain(|e| e.environment_id != id);
-        self.persisted.queued_thread_changes.retain(|q| q.environment_id != id);
-        self.persisted.hidden_servers.retain(|hidden| hidden != id);
-        self.persisted.excluded_sidebar_environments.retain(|hidden| hidden != id);
-        self.other_servers.list_mut().retain(|o| o.id != id);
-        self.master_feed.forget_env(id);
-        self.work_news.forget_env(id);
-        if self.persisted.primary_master_env_id.as_deref() == Some(id) {
-            self.persisted.primary_master_env_id = None;
-        }
-        if self.environment.environment_id != id {
-            self.draft_keeper.files.forget_matching(|key| {
-                key == id
-                    || key.starts_with(&format!("{id}@connect:"))
-                    || removed_urls
-                        .iter()
-                        .any(|url| key == format!("{id}@direct:{url}"))
-            });
-            self.master_feed.forget_env(id);
-            if self.bridge.is_some() {
-                crate::storage::clear_warm_cache_for_env(id);
-            }
-        }
+        self.forget_server_data(id, &scopes);
         self.save_persisted();
     }
 

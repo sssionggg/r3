@@ -987,11 +987,10 @@ impl Panels {
             let Some(source) = doc.sources.get(id) else { continue };
             let live = match self.live.remove(id) {
                 Some(live) if live.source == *source => live,
-                old => {
-                    let kept = old.map_or_else(
-                        || store.map(|s| s.read_panel_data(id)).unwrap_or_default(),
-                        |old| old.host.kept.borrow().clone(),
-                    );
+                _ => {
+                    let kept = store
+                        .map(|s| s.read_panel_data_for_source(id, source))
+                        .unwrap_or_default();
                     let waker = self.waker.as_ref();
                     Rc::new(Live::start(id, source, &self.data, kept, &k, waker))
                 }
@@ -1013,12 +1012,8 @@ impl Panels {
             if self.live.get(id).is_some_and(|live| live.source == *source) {
                 continue;
             }
-            let kept = self
-                .live
-                .get(id)
-                .map(|live| live.host.kept.borrow().clone())
-                .unwrap_or_default();
-            let live = Live::start(id, source, &self.data, kept, &k, None);
+            // Candidate replacement code must not inspect a prior implementation's saved data.
+            let live = Live::start(id, source, &self.data, Map::new(), &k, None);
             if let Err(why) = live.render(true) {
                 errors.push(format!("panel \"{id}\" doesn't run: {why}"));
             }
@@ -1094,7 +1089,7 @@ impl Panels {
             if live.host.kept_changed.replace(false)
                 && let Some(store) = store
             {
-                store.write_panel_data(&live.id, &live.host.kept.borrow());
+                store.write_panel_data_for_source(&live.id, &live.source, &live.host.kept.borrow());
             }
         }
         dirty

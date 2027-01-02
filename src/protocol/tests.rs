@@ -513,8 +513,8 @@ fn redact_sensitive_text_covers_headers_query_json_and_raw_jwts_case_insensitive
         "Authorization: DPoP dpop-sig-2 ",
         "https://host/pair?TOKEN=q1&Code=p2 ",
         r#"{"accessToken":"json-secret-3","secret":"s4"} "#,
-        "http://192.168.11.191:55568/api/assets/eyJ2ZXJzaW9uIjoxfQ.assetSig99/report.html ",
-        "http://192.168.11.191:55568/api/attachments/upload/eyJ2ZXJzaW9uIjoxfQ.uploadSig88 ",
+        "http://192.0.2.10:3773/api/assets/eyJ2ZXJzaW9uIjoxfQ.assetSig99/report.html ",
+        "http://192.0.2.10:3773/api/attachments/upload/eyJ2ZXJzaW9uIjoxfQ.uploadSig88 ",
         "eyJhbGciOiJFUzI1NiJ9.payload12345.signature67890"
     );
     let clean = redact_sensitive_text(raw);
@@ -540,6 +540,43 @@ fn redact_sensitive_text_covers_headers_query_json_and_raw_jwts_case_insensitive
     assert!(clean.contains("bearer [REDACTED]"), "{clean}");
     assert!(clean.contains("Basic [REDACTED]"), "{clean}");
     assert!(clean.contains("DPoP [REDACTED]"), "{clean}");
+}
+
+#[test]
+fn redact_sensitive_text_covers_bare_provider_tokens_and_private_key_blocks() {
+    let gh = concat!("gh", "p_0123456789abcdefABCDEF0123456789");
+    let gh_pat = concat!("github_", "pat_11AAABBBCCC222333444555");
+    let ant = concat!("sk-", "ant-api03-abcdefghijklmno12345");
+    let oai = concat!("sk-", "proj-1234567890abcdefABCDEF");
+    let aws = concat!("AK", "IAIOSFODNN7EXAMPLE");
+    let slack = concat!("xox", "b-1234567890-abcdef12345");
+    let goog = concat!("AI", "zaSyA1234567890abcdefGHIJKLMN012345");
+    let ts = concat!("ts", "key-auth-k12345CNTRL-abcdef");
+    let stripe = concat!("sk_", "live_1234567890abcdefABCDEF");
+    let stripe_test = concat!("sk_", "test_99998888777766665555");
+    let pem = concat!(
+        "-----BEGIN ",
+        "EC PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEG\n-----END ",
+        "EC PRIVATE KEY-----"
+    );
+    let raw = format!(
+        "gh={gh} pat={gh_pat} ant={ant} oai={oai} aws={aws} slack={slack} goog={goog} ts={ts} stripe={stripe} st={stripe_test} secret={pem}"
+    );
+    let clean = redact_sensitive_text(&raw);
+    for secret in [
+        "0123456789abcdefABCDEF0123456789",
+        "11AAABBBCCC222333444555",
+        "abcdefghijklmno12345",
+        "1234567890abcdefABCDEF",
+        "99998888777766665555",
+        "IOSFODNN7EXAMPLE",
+        "abcdef12345",
+        "SyA1234567890abcdefGHIJKLMN012345",
+        "k12345CNTRL-abcdef",
+        "MIGHAgEAMBMGByqGSM49AgEG",
+    ] {
+        assert!(!clean.contains(secret), "bare secret leaked: {secret} in {clean}");
+    }
 }
 
 #[test]

@@ -23,8 +23,9 @@ use super::{
 use crate::client::ClientCommand;
 use crate::hub_events::{
     CustomEventAction, CustomEventInput, CustomEventLevel, HUB_EVENTS_FILE, HubCustomEvent,
-    HubInboxWatcher, HubRoute, PersistedHubEvents, SuppressedThreadRun, content_fingerprint,
-    default_inbox_dir, find_hub_event_blocks, mentions_hub_event, source_of, validate_http_url,
+    HubEventProvenance, HubInboxWatcher, HubRoute, PersistedHubEvents, SuppressedThreadRun,
+    content_fingerprint, default_inbox_dir, find_hub_event_blocks, mentions_hub_event, source_of,
+    validate_http_url,
 };
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, PendingBackgroundTaskSummary, ProjectEntry,
@@ -1488,8 +1489,11 @@ impl MasterFeedState {
             st.entries = TrackedVec::from(saved.entries);
         }
         if let Some(path) = app_file_path(HUB_EVENTS_FILE)
-            && let Some(saved) = load_json_from::<PersistedHubEvents>(&path)
+            && let Some(mut saved) = load_json_from::<PersistedHubEvents>(&path)
         {
+            for event in &mut saved.events {
+                event.restore_metadata(now_ms);
+            }
             st.custom_events = TrackedVec::from(saved.events);
             for msg_key in saved.processed_messages {
                 st.mark_message_hub_processed_inner(msg_key);
@@ -7929,6 +7933,7 @@ impl AppState {
         }
     }
 
+    /// Changing the destination leaves staged uploads on their original server until Send.
     pub fn set_master_new_work_env(&mut self, env_id: &str) {
         self.master_feed.new_work.env_menu_open = false;
         self.master_feed.new_work.base_menu_open = false;
@@ -7979,7 +7984,6 @@ impl AppState {
         }
         self.master_feed.new_work.pending_scratch_req = None;
         self.master_feed.new_work.reset_menu_state();
-        self.reupload_master_new_work_attachments_to_env(&target);
         self.ensure_master_new_work_vcs_refs();
         self.ensure_master_new_work_workspace_snapshot(false);
         if self
@@ -7992,110 +7996,82 @@ impl AppState {
         self.master_feed.bump();
     }
 
-    fn reupload_master_new_work_attachments_to_env(&mut self, target_env: &str) {
-        if self.master_feed.new_work.attachments.is_empty() {
-            return;
-        }
-        let target = norm_env_id(target_env);
-        let focused_env = norm_env_id(&self.environment.environment_id);
-        let is_remote = target != focused_env;
-        let socket_live = if is_remote {
-            self.can_operate_in_env(&target) && self.bridge_for_env(&target).is_some()
-        } else {
-            self.connection.is_live() && !self.connection.is_offline_or_reconnecting()
-        };
-        let target_live = if is_remote {
-            socket_live
-        } else {
-            self.connection.is_live()
-        };
-        struct PendingReupload {
-            local_id: String,
-            kind: String,
-            name: String,
-            mime_type: String,
-            bytes: Option<Arc<[u8]>>,
-        }
-        let mut to_delete: Vec<(Option<String>, String)> = Vec::new();
-        let mut to_upload: Vec<PendingReupload> = Vec::new();
-        for att in &self.master_feed.new_work.attachments {
-            let old_env = self.master_feed.attachment_envs.get(&att.local_id).cloned();
-            if old_env.as_deref() == Some(target.as_str()) {
+    /// Only a send action may copy staged files to a different server. A launch needs
+    /// the new server's attachment IDs, so leave the draft intact while uploads finish.
+    fn prepare_master_new_work_attachments(&mut self, target: &str) -> bool {
+        let mut transfers = Vec::new();
+        for (index, att) in self.master_feed.new_work.attachments.iter().enumerate() {
+            let Some(owner) = self.master_feed.attachment_envs.get(&att.local_id) else {
+                self.set_error_banner(super::ATTACHMENT_REATTACH_ON_ENV);
+                return false;
+            };
+            if owner == target {
                 continue;
             }
-            if let ComposerAttachmentStatus::Ready(server_id) = &att.status {
-                to_delete.push((old_env, server_id.clone()));
-            }
-            let bytes = att.raw_bytes.clone().or_else(|| {
-                self.draft_keeper
-                    .files
-                    .read_file(&att.local_id)
-                    .map(Arc::from)
-            });
-            to_upload.push(PendingReupload {
-                local_id: att.local_id.clone(),
+            let Some(bytes) = att.raw_bytes.clone().or_else(|| {
+                self.draft_keeper.files.read_file(&att.local_id).map(Arc::from)
+            }) else {
+                self.set_error_banner(super::ATTACHMENT_REATTACH_ON_ENV);
+                return false;
+            };
+            transfers.push((index, owner.clone(), bytes));
+        }
+        if transfers.is_empty() {
+            return true;
+        }
+        if !self.can_operate_in_env(target)
+            || (target == norm_env_id(&self.environment.environment_id)
+                && (!self.connection.is_live() || self.connection.is_offline_or_reconnecting()))
+            || self.master_new_work_project().is_none()
+        {
+            self.set_error_banner("Choose an available project and server before sending files.");
+            return false;
+        }
+        for (index, owner, bytes) in transfers {
+            let old_local_id = self.master_feed.new_work.attachments[index].local_id.clone();
+            // Rotate `local_id` when retargeting so a late upload completion from the previous
+            // server can never collide with or mark this new destination's upload as Ready.
+            let new_local_id = Uuid::new_v4().to_string();
+            let att = &self.master_feed.new_work.attachments[index];
+            let upload = ClientCommand::UploadAttachment {
+                local_id: new_local_id.clone(),
                 kind: att.kind.clone(),
                 name: att.name.clone(),
                 mime_type: att.mime_type.clone(),
-                bytes,
-            });
-        }
-        for (old_env, server_id) in to_delete {
-            if let Some(env) = old_env {
-                let _ = self.send_to_env(&env, ClientCommand::DeletePendingAttachment(server_id));
-            } else {
-                self.send_live(ClientCommand::DeletePendingAttachment(server_id));
+                bytes: Arc::clone(&bytes),
+            };
+            if !self.send_to_env(target, upload) {
+                self.set_error_banner(format!(
+                    "Couldn’t upload files to {}.",
+                    self.env_label_for(target)
+                ));
+                return false;
             }
-        }
-        for PendingReupload {
-            local_id,
-            kind,
-            name,
-            mime_type,
-            bytes,
-        } in to_upload
-        {
-            self.master_feed
-                .attachment_envs
-                .insert(local_id.clone(), target.clone());
-            if let Some(att) = self
-                .master_feed
-                .new_work
-                .attachments
-                .iter_mut()
-                .find(|a| a.local_id == local_id)
-            {
-                att.status = match &bytes {
-                    Some(b) => {
-                        att.raw_bytes = Some(Arc::clone(b));
-                        if socket_live {
-                            ComposerAttachmentStatus::Uploading
-                        } else if target_live {
-                            ComposerAttachmentStatus::Waiting
-                        } else {
-                            ComposerAttachmentStatus::Ready(local_id.clone())
-                        }
-                    }
-                    None => ComposerAttachmentStatus::Failed(
-                        super::ATTACHMENT_REATTACH_ON_ENV.to_owned(),
-                    ),
-                };
+            if let ComposerAttachmentStatus::Ready(server_id) = &att.status {
+                let _ = self.send_to_env(
+                    &owner,
+                    ClientCommand::DeletePendingAttachment(server_id.clone()),
+                );
             }
-            if socket_live && let Some(bytes) = bytes {
-                let cmd = ClientCommand::UploadAttachment {
-                    local_id: local_id.clone(),
-                    kind,
-                    name,
-                    mime_type,
-                    bytes,
-                };
-                if is_remote {
-                    let _ = self.send_to_env(&target, cmd);
-                } else {
-                    self.send_live(cmd);
-                }
+            self.master_feed.attachment_envs.remove(&old_local_id);
+            self.master_feed.attachment_envs.insert(new_local_id.clone(), target.to_owned());
+            self.keep_attached_file(&new_local_id, Arc::clone(&bytes));
+            if let Some(img) = self.attachment_previews.get(&old_local_id).cloned() {
+                self.cache_attachment_preview(new_local_id.clone(), img);
             }
+            if let Some(raw) = self.attachment_raw_bytes.get(&old_local_id).cloned() {
+                self.cache_attachment_raw_bytes(new_local_id.clone(), raw);
+            }
+            let att = &mut self.master_feed.new_work.attachments[index];
+            att.local_id = new_local_id;
+            att.raw_bytes = Some(bytes);
+            att.status = ComposerAttachmentStatus::Uploading;
         }
+        self.set_notice_banner(format!(
+            "Uploading files to {}. Send again when the upload finishes.",
+            self.env_label_for(target)
+        ));
+        false
     }
 
     pub fn set_master_new_work_project(&mut self, project_id: Option<String>) {
@@ -8822,29 +8798,38 @@ impl AppState {
         self.toggle_thread_interaction_mode(super::MASTER_NEW_WORK_MODEL_TARGET);
     }
 
+    fn new_work_attachment_is_for(&self, local_id: &str, target_env: &str) -> bool {
+        self.master_feed
+            .attachment_envs
+            .get(local_id)
+            .is_none_or(|owner| owner == target_env)
+    }
+
     pub fn has_uploading_master_new_work_attachments(&self) -> bool {
+        let env = self.master_new_work_env_id();
         self.master_feed.new_work.attachments.iter().any(|a| {
-            matches!(
-                a.status,
-                ComposerAttachmentStatus::Uploading | ComposerAttachmentStatus::Waiting
-            )
+            self.new_work_attachment_is_for(&a.local_id, &env)
+                && matches!(
+                    a.status,
+                    ComposerAttachmentStatus::Uploading | ComposerAttachmentStatus::Waiting
+                )
         })
     }
 
     pub fn has_failed_master_new_work_attachments(&self) -> bool {
-        self.master_feed
-            .new_work
-            .attachments
-            .iter()
-            .any(|a| matches!(a.status, ComposerAttachmentStatus::Failed(_)))
+        let env = self.master_new_work_env_id();
+        self.master_feed.new_work.attachments.iter().any(|a| {
+            self.new_work_attachment_is_for(&a.local_id, &env)
+                && matches!(a.status, ComposerAttachmentStatus::Failed(_))
+        })
     }
 
     pub fn has_ready_master_new_work_attachments(&self) -> bool {
-        self.master_feed
-            .new_work
-            .attachments
-            .iter()
-            .any(|a| matches!(a.status, ComposerAttachmentStatus::Ready(_)))
+        let env = self.master_new_work_env_id();
+        self.master_feed.new_work.attachments.iter().any(|a| {
+            matches!(a.status, ComposerAttachmentStatus::Ready(_))
+                || !self.new_work_attachment_is_for(&a.local_id, &env)
+        })
     }
 
     pub fn can_send_master_new_work(&self) -> bool {
@@ -8881,19 +8866,6 @@ impl AppState {
             .as_deref()
             .map(norm_env_id)
             .unwrap_or_else(|| self.home_master_env_id());
-        let mismatched = self.master_feed.new_work.attachments.iter().any(|att| {
-            self.master_feed
-                .attachment_envs
-                .get(&att.local_id)
-                .is_some_and(|owner| owner != &target_env)
-        });
-        if mismatched {
-            self.reupload_master_new_work_attachments_to_env(&target_env);
-            if self.has_uploading_master_new_work_attachments() {
-                self.set_notice_banner("Re-uploading attachments to target environment…");
-                return false;
-            }
-        }
         let prompt = crate::composer_md::to_markdown(&self.master_feed.new_work.input)
             .trim()
             .to_owned();
@@ -8909,6 +8881,9 @@ impl AppState {
                 return false;
             }
             self.master_feed.new_work.input = typed;
+        }
+        if !self.prepare_master_new_work_attachments(&target_env) {
+            return false;
         }
         let ready_attachments: Vec<ChatAttachmentSummary> = self
             .master_feed
@@ -9497,16 +9472,25 @@ impl AppState {
             {
                 continue;
             }
-            let happened_ms = input.happened_ms.unwrap_or(default_now_ms);
-            let env_id = input
-                .env_id
-                .as_deref()
-                .map(norm_env_id)
-                .or_else(|| origin.as_ref().map(|o| norm_env_id(&o.env_id)));
-            let thread_id = input
-                .thread_id
-                .clone()
-                .or_else(|| origin.as_ref().map(|o| o.thread_id.clone()));
+            // Only the scanner can identify a reply's server, thread and message time.
+            let timestamp = input.happened_ms.unwrap_or(default_now_ms);
+            let (provenance, env_id, thread_id, happened_ms) = match &origin {
+                Some(o) => (
+                    HubEventProvenance::Thread,
+                    Some(norm_env_id(&o.env_id)),
+                    Some(o.thread_id.clone()),
+                    timestamp.min(default_now_ms),
+                ),
+                None => (
+                    HubEventProvenance::Local,
+                    input.env_id.as_deref().map(norm_env_id),
+                    input.thread_id.clone(),
+                    timestamp,
+                ),
+            };
+            let same_scope = |ev: &HubCustomEvent| {
+                ev.provenance == provenance && ev.env_id == env_id && ev.key == input.key
+            };
             let source_msg_id = origin.as_ref().and_then(|o| o.message_id.clone());
             let source_run_id = origin.as_ref().and_then(|o| o.run_id.clone());
             let suppress_thread_row = origin
@@ -9516,12 +9500,12 @@ impl AppState {
 
             match input.action {
                 CustomEventAction::Dismiss => {
-                    let Some(ref key) = input.key else {
+                    if input.key.is_none() {
                         continue;
-                    };
+                    }
                     let mut changed = false;
                     for ev in self.master_feed.custom_events.iter_mut() {
-                        if ev.key.as_deref() == Some(key.as_str())
+                        if same_scope(ev)
                             && !ev.dismissed
                             && (origin.is_none() || happened_ms >= ev.happened_ms)
                         {
@@ -9551,7 +9535,7 @@ impl AppState {
                     };
                     let mut matched = false;
                     for ev in self.master_feed.custom_events.iter_mut() {
-                        if ev.key.as_deref() == Some(key.as_str()) {
+                        if same_scope(ev) {
                             if origin.is_some() && happened_ms < ev.happened_ms {
                                 matched = true;
                                 continue;
@@ -9582,6 +9566,7 @@ impl AppState {
                         let fp = content_fingerprint(&input);
                         self.master_feed.custom_events.push(HubCustomEvent {
                             id: format!("custom-{}", Uuid::new_v4()),
+                            provenance,
                             key: Some(key.clone()),
                             source,
                             title,
@@ -9630,22 +9615,21 @@ impl AppState {
                     let fp = content_fingerprint(&input);
                     let is_receipt = input.level == CustomEventLevel::Receipt;
 
-                    if let Some(ref key) = input.key
+                    if input.key.is_some()
                         && let Some(existing) = self
                             .master_feed
                             .custom_events
                             .iter_mut()
                             .rev()
-                            .find(|e| e.key.as_deref() == Some(key.as_str()))
+                            .find(|e| same_scope(e))
                     {
                         let same_scan = existing.fingerprint == Some(fp)
                             && ((source_msg_id.is_some()
                                 && existing.source_msg_id == source_msg_id)
-                                || (existing.env_id == env_id
-                                    && existing.thread_id == thread_id
+                                || (existing.thread_id == thread_id
                                     && ((source_run_id.is_some()
                                         && existing.source_run_id == source_run_id)
-                                        || (happened_ms - existing.happened_ms).abs() <= 60_000)));
+                                        || happened_ms.abs_diff(existing.happened_ms) <= 60_000)));
                         let stale_from_history =
                             origin.is_some() && happened_ms < existing.happened_ms;
                         if same_scan || stale_from_history {
@@ -9685,18 +9669,11 @@ impl AppState {
                         existing.url = input.url.clone().or(existing.url.clone());
                         existing.prompt = input.prompt.clone().or(existing.prompt.clone());
                         existing.level = input.level;
-                        if env_id.is_some() {
-                            existing.env_id = env_id.clone();
-                        }
                         if thread_id.is_some() {
                             existing.thread_id = thread_id.clone();
                         }
-                        if source_msg_id.is_some() {
-                            existing.source_msg_id = source_msg_id.clone();
-                        }
-                        if source_run_id.is_some() {
-                            existing.source_run_id = source_run_id.clone();
-                        }
+                        existing.source_msg_id = source_msg_id;
+                        existing.source_run_id = source_run_id;
                         existing.suppress_thread_row |= suppress_thread_row;
                         existing.happened_ms = happened_ms.max(existing.happened_ms);
                         existing.after_master_msg_id = anchor.clone();
@@ -9734,12 +9711,11 @@ impl AppState {
                     if input.key.is_none()
                         && let Some(ref tid) = thread_id
                         && self.master_feed.custom_events.iter().any(|e| {
-                            e.key.is_none()
+                            same_scope(e)
                                 && e.fingerprint == Some(fp)
                                 && e.thread_id.as_deref() == Some(tid.as_str())
-                                && e.env_id == env_id
                                 && ((source_run_id.is_some() && e.source_run_id == source_run_id)
-                                    || (happened_ms - e.happened_ms).abs() <= 60_000)
+                                    || happened_ms.abs_diff(e.happened_ms) <= 60_000)
                         })
                     {
                         if suppress_thread_row
@@ -9757,6 +9733,7 @@ impl AppState {
 
                     let ev = HubCustomEvent {
                         id: format!("custom-{}", Uuid::new_v4()),
+                        provenance,
                         key: input.key.clone(),
                         source,
                         title,
@@ -9923,9 +9900,7 @@ impl AppState {
                     && let Ok(mut parsed) = block.events
                 {
                     for ev in &mut parsed {
-                        if ev.happened_ms.is_none() {
-                            ev.happened_ms = Some(happened_ms);
-                        }
+                        ev.happened_ms = Some(happened_ms);
                     }
                     events.extend(parsed);
                 }
@@ -10065,9 +10040,7 @@ impl AppState {
                     for block in blocks {
                         if let Ok(mut parsed) = block.events {
                             for ev in &mut parsed {
-                                if ev.happened_ms.is_none() {
-                                    ev.happened_ms = Some(happened_ms);
-                                }
+                                ev.happened_ms = Some(happened_ms);
                             }
                             events.extend(parsed);
                         }
@@ -10479,14 +10452,26 @@ impl AppState {
         }
         self.master_feed.focused_row_key = None;
         self.master_feed.composer_mode = MasterComposerMode::Master;
-        let mut ref_line = format!("Regarding [{}] {}", ev.source, ev.title);
-        if let (Some(repo), Some(pr)) = (ev.repo.as_deref(), ev.pr) {
-            ref_line.push_str(&format!(" ({repo}#{pr})"));
-        }
-        if let Some(ref url) = ev.url {
-            ref_line.push_str(&format!(" {url}"));
-        }
-        ref_line.push_str(": ");
+        let ref_line = if self.may_disclose_hub_event(&ev) {
+            let safe_source = crate::protocol::redact_sensitive_text(&ev.source);
+            let safe_title = crate::protocol::redact_sensitive_text(&ev.title);
+            let mut line = format!("Regarding [{safe_source}] {safe_title}");
+            if let (Some(repo), Some(pr)) = (ev.repo.as_deref(), ev.pr) {
+                let safe_repo = crate::protocol::redact_sensitive_text(repo);
+                line.push_str(&format!(" ({safe_repo}#{pr})"));
+            }
+            if let Some(link) = ev
+                .url
+                .as_deref()
+                .and_then(super::master_thread::minimize_hub_event_url)
+            {
+                line.push_str(&format!(" {link}"));
+            }
+            line.push_str(": ");
+            line
+        } else {
+            "Regarding this Hub event: ".to_owned()
+        };
         if self.master.input.text.trim().is_empty() {
             self.prefill_master_prompt(&ref_line, false, tx);
         } else {

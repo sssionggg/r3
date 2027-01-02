@@ -39,9 +39,72 @@ struct ServerRuntimeRecord {
 
 pub struct ManagedLocalServer {
     pub base_url: String,
+    pub port: u16,
+    pub environment_id: String,
+    pub label: String,
     pub bearer_token: String,
     pub base_dir: PathBuf,
     child: Child,
+}
+
+/// Reads what the server of `base_dir` wrote about itself when it started listening.
+fn read_runtime_record(base_dir: &Path) -> Option<ServerRuntimeRecord> {
+    let raw = std::fs::read_to_string(base_dir.join("userdata").join("server-runtime.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Whether `pid` is `ancestor`, or was started by it: some installs of `t3` are a script that runs
+/// the real one.
+fn is_process_of(pid: u32, ancestor: u32) -> bool {
+    let mut current = pid;
+    for _ in 0..4 {
+        if current == ancestor {
+            return true;
+        }
+        if current <= 1 || !cfg!(unix) {
+            return false;
+        }
+        let parent = Command::new("ps")
+            .args(["-o", "ppid=", "-p", &current.to_string()])
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok());
+        let Some(parent) = parent else { return false };
+        current = parent;
+    }
+    false
+}
+
+/// Whether the server answering on `port` is the `t3 serve` that r3 started as `child_pid`.
+///
+/// The port was free when it was picked, but any program, of any user of this computer, can take it
+/// before `t3 serve` does, answer the same request, and be sent the token that r3 issues next. So
+/// an answer isn't enough:
+/// - it has to be a T3 Code descriptor that names an environment, within a size limit, and
+/// - `userdata/server-runtime.json` in the data folder has to name this port and a process that is
+///   `child_pid` or one it started. `t3 serve` writes it once it listens, with its own process ID,
+///   and only this user can write in that folder.
+fn verify_our_server(
+    agent: &ureq::Agent,
+    data_dir: &Path,
+    port: u16,
+    child_pid: u32,
+) -> Option<EnvironmentDescriptor> {
+    let url = format!("http://127.0.0.1:{port}/.well-known/t3/environment");
+    let resp = agent.get(&url).call().ok()?;
+    let desc = read_json_bounded::<EnvironmentDescriptor>(resp, MAX_DESCRIPTOR_JSON_BYTES).ok()?;
+    if desc.environment_id.trim().is_empty() {
+        return None;
+    }
+    let ours = read_runtime_record(data_dir)
+        .is_some_and(|record| record.port == port && is_process_of(record.pid, child_pid));
+    ours.then_some(desc)
+}
+
+#[cfg(test)]
+fn is_our_server(agent: &ureq::Agent, data_dir: &Path, port: u16, child_pid: u32) -> bool {
+    verify_our_server(agent, data_dir, port, child_pid).is_some()
 }
 
 impl ManagedLocalServer {
@@ -84,35 +147,79 @@ impl ManagedLocalServer {
             .timeout_connect(Duration::from_millis(500))
             .timeout_read(Duration::from_secs(1))
             .build();
-        let ready_url = format!("{base_url}/.well-known/t3/environment");
         let deadline = Instant::now() + Duration::from_secs(15);
 
-        let mut ready = false;
+        let mut verified: Option<EnvironmentDescriptor> = None;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(format!("Local `t3 serve` exited early with {status}."));
             }
-            if agent.get(&ready_url).call().is_ok() {
-                ready = true;
+            if let Some(desc) = verify_our_server(&agent, &data_dir, port, child.id()) {
+                verified = Some(desc);
                 break;
             }
             thread::sleep(Duration::from_millis(120));
         }
 
-        if !ready {
+        let Some(desc) = verified else {
             kill_and_wait(&mut child);
             return Err("Timed out waiting for local `t3 serve` to become ready.".to_owned());
-        }
+        };
 
         let bearer_token = issue_local_session_token(&t3_bin, &data_dir)
             .inspect_err(|_| kill_and_wait(&mut child))?;
 
+        // Revalidate child liveness and ownership right after token issuance so a replacement
+        // listener cannot take over the port in between.
+        let still_alive = matches!(child.try_wait(), Ok(None));
+        let rechecked = still_alive
+            && verify_our_server(&agent, &data_dir, port, child.id())
+                .is_some_and(|d| d.environment_id == desc.environment_id);
+        if !rechecked {
+            kill_and_wait(&mut child);
+            return Err("Managed local `t3 serve` exited or changed identity during startup.".to_owned());
+        }
+
         Ok(Self {
             base_url,
+            port,
+            environment_id: desc.environment_id,
+            label: desc.label,
             bearer_token,
             base_dir: data_dir,
             child,
         })
+    }
+
+    /// Revalidates that our spawned child is still running, still owns `self.port`, and still
+    /// answers with the verified `environment_id` before handing out `self.bearer_token` again.
+    pub fn verify_alive(&mut self) -> Result<(String, String), String> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!("Managed local `t3 serve` exited with {status}."));
+            }
+            Err(err) => {
+                return Err(format!("Could not verify managed local `t3 serve`: {err}"));
+            }
+            Ok(None) => {}
+        }
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_millis(500))
+            .timeout_read(Duration::from_secs(1))
+            .build();
+        let Some(desc) = verify_our_server(&agent, &self.base_dir, self.port, self.child.id())
+        else {
+            return Err("Managed local `t3 serve` is no longer answering on its port.".to_owned());
+        };
+        if desc.environment_id != self.environment_id {
+            return Err(
+                "Managed local `t3 serve` identity changed unexpectedly; refusing to reuse token."
+                    .to_owned(),
+            );
+        }
+        self.label = desc.label.clone();
+        Ok((desc.environment_id, desc.label))
     }
 
     pub fn stop(&mut self) {
@@ -264,11 +371,7 @@ pub fn discover_local_servers_in(base_dirs: &[PathBuf]) -> Vec<DiscoveredLocalSe
         if !seen_dirs.insert(base_dir.clone()) {
             continue;
         }
-        let runtime_path = base_dir.join("userdata").join("server-runtime.json");
-        let Ok(raw) = std::fs::read_to_string(&runtime_path) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_str::<ServerRuntimeRecord>(&raw) else {
+        let Some(record) = read_runtime_record(base_dir) else {
             continue;
         };
         if !is_recorded_pid_alive(record.pid) {
@@ -413,6 +516,76 @@ mod tests {
         assert_eq!(discovered[0].label, "Host Mac Studio");
         assert_eq!(discovered[0].origin, format!("http://127.0.0.1:{port}"));
         assert_eq!(discovered[0].base_dir, valid_home);
+    }
+
+    #[test]
+    fn only_the_server_r3_started_gets_a_token() {
+        let answers = [
+            r#"{"environmentId":"env-1","label":"Mac"}"#, // ours
+            r#"{"environmentId":"env-1","label":"Mac"}"#, // another process
+            r#"{"environmentId":"env-1","label":"Mac"}"#, // another port in the record
+            r#"{"environmentId":"env-1","label":"Mac"}"#, // no record
+            r#"{"environmentId":" ","label":"Mac"}"#,
+            "<html>hello</html>",
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for body in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 1024]);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let root = std::env::temp_dir().join(format!("r3-managed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("userdata")).unwrap();
+        let record = root.join("userdata/server-runtime.json");
+        let write = |pid: u32, port: u16| {
+            std::fs::write(&record, format!(r#"{{"version":1,"pid":{pid},"port":{port}}}"#)).unwrap();
+        };
+        let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(5)).build();
+        let pid = std::process::id();
+        let ours = || is_our_server(&agent, &root, port, pid);
+
+        write(pid, port);
+        assert!(ours());
+        write(1, port);
+        assert!(!ours(), "the record is of a server r3 didn't start");
+        write(pid, port.wrapping_add(1));
+        assert!(!ours(), "ours listens elsewhere, so something else has this port");
+        std::fs::remove_file(&record).unwrap();
+        assert!(!ours(), "an answer alone proves nothing");
+        write(pid, port);
+        assert!(!ours(), "the descriptor names no environment");
+        assert!(!ours(), "not a descriptor");
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_behind_a_launcher_script_is_still_ours() {
+        use std::io::BufRead;
+
+        let mut launcher = Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(launcher.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let server: u32 = line.trim().parse().unwrap();
+        let is_child = is_process_of(server, launcher.id());
+        let is_parent = is_process_of(launcher.id(), server);
+        let _ = Command::new("/bin/kill").arg(server.to_string()).status();
+        kill_and_wait(&mut launcher);
+        assert!(is_child);
+        assert!(!is_parent);
     }
 
     #[test]

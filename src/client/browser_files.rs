@@ -150,10 +150,11 @@ fn form(paths: &[PathBuf], boundary: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Marks a downloaded file with macOS `com.apple.quarantine` so Gatekeeper checks it on first open
-/// even when `r3` is run outside an app bundle. Filesystems that report extended attributes as
-/// unsupported log a warning; unexpected failures abort before the file is published at its final path.
+/// even when `r3` is run outside an app bundle. Unexpected failures abort before the file is published
+/// at its final path. `false` when the disk can't keep the mark, as some network and USB ones can't:
+/// the file is fine there, but the user has to hear that macOS won't check it.
 #[cfg(target_os = "macos")]
-fn mark_quarantined(path: &Path) -> io::Result<()> {
+fn mark_quarantined(path: &Path) -> io::Result<bool> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -163,13 +164,12 @@ fn mark_quarantined(path: &Path) -> io::Result<()> {
         .arg(path)
         .output()?;
     if done.status.success() {
-        return Ok(());
+        return Ok(true);
     }
     let stderr = String::from_utf8_lossy(&done.stderr).trim().to_owned();
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("operation not supported") || lower.contains("not supported") {
+    if is_xattr_unsupported(&stderr, path) {
         eprintln!("[r3] filesystem does not support quarantine xattr: {stderr}");
-        return Ok(());
+        return Ok(false);
     }
     Err(io::Error::other(if stderr.is_empty() {
         format!("could not apply macOS quarantine attribute ({})", done.status)
@@ -178,9 +178,20 @@ fn mark_quarantined(path: &Path) -> io::Result<()> {
     }))
 }
 
+/// Whether `xattr` failed because the disk has no extended attributes. It names the file too, whose
+/// path can say anything.
+#[cfg(target_os = "macos")]
+fn is_xattr_unsupported(stderr: &str, path: &Path) -> bool {
+    stderr
+        .replace(path.to_string_lossy().as_ref(), "")
+        .to_ascii_lowercase()
+        .contains("not supported")
+}
+
+/// Other systems have no such mark to miss.
 #[cfg(not(target_os = "macos"))]
-fn mark_quarantined(_path: &Path) -> io::Result<()> {
-    Ok(())
+fn mark_quarantined(_path: &Path) -> io::Result<bool> {
+    Ok(true)
 }
 
 /// Gives a page the files it asked for. With none, its question is taken back.
@@ -205,13 +216,14 @@ pub(super) fn give(
     Ok(())
 }
 
-/// Saves what a page downloaded. The file only gets its name once it is whole.
+/// Saves what a page downloaded, and says whether it is marked as a download for the system to
+/// check. The file only gets its name once it is whole.
 pub(super) fn save(
     login: &Login,
     (thread_id, tab_id): (&str, &str),
     download: &str,
     to: &Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let query = [("threadId", thread_id), ("tabId", tab_id), ("id", download)];
     let url = login.media_url("download", &query).map_err(why)?;
     let answer = build_http_agent(8, 60)
@@ -250,10 +262,10 @@ pub(super) fn save(
         file.flush()?;
         drop(file);
         // Before it gets its name: under that name, nobody can open it without the mark.
-        mark_quarantined(&part)?;
+        let is_quarantined = mark_quarantined(&part)?;
         fs::rename(&part, to)?;
         created_part = false;
-        Ok(())
+        Ok(is_quarantined)
     })();
     written.map_err(|e| {
         if created_part {
@@ -294,7 +306,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let (part, to) = (dir.join("-w.part"), dir.join("-d.txt"));
         fs::write(&part, "hello").unwrap();
-        mark_quarantined(&part).unwrap();
+        assert!(mark_quarantined(&part).unwrap());
         fs::rename(&part, &to).unwrap();
         let read = std::process::Command::new("/usr/bin/xattr")
             .args(["-p", "com.apple.quarantine", "--"])
@@ -306,5 +318,19 @@ mod tests {
         // Unexpected quarantine failures must surface as errors instead of publishing unmarked files.
         assert!(mark_quarantined(&dir.join("gone")).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_disk_without_attributes_lets_a_file_go_unmarked() {
+        let path = Path::new("/Volumes/USB/file not supported.txt");
+        assert!(is_xattr_unsupported(
+            "xattr: [Errno 45] Operation not supported: '/Volumes/USB/file not supported.txt'",
+            path
+        ));
+        assert!(!is_xattr_unsupported(
+            "xattr: [Errno 13] Permission denied: '/Volumes/USB/file not supported.txt'",
+            path
+        ));
     }
 }

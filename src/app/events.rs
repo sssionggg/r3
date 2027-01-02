@@ -632,11 +632,10 @@ impl AppState {
                 } else {
                     label
                 };
-                if !self.connection.is_live() {
-                    self.server_url = TextEdit::new(base_url);
-                    self.credential = TextEdit::new(bearer_token);
-                    self.auth_mode = crate::client::AuthMode::BearerToken;
-                    self.connect_to_server();
+                let is_elsewhere = self.connection.is_live()
+                    || (self.is_connecting() && !self.is_starting_local_server());
+                if !is_elsewhere {
+                    self.connect_managed_local_server(environment_id, base_url, bearer_token);
                 } else {
                     // Register the real descriptor identity and connect the newly started local
                     // server simultaneously alongside connected remote environments!
@@ -714,17 +713,12 @@ impl AppState {
                         if explicitly_disabled {
                             continue;
                         }
-                        if let Some(saved) = self.persisted.saved_environments.iter().find(|e| {
-                            e.id == srv.environment_id
-                                && !e.bearer_token.is_empty()
-                                && !e.paired_over_https
-                                && super::connect::is_loopback_origin(&e.base_url)
-                        }) {
+                        if let Some(token) = self.reusable_loopback_token(&srv.environment_id) {
                             let managed =
                                 self.local_server_url.as_deref() == Some(srv.origin.as_str());
                             let route = super::env_catalog::make_direct_route(
                                 &srv.origin,
-                                saved.bearer_token.clone(),
+                                token,
                                 false,
                                 managed,
                             );
@@ -760,20 +754,18 @@ impl AppState {
                         if explicitly_disabled {
                             return None;
                         }
-                        self.persisted
-                            .saved_environments
-                            .iter()
-                            .find(|e| {
-                                e.id == srv.environment_id
-                                    && !e.bearer_token.is_empty()
-                                    && !e.paired_over_https
-                                    && super::connect::is_loopback_origin(&e.base_url)
-                            })
-                            .map(|saved| (srv.origin.clone(), saved.clone()))
+                        let bearer_token = self.reusable_loopback_token(&srv.environment_id)?;
+                        Some(SavedEnvironment {
+                            id: srv.environment_id.clone(),
+                            label: srv.label.clone(),
+                            base_url: srv.origin.clone(),
+                            bearer_token,
+                            managed_local: false,
+                            paired_over_https: false,
+                        })
                     });
-                    if let Some((live_origin, mut saved)) = matched {
-                        saved.base_url = live_origin;
-                        self.connect_saved_environment(saved);
+                    if let Some(server) = matched {
+                        self.connect_saved_environment(server);
                     }
                 }
             }
@@ -818,7 +810,12 @@ impl AppState {
                 let prev_server_key = self
                     .last_connected_server_key
                     .clone()
-                    .or_else(|| self.draft_server_key());
+                    .or_else(|| self.draft_keeper.server.clone())
+                    .or_else(|| {
+                        matches!(self.connection, ConnectionState::Connected { .. })
+                            .then(|| self.draft_server_key())
+                            .flatten()
+                    });
                 self.connection = ConnectionState::Connected {
                     base_url: base_url.clone(),
                     ws_live,
@@ -831,7 +828,7 @@ impl AppState {
                 self.connect_request = None;
                 self.connect_error = None;
                 // What was typed to get in has done its job, and belongs to no other server.
-                self.credential = TextEdit::new("");
+                self.clear_credential();
                 self.ssh_credential = TextEdit::new("");
                 self.credential_visible = false;
                 self.reset_scratch();
@@ -863,35 +860,39 @@ impl AppState {
                 self.reset_server_session_state(same_environment);
                 if let Some(mut parked) = parked
                     && !same_environment
-                    && (parked.live.draft_server_key.is_none()
-                        || parked.live.draft_server_key == next_server_key)
                 {
-                    let live = std::mem::take(&mut *parked.live);
-                    self.unsaved_files = live.unsaved_files;
-                    self.git_drafts = live.git_drafts;
-                    self.last_open_files = live.last_open_files;
-                    self.composer_drafts = live.composer_drafts;
-                    if !live.composer_content.is_empty() {
-                        self.set_composer(live.composer_content);
-                    }
-                    self.composer_stashes = live.composer_stashes;
-                    self.composer_aside = live.composer_aside;
-                    self.returned_messages = live.returned_messages;
-                    self.side_chat_composers = live.side_chat_composers;
-                    self.popout_composers = live.popout_composers;
-                    self.pr_reply = live.pr_reply;
-                    self.pr_reply_drafts = live.pr_reply_drafts;
-                    self.pr_reviews = live.pr_reviews;
-                    self.task_drafts = live.task_drafts;
-                    self.workflow_replies = live.workflow_replies;
-                    self.draft_threads = live.draft_threads;
-                    self.draft_thread_worktree = live.draft_thread_worktree;
-                    self.draft_thread_base_ref = live.draft_thread_base_ref;
-                    self.draft_thread_pr_links = live.draft_thread_pr_links;
-                    self.forked_worktree_pending = live.forked_worktree_pending;
-                    self.right_panel_by_thread = live.right_panel_by_thread;
-                    if self.selected_thread.is_none() {
-                        self.selected_thread = live.selected_thread;
+                    // Only the ID matches so far. What was typed for another origin stays with it.
+                    let is_same_origin = parked.live.draft_server_key.is_some()
+                        && parked.live.draft_server_key == next_server_key;
+                    self.put_pooled_drafts_away(&mut parked);
+                    if is_same_origin {
+                        let live = std::mem::take(&mut *parked.live);
+                        self.unsaved_files = live.unsaved_files;
+                        self.git_drafts = live.git_drafts;
+                        self.last_open_files = live.last_open_files;
+                        self.composer_drafts = live.composer_drafts;
+                        if !live.composer_content.is_empty() {
+                            self.set_composer(live.composer_content);
+                        }
+                        self.composer_stashes = live.composer_stashes;
+                        self.composer_aside = live.composer_aside;
+                        self.returned_messages = live.returned_messages;
+                        self.side_chat_composers = live.side_chat_composers;
+                        self.popout_composers = live.popout_composers;
+                        self.pr_reply = live.pr_reply;
+                        self.pr_reply_drafts = live.pr_reply_drafts;
+                        self.pr_reviews = live.pr_reviews;
+                        self.task_drafts = live.task_drafts;
+                        self.workflow_replies = live.workflow_replies;
+                        self.draft_threads = live.draft_threads;
+                        self.draft_thread_worktree = live.draft_thread_worktree;
+                        self.draft_thread_base_ref = live.draft_thread_base_ref;
+                        self.draft_thread_pr_links = live.draft_thread_pr_links;
+                        self.forked_worktree_pending = live.forked_worktree_pending;
+                        self.right_panel_by_thread = live.right_panel_by_thread;
+                        if self.selected_thread.is_none() {
+                            self.selected_thread = live.selected_thread;
+                        }
                     }
                 }
                 self.restore_drafts();
@@ -1073,6 +1074,7 @@ impl AppState {
                 self.reset_recaps();
                 self.recent_activity = Default::default();
                 self.master_feed.clear_all();
+                self.fail_hub_attachments_without_server();
                 self.clear_cloud_auth_state();
                 if self.bridge.is_some() {
                     clear_warm_cache();
@@ -1226,10 +1228,11 @@ impl AppState {
                 self.scrub_revoked_catalog_tokens(&revoked_env_id, revoked_url.as_deref());
                 self.save_persisted();
                 self.master_feed.clear_all();
+                self.fail_hub_attachments_without_server();
                 if self.bridge.is_some() {
                     clear_warm_cache();
                 }
-                self.credential = TextEdit::new("");
+                self.clear_credential();
                 self.ssh_credential = TextEdit::new("");
                 self.auth_session = AuthSessionState::default();
                 self.connection = ConnectionState::Disconnected;
@@ -1254,6 +1257,7 @@ impl AppState {
                 self.connection = ConnectionState::Disconnected;
                 self.active_modal = ActiveModal::Connect;
                 self.connect_error = None;
+                self.clear_filled_in_credential();
                 self.pending_identity_mismatch = Some(IdentityMismatchPrompt {
                     base_url,
                     expected_id,
@@ -1754,6 +1758,15 @@ impl AppState {
                 {
                     self.finish_master_waiting_prefetch(&finished_env, &thread_id);
                     return;
+                }
+                if let Some(scope) = self.draft_server_key() {
+                    crate::storage::upsert_cached_thread_page(
+                        &finished_env,
+                        &scope,
+                        &thread_id,
+                        Arc::clone(&page),
+                        super::master_feed::now_epoch_ms() as u64,
+                    );
                 }
                 let hub_scan_items = page
                     .items
@@ -3462,6 +3475,15 @@ impl AppState {
                 local_id,
                 attachment_id,
             } => {
+                let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
+                if self
+                    .master_feed
+                    .attachment_envs
+                    .get(&local_id)
+                    .is_some_and(|owner| owner != &focused_env)
+                {
+                    return;
+                }
                 let Some(att) = self.draft_attachment_mut(&local_id)
                     .filter(|a| a.status == ComposerAttachmentStatus::Uploading)
                 else {
@@ -3483,6 +3505,15 @@ impl AppState {
                 }
             }
             ClientEvent::AttachmentUploadFailed { local_id, error } => {
+                let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
+                if self
+                    .master_feed
+                    .attachment_envs
+                    .get(&local_id)
+                    .is_some_and(|owner| owner != &focused_env)
+                {
+                    return;
+                }
                 if let Some(att) = self.draft_attachment_mut(&local_id)
                     && att.status == ComposerAttachmentStatus::Uploading
                 {
@@ -4171,6 +4202,7 @@ impl AppState {
                     self.connect_request.take().is_some() || self.is_connecting();
                 if was_connecting {
                     self.connection = ConnectionState::Disconnected;
+                    self.clear_filled_in_credential();
                     self.clear_in_flight_refresh_spins();
                     self.active_modal = ActiveModal::Connect;
                 }
@@ -4187,10 +4219,9 @@ impl AppState {
             }
             ClientEvent::BrowserPage { watch, news } => self.browser_page_says(watch, news),
             ClientEvent::LocalSites(sites) => self.local_sites_found(sites),
-            ClientEvent::BrowserDownloadSaved { to, result } => match result {
-                Ok(()) => self.set_notice_banner(format!("Saved {}", to.display())),
-                Err(why) => self.set_error_banner(why),
-            },
+            ClientEvent::BrowserDownloadSaved { to, result, quarantined } => {
+                self.handle_browser_download_saved(to, result, quarantined);
+            }
             ClientEvent::Disconnected => {
                 let cur_env = self.environment.environment_id.clone();
                 self.host_resources.mark_disconnected();
@@ -5565,4 +5596,24 @@ pub(super) fn is_stale_pr_update(
         return incoming_ts < shown_ts;
     }
     false
+}
+
+impl AppState {
+    pub(super) fn handle_browser_download_saved(
+        &mut self,
+        to: std::path::PathBuf,
+        result: Result<(), String>,
+        quarantined: bool,
+    ) {
+        match result {
+            Ok(()) if quarantined => self.set_notice_banner(format!("Saved {}", to.display())),
+            // Not a notice, which goes away by itself before the file is opened.
+            Ok(()) => self.set_error_banner(format!(
+                "Saved {} without macOS quarantine, which this disk doesn’t support. Gatekeeper \
+                 won’t check the file, so open it only if you trust the site it came from.",
+                to.display()
+            )),
+            Err(why) => self.set_error_banner(why),
+        }
+    }
 }

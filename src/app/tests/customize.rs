@@ -1401,3 +1401,54 @@ fn hub_ui_preview_bar_toggles_before_after_inspect_and_undo_and_stays_protected(
     assert!(rt.state.custom.history.is_empty());
     assert!(!shows(&rt, "ui-preview-bar"));
 }
+
+#[test]
+fn floating_panels_are_size_capped_and_hidden_over_protected_requests() {
+    // Spec rejects oversized floating panels that could blanket the viewport.
+    let mut oversized = crate::custom::spec::Change::parse(
+        r#"{"name":"huge","panels":{"big":{"place":"float-top-right","width":1300,"height":800}}}"#,
+    )
+    .unwrap();
+    oversized.sources.insert("big".to_owned(), PROBE.to_owned());
+    let (mut state, _sent) = live();
+    assert!(
+        !state.apply_ui_change(A, "huge#0", &oversized),
+        "oversized floating panel must be rejected"
+    );
+
+    // Valid floating panel shows on an idle thread (A), then disappears when switching to thread B
+    // which has protected inline approval/question/secret cards (`request/w-app`).
+    let mut valid = crate::custom::spec::Change::parse(
+        r#"{"name":"ok","panels":{"badge":{"place":"float-top-right","width":320,"height":180}}}"#,
+    )
+    .unwrap();
+    valid.sources.insert("badge".to_owned(), PROBE.to_owned());
+    let mut rt = runtime(state);
+    assert!(rt.state.apply_ui_change(A, "ok#0", &valid));
+    settle(&mut rt);
+    assert!(shows(&rt, "panel/badge"), "floating panel renders on idle thread");
+
+    // A rule targeting the floating panel cannot expand it past the floating size cap.
+    apply(
+        &mut rt,
+        r#"{"rules":{"grow":{"match":"panel/badge","set":{"w":1200,"h":800,"maxW":1200,"maxH":800}}}}"#,
+    );
+    let [_, _, fw, fh] = info(&rt, "panel/badge").rect;
+    assert!(fw <= 480.5 && fh <= 560.5, "floating panel must stay capped: {fw}x{fh}");
+
+    rt.state.select_thread(B.to_owned());
+    settle(&mut rt);
+    assert!(shows(&rt, "request/w-app"), "inline approval card is visible");
+    assert!(
+        !shows(&rt, "panel/badge"),
+        "floating panel must hide while a protected inline request is visible"
+    );
+
+    // Scheduled-task row controls are protected from customization rules.
+    for key in ["sched-run/*", "sched-edit/*", "sched-delete/*", "sched-enabled/*"] {
+        assert!(
+            crate::custom::protect::why_protected(key).is_some(),
+            "{key} must be protected"
+        );
+    }
+}

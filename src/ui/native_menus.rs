@@ -952,7 +952,6 @@ pub fn open_master_custom_event_context_menu(
             .unwrap_or_else(|| s.home_master_env_id());
         s.thread_in_env(&env, tid).map(|_| (env, tid.to_owned()))
     });
-    let has_url = ev.url.is_some();
 
     s.clear_active_tooltip();
     s.close_group_menu();
@@ -983,8 +982,9 @@ pub fn open_master_custom_event_context_menu(
         .item(PopupItem::new("inspect", "Inspect").symbol("doc.text"))
         .item(PopupItem::new("work", "Start a thread").symbol("plus.bubble"))
         .item(PopupItem::new("ask-hub", "Ask Hub").symbol("sparkles"));
-    if has_url {
-        menu = menu.item(PopupItem::new("open-url", "Open link").symbol("arrow.up.right"));
+    if let Some(url) = ev.url.as_deref() {
+        let label = crate::ui::master_home::custom_link_action_label(url);
+        menu = menu.item(PopupItem::new("open-url", label).symbol("arrow.up.right"));
     }
     if live_thread.is_some() {
         menu = menu.item(PopupItem::new("open-thread", "Open its thread").symbol("arrow.right.circle"));

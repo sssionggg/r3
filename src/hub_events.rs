@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::protocol::{is_unsafe_display_char, truncate_title_seed};
 use crate::storage::{app_file_path, load_json_from, write_private_atomic};
 use crate::ui::timeline::{MarkdownSegment, split_markdown_fences};
 
@@ -173,10 +174,22 @@ pub struct CustomEventInput {
     pub happened_ms: Option<i64>,
 }
 
+/// Assigned by the ingestion path, never by the JSON payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubEventProvenance {
+    #[default]
+    Unverified,
+    Local,
+    Thread,
+}
+
 /// Persisted custom Hub event stored in `hub-events.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubCustomEvent {
     pub id: String,
+    #[serde(default)]
+    pub provenance: HubEventProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default)]
@@ -224,6 +237,22 @@ pub struct HubCustomEvent {
 }
 
 impl HubCustomEvent {
+    pub fn restore_metadata(&mut self, now_ms: i64) {
+        // Old replies always had both IDs, but could forge either and previews sometimes
+        // lacked source IDs. Keep those records visible without trusting their claimed scope.
+        if self.provenance == HubEventProvenance::Unverified
+            && (self.env_id.is_none() || self.thread_id.is_none())
+            && self.source_msg_id.is_none()
+            && self.source_run_id.is_none()
+            && !self.suppress_thread_row
+        {
+            self.provenance = HubEventProvenance::Local;
+        }
+        if self.provenance != HubEventProvenance::Local {
+            self.happened_ms = self.happened_ms.min(now_ms);
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         !self.dismissed
     }
@@ -309,46 +338,18 @@ pub fn find_hub_event_blocks(text: &str) -> Vec<FoundHubEventBlock> {
 }
 
 fn clean_single_line(raw: &str, max_chars: usize) -> Option<String> {
-    let mut out = String::new();
-    let mut last_space = true;
-    for ch in raw.chars() {
-        if ch.is_control() {
-            if matches!(ch, '\r' | '\n' | '\t') && !last_space {
-                out.push(' ');
-                last_space = true;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !last_space {
-                out.push(' ');
-                last_space = true;
-            }
-        } else {
-            out.push(ch);
-            last_space = false;
-        }
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.chars().count() <= max_chars {
-        return Some(trimmed.to_owned());
-    }
-    let mut clipped: String = trimmed.chars().take(max_chars).collect();
-    if let Some(sp) = clipped.rfind(' ')
-        && sp > max_chars / 2
-    {
-        clipped.truncate(sp);
-    }
-    Some(format!("{}…", clipped.trim_end()))
+    let visible: String = raw
+        .chars()
+        .filter(|&ch| ch.is_whitespace() || !is_unsafe_display_char(ch))
+        .collect();
+    let line = truncate_title_seed(&visible, max_chars);
+    (!line.is_empty()).then_some(line)
 }
 
 fn clean_multiline(raw: &str, max_chars: usize) -> Option<String> {
     let mut out = String::new();
     for ch in raw.chars() {
-        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+        if is_unsafe_display_char(ch) {
             continue;
         }
         out.push(ch);
@@ -434,6 +435,7 @@ pub fn cli_command(input: &CustomEventInput) -> String {
             }
         }
         action => {
+            flag("--env", input.env_id.as_deref());
             flag("--title", input.title.as_deref());
             flag("--summary", input.summary.as_deref());
             let verb = if action == CustomEventAction::Resolve { "resolve" } else { "dismiss" };
@@ -450,7 +452,7 @@ pub fn validate_http_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.len() > MAX_URL_CHARS {
         return None;
     }
-    if trimmed.chars().any(char::is_control) {
+    if trimmed.chars().any(|c| c.is_control() || is_unsafe_display_char(c)) {
         return None;
     }
     let parsed = url::Url::parse(trimmed).ok()?;
@@ -458,7 +460,11 @@ pub fn validate_http_url(raw: &str) -> Option<String> {
         return None;
     }
     parsed.host_str().filter(|h| !h.is_empty())?;
-    Some(parsed.to_string())
+    let encoded = parsed.to_string();
+    if encoded.len() > MAX_URL_CHARS {
+        return None;
+    }
+    Some(encoded)
 }
 
 /// Extracts `(owner/repo, pr_number)` from a GitHub/forge PR URL such as
@@ -480,7 +486,7 @@ pub fn parse_github_pr_url(raw_url: &str) -> Option<(String, u64)> {
         return None;
     }
     let num: u64 = num_str.parse().ok().filter(|&n| n > 0)?;
-    Some((format!("{owner}/{repo}"), num))
+    Some((clean_single_line(&format!("{owner}/{repo}"), MAX_REPO_CHARS)?, num))
 }
 
 /// Parses `"412"`, `"#412"`, or `"acme/api#412"` into `(optional_repo, number)`.
@@ -752,11 +758,15 @@ pub fn enqueue_to_inbox(inbox_dir: &Path, inputs: &[CustomEventInput]) -> Result
 
 /// Lists sorted pending `.json` spool files in `inbox_dir` (ignoring hidden/temp files).
 fn sorted_spool_files(inbox_dir: &Path) -> Vec<PathBuf> {
+    if !fs::symlink_metadata(inbox_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return Vec::new();
+    }
     let Ok(rd) = fs::read_dir(inbox_dir) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = rd
         .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
@@ -774,27 +784,44 @@ pub fn drain_inbox(inbox_dir: &Path) -> Vec<CustomEventInput> {
     let files = sorted_spool_files(inbox_dir);
     let mut out = Vec::new();
     for path in files.into_iter().take(MAX_SPOOL_FILES_PER_DRAIN) {
-        let too_big = fs::metadata(&path)
-            .map(|m| m.len() > MAX_SPOOL_FILE_BYTES)
-            .unwrap_or(false);
-        if too_big {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.len() > MAX_SPOOL_FILE_BYTES {
             let _ = fs::remove_file(&path);
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Darwin open(2) flags in case the entry changed after the check.
+            const O_NOFOLLOW: i32 = 0x100;
+            const O_NONBLOCK: i32 = 0x4;
+            options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+        }
+        let Ok(file) = options.open(&path) else {
             continue;
         };
-        let _ = fs::remove_file(&path);
-        // Spool files written by `enqueue_to_inbox` serialize `Vec<CustomEventInput>`, and we
-        // also accept hand-dropped single objects / arrays via `parse_payload`.
-        if let Ok(events) = serde_json::from_str::<Vec<CustomEventInput>>(&raw) {
-            for ev in events.into_iter().take(MAX_EVENTS_PER_PAYLOAD) {
-                if validate_input(&ev).is_ok() {
-                    out.push(ev);
-                }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !file.metadata().is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino())) {
+                continue;
             }
-        } else if let Ok(events) = parse_payload(&raw) {
-            out.extend(events.into_iter().take(MAX_EVENTS_PER_PAYLOAD));
+        }
+        let mut raw = String::new();
+        let read = file.take(MAX_SPOOL_FILE_BYTES + 1).read_to_string(&mut raw);
+        let _ = fs::remove_file(&path);
+        if read.is_ok()
+            && raw.len() as u64 <= MAX_SPOOL_FILE_BYTES
+            && let Ok(events) = parse_payload(&raw)
+        {
+            out.extend(events);
         }
     }
     out
@@ -904,7 +931,7 @@ Usage: r3 hub <command>
 
   push [flags] [file|-]     Push one or more custom events to Hub (alias: emit)
   resolve <key> [flags]     Mark a keyed event as resolved (moves to Hub Receipts)
-  dismiss <key>             Hide/remove a keyed event from Hub (alias: clear)
+  dismiss <key> [--env id]  Hide/remove a keyed event from Hub (alias: clear)
   list [--json]             List active custom Hub events
   path                      Print the Hub inbox & store paths
   guide                     Show schema & examples for automations and agents
@@ -921,7 +948,7 @@ Flags for `push`:
   --url <https://...>       HTTP(S) link opened on click or from the hover dock
   --prompt <text>           Preset prompt for launching a new work thread from the row
   --thread <id>             Originating T3 thread ID (click/hover can peek the thread)
-  --env <id>                Originating environment ID (defaults to local)
+  --env <id>                Scope the CLI event to a server. Use the same ID to resolve or dismiss.
   --keep-thread-row         Keep the originating thread's own row in Hub alongside events
   --no-notify               Do not post a macOS desktop alert for decide events
 
@@ -992,7 +1019,9 @@ echo '{"key":"ci:main","level":"decide","source":"ci","title":"Main build failed
 ## Fields
 
 - `action`: `"upsert"` (default) | `"resolve"` | `"dismiss"`
-- `key`: optional stable dedup key; pushing the same key updates the existing row in place
+- `key`: optional stable key for updates within one server. Thread replies and CLI events have separate keys.
+- `env_id`: optional server ID for CLI events. Unscoped events are shared only with a local Home Hub.
+- Thread replies always use the server, thread, and timestamp of the message.
 - `level`: `"decide"` (highlighted + optional desktop alert) | `"unread"` (default) | `"receipt"` (quiet drawer)
 - `source`: short label (`"github"`, `"ci"`, `"monitor"`, etc.; inferred as `"github"` when `pr` is set)
 - `title`: headline (required for `upsert`, max 200 chars)
@@ -1112,12 +1141,25 @@ echo '{"key":"ci:main","level":"decide","source":"ci","title":"Main build failed
                         .as_deref()
                         .map(|k| format!(" [{k}]"))
                         .unwrap_or_default();
+                    let scope_part = match (ev.provenance, ev.env_id.as_deref()) {
+                        (HubEventProvenance::Local, Some(env)) => format!(" (local env={env})"),
+                        (HubEventProvenance::Local, None) => " (local)".to_owned(),
+                        (HubEventProvenance::Thread, Some(env)) => format!(" (thread env={env})"),
+                        (HubEventProvenance::Thread, None) => " (thread)".to_owned(),
+                        (HubEventProvenance::Unverified, Some(env)) => {
+                            format!(" (legacy env={env})")
+                        }
+                        (HubEventProvenance::Unverified, None) => " (legacy)".to_owned(),
+                    };
                     let src = if ev.source.is_empty() {
                         "custom"
                     } else {
                         ev.source.as_str()
                     };
-                    out.push_str(&format!("[{state}] ({src}) {}{key_part}\n", ev.title));
+                    out.push_str(&format!(
+                        "[{state}] ({src}) {}{key_part}{scope_part}\n",
+                        ev.title
+                    ));
                 }
                 Ok(out)
             }
@@ -1135,6 +1177,7 @@ echo '{"key":"ci:main","level":"decide","source":"ci","title":"Main build failed
         args: &[String],
     ) -> Result<CustomEventInput, String> {
         let mut key: Option<String> = None;
+        let mut env_id = None;
         let mut title: Option<String> = None;
         let mut summary: Option<String> = None;
         let mut i = 0;
@@ -1144,6 +1187,11 @@ echo '{"key":"ci:main","level":"decide","source":"ci","title":"Main build failed
                     i += 1;
                     let val = args.get(i).ok_or("missing value for --key")?;
                     key = clean_single_line(val, MAX_KEY_CHARS);
+                }
+                "--env" => {
+                    i += 1;
+                    let val = args.get(i).ok_or("missing value for --env")?;
+                    env_id = clean_single_line(val, MAX_ID_CHARS);
                 }
                 "--title" | "-t" => {
                     i += 1;
@@ -1168,6 +1216,7 @@ echo '{"key":"ci:main","level":"decide","source":"ci","title":"Main build failed
         let input = CustomEventInput {
             action,
             key,
+            env_id,
             title,
             summary,
             ..CustomEventInput::default()
@@ -1379,6 +1428,81 @@ Found 2 PR updates:
     }
 
     #[test]
+    fn inbox_arrays_obey_payload_limits_and_clean_unsafe_text() {
+        let inbox = std::env::temp_dir().join(format!("r3-hub-array-{}", Uuid::new_v4()));
+        fs::create_dir(&inbox).unwrap();
+        let raw = serde_json::json!([{
+            "title": "  build\n\u{202e} status\u{0007}  ",
+            "summary": "x".repeat(MAX_SUMMARY_CHARS + 100),
+            "source": "ci\u{2067}",
+            "badge": "a".repeat(MAX_BADGE_CHARS + 1),
+            "prompt": "  inspect\u{200f}\nlogs\u{0000} ",
+            "url": "https://EXAMPLE.org/ci"
+        }]).to_string();
+        fs::write(inbox.join("01.json"), &raw).unwrap();
+        fs::write(inbox.join("02.json"), r#"[{"title":"bad","url":"file:///tmp/private"}]"#).unwrap();
+        let many = vec![serde_json::json!({"title": "extra"}); MAX_EVENTS_PER_PAYLOAD + 1];
+        fs::write(inbox.join("03.json"), serde_json::to_vec(&many).unwrap()).unwrap();
+
+        let events = drain_inbox(&inbox);
+        assert_eq!(events, parse_payload(&raw).unwrap());
+        let [event] = events.as_slice() else { panic!("one valid event") };
+        assert_eq!(event.title.as_deref(), Some("build status"));
+        assert_eq!(event.source.as_deref(), Some("ci"));
+        assert_eq!(event.prompt.as_deref(), Some("inspect\nlogs"));
+        assert_eq!(event.summary.as_ref().unwrap().chars().count(), MAX_SUMMARY_CHARS);
+        assert_eq!(event.badge.as_ref().unwrap().chars().count(), MAX_BADGE_CHARS);
+        assert_eq!(event.url.as_deref(), Some("https://example.org/ci"));
+        assert!(sorted_spool_files(&inbox).is_empty());
+        fs::remove_dir_all(inbox).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inbox_skips_symlinks_and_directories_without_starving_real_files() {
+        let dir = std::env::temp_dir().join(format!("r3-hub-link-{}", Uuid::new_v4()));
+        let inbox = dir.join("inbox");
+        fs::create_dir_all(inbox.join("directory.json")).unwrap();
+        let target = dir.join("outside.json");
+        let secret = r#"{"title":"outside"}"#;
+        fs::write(&target, secret).unwrap();
+        for i in 0..MAX_SPOOL_FILES_PER_DRAIN {
+            std::os::unix::fs::symlink(&target, inbox.join(format!("{i}.json"))).unwrap();
+        }
+        fs::write(inbox.join("valid.json"), r#"{"title":"inside"}"#).unwrap();
+        let events = drain_inbox(&inbox);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title.as_deref(), Some("inside"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), secret);
+        assert!(inbox.join("0.json").is_symlink());
+        assert!(inbox.join("directory.json").is_dir());
+        let linked_dir = dir.join("linked-inbox");
+        std::os::unix::fs::symlink(&dir, &linked_dir).unwrap();
+        assert!(drain_inbox(&linked_dir).is_empty());
+        assert!(target.is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_event_migration_only_trusts_unambiguous_local_records() {
+        let mut legacy = serde_json::json!({
+            "id": "old", "title": "Update", "happened_ms": 1234, "env_id": "server"
+        });
+        let restore = |value| {
+            let mut event = serde_json::from_value::<HubCustomEvent>(value).unwrap();
+            event.restore_metadata(1000);
+            event
+        };
+        assert_eq!(restore(legacy.clone()).provenance, HubEventProvenance::Local);
+        legacy["thread_id"] = "worker".into();
+        let preview = restore(legacy.clone());
+        assert_eq!(preview.provenance, HubEventProvenance::Unverified);
+        assert_eq!(preview.happened_ms, 1000);
+        legacy["source_msg_id"] = "message".into();
+        assert_eq!(restore(legacy).provenance, HubEventProvenance::Unverified);
+    }
+
+    #[test]
     fn cli_push_resolve_dismiss_and_spool_drain_roundtrip() {
         let dir = std::env::temp_dir().join(format!("r3-hub-cli-test-{}", Uuid::new_v4()));
         let inbox = dir.join("hub-inbox");
@@ -1461,6 +1585,7 @@ Found 2 PR updates:
             CustomEventInput {
                 action: CustomEventAction::Resolve,
                 key: Some("deploy:api main".to_owned()),
+                env_id: Some("work".to_owned()),
                 summary: Some("Rolled back".to_owned()),
                 ..CustomEventInput::default()
             },
@@ -1487,5 +1612,17 @@ Found 2 PR updates:
             assert!(b.closed);
             b.events.expect("guide example parses");
         }
+    }
+
+    #[test]
+    fn validate_http_url_rejects_percent_encoded_overflow() {
+        // 200 CJK chars is < 1024 raw bytes, but percent-encodes to ~1800 ASCII bytes.
+        let long_cjk_path: String = "測".repeat(200);
+        let raw = format!("https://example.com/{long_cjk_path}");
+        assert!(raw.len() < MAX_URL_CHARS);
+        assert!(
+            validate_http_url(&raw).is_none(),
+            "URL whose percent-encoded length exceeds MAX_URL_CHARS must be rejected up front"
+        );
     }
 }

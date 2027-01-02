@@ -89,17 +89,56 @@ fn input_action_row(
     let mut input = TextInput::new(edit)
         .width(None)
         .placeholder(placeholder)
-        .on_edit(on_edit)
-        .on_submit(move |s: &mut AppState, _| on_submit(s));
+        .on_edit(on_edit);
     if secure {
         input = input.secure();
     }
+    action_row(input_key, input, on_submit, submit_btn, k)
+}
+
+/// An input with a button beside it, which does what Enter does.
+fn action_row(
+    input_key: &'static str,
+    input: TextInput,
+    on_submit: fn(&mut AppState),
+    submit_btn: Button,
+    k: &Kit,
+) -> El {
+    let input = input.on_submit(move |s: &mut AppState, _| on_submit(s));
     row()
         .w_full()
         .gap(8.0)
         .center_y()
         .child(input.build(k).grow(1.0).key(input_key))
         .child(submit_btn.on_press(on_submit).build(k))
+}
+
+/// Where a server's address is typed, or a pairing link pasted. Both tabs have one.
+fn server_url_input(s: &AppState, placeholder: &'static str) -> TextInput {
+    TextInput::new(&s.server_url)
+        .width(None)
+        .placeholder(placeholder)
+        .on_edit(|s: &mut AppState| &mut s.server_url)
+        .on_change(|s: &mut AppState, _| s.server_url_edited())
+}
+
+/// Warns when the address typed, or the one in a pairing link, sends the token over the network
+/// for anyone on it to read.
+fn plain_http_warning(s: &AppState, k: &Kit) -> Option<El> {
+    let typed = &s.server_url.text;
+    let origin = crate::client::parse_pairing_url(typed)
+        .map(|(origin, _)| origin)
+        .or_else(|| crate::client::normalize_base_url(typed).ok())?;
+    let url = url::Url::parse(&origin).ok()?;
+    let is_exposed = url.scheme() == "http" && url.host_str().is_some_and(|h| !is_loopback_host(h));
+    is_exposed.then(|| {
+        Callout::new()
+            .variant(CalloutVariant::Warning)
+            .title("This address isn't encrypted")
+            .description("Anyone on the network could read your token. Use https://, Tailscale or T3 Connect instead.")
+            .build(k)
+            .key("plain-http-warning")
+    })
 }
 
 /// One server to connect to, wherever it came from. `here` is the one that's connected now.
@@ -150,12 +189,18 @@ fn scan_button(
     flush_end(button, k)
 }
 
-fn forget_button(key: String, forget: impl Fn(&mut AppState) + 'static, k: &Kit) -> El {
+fn forget_button(
+    key: String,
+    disabled: bool,
+    forget: impl Fn(&mut AppState) + 'static,
+    k: &Kit,
+) -> El {
     icon_tooltip(
         IconButton::new(&ICON_TRASH)
             .label("Forget this server")
             .control_size(ControlSize::Small)
             .variant(IconButtonVariant::GhostMuted)
+            .disabled(disabled)
             .on_press(forget)
             .build(k),
         key,
@@ -178,6 +223,11 @@ fn credential_fields(s: &AppState, ssh: bool, k: &Kit) -> El {
         .placeholder(if pairing { "One-time code from t3 pair" } else { "Session token" })
         .on_edit(move |s: &mut AppState| {
             if ssh { &mut s.ssh_credential } else { &mut s.credential }
+        })
+        .on_change(move |s: &mut AppState, _| {
+            if !ssh {
+                s.credential_edited();
+            }
         })
         .on_submit(|s: &mut AppState, _| s.submit_connect_modal());
     if !s.credential_visible {
@@ -486,12 +536,9 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                 );
             }
 
-            let direct_row = input_action_row(
+            let direct_row = action_row(
                 "cloud-direct-url-input",
-                &s.server_url,
-                "Server URL or t3 pair link (e.g. http://127.0.0.1:3773)",
-                false,
-                |s: &mut AppState| &mut s.server_url,
+                server_url_input(s, "Server URL or t3 pair link (e.g. http://127.0.0.1:3773)"),
                 AppState::connect_to_server,
                 small_button(
                     "cloud-direct-connect-btn",
@@ -556,7 +603,8 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
             }
             empty_card = empty_card
                 .child(h_rule(k))
-                .child(direct_row);
+                .child(direct_row)
+                .children(plain_http_warning(s, k).map(|warning| warning.w_full()));
             env_list = env_list.child(empty_card);
         } else {
             for (idx, env) in s.cloud_environments.iter().enumerate() {
@@ -1041,7 +1089,8 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
                         .build(k),
                     forget_button(
                         format!("forget-ssh-{idx}"),
-                        move |s| s.remove_saved_ssh_target(&forget),
+                        is_connecting,
+                        move |s| s.request_remove_saved_ssh_target(forget.clone()),
                         k,
                     ),
                 ]
@@ -1118,6 +1167,7 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
                     .width(None)
                     .placeholder(placeholder)
                     .on_edit(on_edit)
+                    .on_change(|s: &mut AppState, _| s.ssh_target_edited())
                     .on_submit(|s: &mut AppState, _| s.submit_connect_modal())
                     .build(k)
                     .key(key),
@@ -1132,6 +1182,7 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
                     .width(None)
                     .placeholder("devbox, or alice@gpu.internal")
                     .on_edit(|s: &mut AppState| &mut s.ssh_host_input)
+                    .on_change(|s: &mut AppState, _| s.ssh_target_edited())
                     .on_submit(|s: &mut AppState, _| s.submit_connect_modal())
                     .build(k)
                     .key("ssh-host-input"),
@@ -1422,6 +1473,7 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     );
                     trailing.push(forget_button(
                         format!("forget-env-{idx}"),
+                        is_connecting,
                         move |s| s.remove_saved_environment(&env_remove),
                         k,
                     ));
@@ -1438,24 +1490,12 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             body = body.child(host_list("Saved servers", None, saved_rows, k));
         }
 
-        let effective_origin = crate::client::parse_pairing_url(&s.server_url.text)
-            .map(|(origin, _)| origin)
-            .or_else(|| crate::client::normalize_base_url(&s.server_url.text).ok());
-        let remote_plain_http = effective_origin
-            .and_then(|u| url::Url::parse(&u).ok())
-            .is_some_and(|u| {
-                u.scheme() == "http" && u.host_str().is_some_and(|h| !is_loopback_host(h))
-            });
-
         body = body
             .child(h_rule(k))
             .child(
                 labeled_field(
                     "Server URL or pairing link",
-                    TextInput::new(&s.server_url)
-                        .width(None)
-                        .placeholder("http://127.0.0.1:3773, or a pairing link")
-                        .on_edit(|s: &mut AppState| &mut s.server_url)
+                    server_url_input(s, "http://127.0.0.1:3773, or a pairing link")
                         .on_submit(|s: &mut AppState, _| s.submit_connect_modal())
                         .build(k)
                         .key("connect-url-input"),
@@ -1469,17 +1509,7 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 ),
             );
 
-        if remote_plain_http {
-            body = body.child(
-                Callout::new()
-                    .variant(CalloutVariant::Warning)
-                    .title("This address isn't encrypted")
-                    .description("Anyone on the network could read your token. Use https://, Tailscale or T3 Connect instead.")
-                    .build(k)
-                    .key("plain-http-warning"),
-            );
-        }
-
+        body = body.children(plain_http_warning(s, k));
         body = body.child(credential_fields(s, false, k));
     }
 

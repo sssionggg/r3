@@ -249,9 +249,7 @@ rail-shell
                activity-totals
                activity-breakdown
               usage-provider-filters
-               usage-filter-codex
-               usage-filter-claude
-               usage-filter-antigravity
+               usage-filter/*
               usage-hero
                usage-hero-left
                 usage-prov/*
@@ -281,16 +279,7 @@ rail-shell
               sched-new-btn
                icon
                label
-              sched-sched-*
-               sched-run/*
-                label
-               sched-edit/*
-                label
-               sched-delete/*
-                icon
-               sched-enabled/*
-                control
-                 thumb
+              sched/*
               hub-events-section
                hub-guide-toggle
                 label
@@ -441,9 +430,9 @@ rail-shell
                      asst-copy/*
                      asst-quote/*
                      asst-side/*
-                    chk-diff-it-chk
+                    chk-diff/*
                      label
-                    chk-rb-it-chk
+                    chk-rb/*
                      label
                     msg-meta/*
                      msg-copy/*
@@ -598,23 +587,24 @@ rail-shell
                    master-row-div/*
               master-home-composer-div
               master-home-composer-wrap
-               master-composer-card
-                master-chatbox-input
-                 scroll-scroll-area
-                  scroll
-                   input
-                master-composer-tools
-                 master-attach-btn
-                  icon
-                 master-mic-btn
-                  icon
-                 master-attach-current
-                 master-mention-trigger
-                 side-chat-plan/*
-                master-composer-actions
-                 side-chat-model-trigger/*
-                 master-send-btn
-                  icon
+               master-home-composer-col
+                master-composer-card
+                 master-chatbox-input
+                  scroll-scroll-area
+                   scroll
+                    input
+                 master-composer-tools
+                  master-attach-btn
+                   icon
+                  master-mic-btn
+                   icon
+                  master-attach-current
+                  master-mention-trigger
+                  side-chat-plan/*
+                 master-composer-actions
+                  side-chat-model-trigger/*
+                  master-send-btn
+                   icon
          inspector-pane
           pane-content
            pane-body
