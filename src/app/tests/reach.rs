@@ -571,7 +571,12 @@ fn a_search_that_failed_says_so_and_is_sent_again() {
     });
     type_text(&mut rt, "zebra");
     commands(&sent);
-    rt.update(|s, _| s.apply_event(ClientEvent::ThreadSearchFailed { query: "zebra".to_owned() }));
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadSearchFailed {
+            query: "zebra".to_owned(),
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
+        })
+    });
     settle(&mut rt);
     assert!(says(&rt, "Couldn’t search messages.") && !says(&rt, "No matching threads"));
     assert_eq!(searches(&sent), 0, "not over and over");
@@ -590,6 +595,7 @@ fn a_search_that_failed_says_so_and_is_sent_again() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::ThreadSearchResults {
             query: "zebra".to_owned(),
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
             matches: Vec::new(),
             threads: Vec::new(),
         });
@@ -618,6 +624,7 @@ fn a_found_message_is_scrolled_to_and_stands_out_for_a_moment() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::ThreadSearchResults {
             query: "zebra".to_owned(),
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
             matches: vec![ThreadSearchMatch {
                 thread_id: OTHER.to_owned(),
                 message_id: Some("m-a7".to_owned()),

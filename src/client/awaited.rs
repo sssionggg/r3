@@ -558,8 +558,8 @@ impl Session {
                             ),
                         })
                     }
-                    PendingRpc::SearchThreads { query } => {
-                        Some(ClientEvent::ThreadSearchFailed { query })
+                    PendingRpc::SearchThreads { query, origin } => {
+                        Some(ClientEvent::ThreadSearchFailed { query, origin })
                     }
                     PendingRpc::ForkThread {
                         source_thread_id,

@@ -1299,6 +1299,7 @@ pub const SCENES: &[SceneEntry] = &[
         s.pending_focus_key = Some("thread-search".to_owned());
         s.apply_event(ClientEvent::ThreadSearchResults {
             query: "spike".to_owned(),
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
             matches: vec![
                 ThreadSearchMatch {
                     thread_id: "thr-rune-port".to_owned(),

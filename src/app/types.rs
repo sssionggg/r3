@@ -1661,6 +1661,7 @@ pub struct PaletteItem {
     pub subtitle: String,
     pub project_title: Option<String>,
     pub badge: Option<PaletteBadge>,
+    pub settled: bool,
     pub shortcut: Option<&'static str>,
     pub action: PaletteAction,
 }
@@ -1669,6 +1670,12 @@ pub struct PaletteItem {
 pub enum PaletteAction {
     SelectThread(String),
     OpenThreadElsewhere { server: String, thread: String },
+    /// Opens a thread (optionally on another server) and jumps to the matched message.
+    SelectThreadAtMessage {
+        server: Option<String>,
+        thread: String,
+        message_id: String,
+    },
     /// Shows a file of the open thread's folder, at a line counted from 1.
     OpenFile { path: String, line: Option<usize> },
     InspectPullRequest(Box<PullRequestEntry>),

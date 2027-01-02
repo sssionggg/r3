@@ -224,6 +224,9 @@ pub struct EnvironmentSessionData {
     pub thread_search_matches: HashMap<String, ThreadSearchMatch>,
     pub thread_search_extra_threads: Vec<ThreadShell>,
     pub thread_search_pending: bool,
+    pub palette_thread_search_matches: HashMap<String, ThreadSearchMatch>,
+    pub palette_thread_search_extra_threads: Vec<ThreadShell>,
+    pub palette_thread_search_pending: bool,
     pub failed_launch_drafts: HashMap<String, MessageDraft>,
     pub observed_completed_at: TrackedMap<String, String>,
     pub thread_completed_unseen: TrackedSet<String>,
@@ -425,6 +428,9 @@ impl Default for EnvironmentSessionData {
             thread_search_matches: HashMap::new(),
             thread_search_extra_threads: Vec::new(),
             thread_search_pending: false,
+            palette_thread_search_matches: HashMap::new(),
+            palette_thread_search_extra_threads: Vec::new(),
+            palette_thread_search_pending: false,
             failed_launch_drafts: HashMap::new(),
             observed_completed_at: TrackedMap::default(),
             thread_completed_unseen: TrackedSet::default(),
@@ -1134,6 +1140,12 @@ impl AppState {
         live.thread_search_matches = std::mem::take(&mut self.thread_search_matches);
         live.thread_search_extra_threads = std::mem::take(&mut self.thread_search_extra_threads);
         live.thread_search_pending = std::mem::take(&mut self.thread_search_pending);
+        live.palette_thread_search_matches =
+            std::mem::take(&mut self.palette_thread_search_matches);
+        live.palette_thread_search_extra_threads =
+            std::mem::take(&mut self.palette_thread_search_extra_threads);
+        live.palette_thread_search_pending =
+            std::mem::take(&mut self.palette_thread_search_pending);
         live.failed_launch_drafts = std::mem::take(&mut self.failed_launch_drafts);
         live.observed_completed_at = std::mem::take(&mut self.observed_completed_at);
         live.thread_completed_unseen = std::mem::take(&mut self.thread_completed_unseen);
@@ -1416,6 +1428,9 @@ impl AppState {
         self.thread_search_matches = live.thread_search_matches;
         self.thread_search_extra_threads = live.thread_search_extra_threads;
         self.thread_search_pending = live.thread_search_pending;
+        self.palette_thread_search_matches = live.palette_thread_search_matches;
+        self.palette_thread_search_extra_threads = live.palette_thread_search_extra_threads;
+        self.palette_thread_search_pending = live.palette_thread_search_pending;
         self.failed_launch_drafts = live.failed_launch_drafts;
         self.observed_completed_at = live.observed_completed_at;
         self.thread_completed_unseen = live.thread_completed_unseen;

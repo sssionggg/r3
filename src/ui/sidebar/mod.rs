@@ -80,7 +80,7 @@ pub fn project_monogram_badge(title: &str, size: f32, k: &Kit) -> El {
     project_monogram_inner(title, size, false, k)
 }
 
-pub(super) fn project_monogram_inner(title: &str, size: f32, dimmed: bool, k: &Kit) -> El {
+pub(crate) fn project_monogram_inner(title: &str, size: f32, dimmed: bool, k: &Kit) -> El {
     let initials = project_initials(title);
     let hue = project_hue(title);
     let (bg, fg) = if dimmed {
@@ -839,8 +839,9 @@ pub(super) fn build_lab_sidebar(
             });
         let total_matches = active_count + settled_count;
         let results = ids_rc.as_slice();
-        if s.thread_search_pending || total_matches > 0 {
-            if s.thread_search_pending {
+        let search_pending = s.is_sidebar_thread_search_pending();
+        if search_pending || total_matches > 0 {
+            if search_pending {
                 let status = row()
                     .key("sidebar-search-pending")
                     .w_full()
@@ -933,7 +934,7 @@ pub(super) fn build_lab_sidebar(
         if let Some(error) = s.thread_search_error.as_deref() {
             list_body = list_body.child(render_search_error(error, k));
         }
-        if results.is_empty() && !s.thread_search_pending {
+        if results.is_empty() && !search_pending {
             if total_matches > 0 {
                 let empty_label = match filter {
                     SearchStatusFilter::Active => "No active matches",
@@ -2116,7 +2117,7 @@ pub(super) fn sidebar_memo_version_with_data(
     s.search_cursor.hash(&mut h);
     s.search_status_filter.hash(&mut h);
     s.search_history_open.hash(&mut h);
-    s.thread_search_pending.hash(&mut h);
+    s.is_sidebar_thread_search_pending().hash(&mut h);
     s.thread_search_last_dispatched.hash(&mut h);
     s.thread_search_error.hash(&mut h);
     hash_unordered(

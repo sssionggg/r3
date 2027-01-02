@@ -1147,6 +1147,13 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub thread_search_matches: HashMap<String, ThreadSearchMatch>,
     pub thread_search_extra_threads: Vec<ThreadShell>,
 
+    // Command Palette server-side search for older settled threads & messages
+    pub palette_thread_search_last_dispatched: String,
+    pub palette_thread_search_pending: bool,
+    pub palette_thread_search_error: Option<String>,
+    pub palette_thread_search_matches: HashMap<String, ThreadSearchMatch>,
+    pub palette_thread_search_extra_threads: Vec<ThreadShell>,
+
     // In-app Electron tabbed right panel, GitHub PR views, thread hover card & composer command menu
     pub right_panel_by_thread: HashMap<String, ThreadRightPanelState>,
     pub right_panel_add_menu_open: bool,
@@ -2550,6 +2557,7 @@ impl AppState {
             self.forget_task_edits();
             self.clear_sidebar_group_history();
             self.reset_sidebar_search();
+            self.reset_palette_thread_search_state(true);
             self.failed_launch_drafts.clear();
             self.forget_workspaces();
             self.forget_pull_request_views();

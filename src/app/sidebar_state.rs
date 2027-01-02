@@ -375,20 +375,36 @@ impl AppState {
         if query_lower.is_empty() {
             return true;
         }
-        let project_matches = project_titles
-            .get(thread.project_id.as_str())
-            .is_some_and(|title| contains_ignore_ascii_case(title, query_lower));
-        project_matches
-            || contains_ignore_ascii_case(&thread.title, query_lower)
-            || thread
-                .branch
-                .as_deref()
-                .is_some_and(|b| contains_ignore_ascii_case(b, query_lower))
-            || thread
-                .group
-                .as_ref()
-                .is_some_and(|g| contains_ignore_ascii_case(&g.name, query_lower))
-            || contains_ignore_ascii_case(&thread.model_selection.model, query_lower)
+        let project_title = project_titles.get(thread.project_id.as_str()).copied();
+        let active_prs = thread.active_pull_requests();
+        let matches_term = |term: &str| {
+            project_title.is_some_and(|title| contains_ignore_ascii_case(title, term))
+                || contains_ignore_ascii_case(&thread.title, term)
+                || thread
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| contains_ignore_ascii_case(b, term))
+                || thread
+                    .group
+                    .as_ref()
+                    .is_some_and(|g| contains_ignore_ascii_case(&g.name, term))
+                || contains_ignore_ascii_case(&thread.model_selection.model, term)
+                || active_prs.iter().any(|pr| {
+                    let num_str = pr.number.to_string();
+                    let hash_num = format!("#{num_str}");
+                    contains_ignore_ascii_case(&hash_num, term)
+                        || contains_ignore_ascii_case(&pr.repository, term)
+                        || pr
+                            .title
+                            .as_deref()
+                            .is_some_and(|t| contains_ignore_ascii_case(t, term))
+                })
+        };
+        if query_lower.contains(char::is_whitespace) {
+            query_lower.split_whitespace().all(matches_term)
+        } else {
+            matches_term(query_lower)
+        }
     }
 
     /// Single-pass partitioning of all threads into sidebar buckets (Pinned, Active, Working,
@@ -1307,6 +1323,16 @@ impl AppState {
         }
     }
 
+    pub fn is_sidebar_thread_search_pending(&self) -> bool {
+        self.thread_search_pending
+            || (self.scoped_project_id.is_none()
+                && self
+                    .other_servers
+                    .list()
+                    .iter()
+                    .any(|o| o.live.thread_search_pending))
+    }
+
     fn send_sidebar_search(&mut self, query: String) -> bool {
         self.thread_search_pending = false;
         self.thread_search_last_dispatched = query.clone();
@@ -1316,12 +1342,15 @@ impl AppState {
         let environment_label = (!self.environment.label.is_empty())
             .then(|| self.environment.label.clone());
         let older_settled_before = self.older_settled.as_ref().map(|s| s.before.clone());
+        let titles_only = !super::palette::query_has_message_search_token(&query);
         let mut any_sent = false;
         if self.send_live(ClientCommand::SearchThreads {
             query: query.clone(),
             project_ids,
             environment_label,
             older_settled_before,
+            titles_only,
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
         }) {
             self.thread_search_pending = true;
             any_sent = true;
@@ -1342,6 +1371,8 @@ impl AppState {
                         project_ids: None,
                         environment_label: Some(other.label.clone()),
                         older_settled_before: other_before,
+                        titles_only,
+                        origin: crate::client::ThreadSearchOrigin::Sidebar,
                     });
                     any_sent = true;
                 }

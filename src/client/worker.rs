@@ -4419,6 +4419,8 @@ pub(super) fn worker_loop(
                     project_ids,
                     environment_label,
                     older_settled_before,
+                    titles_only,
+                    origin,
                 } => {
                     let trimmed = query.trim();
                     if trimmed.chars().count() >= 2 {
@@ -4430,17 +4432,20 @@ pub(super) fn worker_loop(
                         if let Some(pids) = project_ids.filter(|p| !p.is_empty()) {
                             payload["projectIds"] = json!(pids);
                         }
-                        if let Some(lbl) = environment_label.filter(|l| !l.is_empty()) {
-                            payload["environmentLabel"] = Value::String(lbl);
-                        }
                         if let Some(before) = older_settled_before.filter(|b| !b.is_empty()) {
                             payload["olderSettledBefore"] = Value::String(before);
+                            if let Some(lbl) = environment_label.filter(|l| !l.is_empty()) {
+                                payload["environmentLabel"] = Value::String(lbl);
+                            }
+                            if titles_only {
+                                payload["titlesOnly"] = Value::Bool(true);
+                            }
                         }
                         call_session_rpc(
                             &mut session,
                             ("search-thr", "orchestration.searchThreads"),
                             payload,
-                            Some(PendingRpc::SearchThreads { query }),
+                            Some(PendingRpc::SearchThreads { query, origin }),
                         );
                     }
                 }

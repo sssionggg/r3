@@ -1469,6 +1469,7 @@ fn sidebar_search_history_clock_and_context_search_snippets() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::ThreadSearchResults {
             query: "metal gpu".to_owned(),
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
             matches: vec![ThreadSearchMatch {
                 thread_id: "thr-old-settled".to_owned(),
                 project_id: "proj-t3code".to_owned(),

@@ -45,6 +45,15 @@ pub enum ThreadMoveTarget {
     Scratch,
 }
 
+/// Which UI surface issued an `orchestration.searchThreads` request so sidebar search and
+/// Command Palette search keep independent results and scopes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThreadSearchOrigin {
+    #[default]
+    Sidebar,
+    Palette,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssueCommentCommand {
     pub key: String,
@@ -1124,6 +1133,8 @@ pub enum ClientCommand {
         project_ids: Option<Vec<String>>,
         environment_label: Option<String>,
         older_settled_before: Option<String>,
+        titles_only: bool,
+        origin: ThreadSearchOrigin,
     },
     LoadIssues {
         state: String,
@@ -1536,11 +1547,13 @@ pub enum ClientEvent {
     },
     ThreadSearchResults {
         query: String,
+        origin: ThreadSearchOrigin,
         matches: Vec<ThreadSearchMatch>,
         threads: Vec<ThreadShell>,
     },
     ThreadSearchFailed {
         query: String,
+        origin: ThreadSearchOrigin,
     },
     ThreadItemUpserted {
         thread_id: String,
