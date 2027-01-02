@@ -200,6 +200,7 @@ pub struct EnvironmentSessionData {
     pub host_resources: super::HostResourcesState,
     pub server_clock_offset_ms: Option<i64>,
     pub available_editors: Vec<String>,
+    pub remote_open_targets: Vec<crate::protocol::RemoteOpenTarget>,
     pub preferred_editor: Option<String>,
     pub scratch_workspace_root: Option<String>,
     pub new_projects_root: Option<String>,
@@ -400,6 +401,7 @@ impl Default for EnvironmentSessionData {
             host_resources: super::HostResourcesState::default(),
             server_clock_offset_ms: None,
             available_editors: Vec::new(),
+            remote_open_targets: Vec::new(),
             preferred_editor: None,
             scratch_workspace_root: None,
             new_projects_root: None,
@@ -1105,6 +1107,7 @@ impl AppState {
         live.host_resources = std::mem::take(&mut self.host_resources);
         live.server_clock_offset_ms = self.server_clock_offset_ms.take();
         live.available_editors = std::mem::take(&mut self.available_editors);
+        live.remote_open_targets = std::mem::take(&mut self.remote_open_targets);
         live.preferred_editor = self.preferred_editor.take();
         live.scratch_workspace_root = self.scratch_workspace_root.take();
         live.new_projects_root = self.new_projects_root.take();
@@ -1382,6 +1385,7 @@ impl AppState {
         self.host_resources = live.host_resources;
         self.server_clock_offset_ms = live.server_clock_offset_ms;
         self.available_editors = live.available_editors;
+        self.remote_open_targets = live.remote_open_targets;
         self.preferred_editor = live.preferred_editor;
         self.scratch_workspace_root = live.scratch_workspace_root;
         self.new_projects_root = live.new_projects_root;

@@ -1059,6 +1059,15 @@ impl DefaultModels {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOpenTarget {
+    pub kind: String,
+    pub host: String,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ServerConfigSnapshot {
@@ -1068,6 +1077,7 @@ pub struct ServerConfigSnapshot {
     pub providers: Vec<ServerProvider>,
     pub model_capability_profiles: std::collections::HashMap<String, Vec<ProviderOptionDescriptor>>,
     pub available_editors: Vec<String>,
+    pub remote_open_targets: Option<Vec<RemoteOpenTarget>>,
     pub direct_endpoints: Option<Vec<ServerDirectEndpoint>>,
     pub shell_thread_families: Option<bool>,
     pub shell_older_settled: Option<bool>,

@@ -692,15 +692,268 @@ pub fn editor_display_label(editor_id: &str) -> &str {
         "kiro" => "Kiro",
         "trae" => "Trae",
         "windsurf" => "Windsurf",
+        "devin" => "Devin",
         "idea" => "IntelliJ IDEA",
+        "aqua" => "Aqua",
         "clion" => "CLion",
+        "datagrip" => "DataGrip",
+        "dataspell" => "DataSpell",
         "goland" => "GoLand",
+        "phpstorm" => "PhpStorm",
         "pycharm" => "PyCharm",
-        "webstorm" => "WebStorm",
+        "rider" => "Rider",
+        "rubymine" => "RubyMine",
         "rustrover" => "RustRover",
+        "webstorm" => "WebStorm",
         "file-manager" => "Finder",
         other => other,
     }
+}
+
+/// Editors that can open a remote workspace over SSH from the viewing machine
+/// (mirrors `REMOTE_CAPABLE_EDITOR_IDS` in `packages/contracts/src/editor.ts`).
+pub const REMOTE_CAPABLE_EDITOR_IDS: &[&str] = &[
+    "zed",
+    "cursor",
+    "vscode",
+    "vscode-insiders",
+    "vscodium",
+    "idea",
+    "aqua",
+    "clion",
+    "datagrip",
+    "dataspell",
+    "goland",
+    "phpstorm",
+    "pycharm",
+    "rider",
+    "rubymine",
+    "rustrover",
+    "webstorm",
+];
+
+pub fn jetbrains_product_code(editor_id: &str) -> Option<&'static str> {
+    match editor_id {
+        "idea" => Some("IU"),
+        "aqua" => Some("QA"),
+        "clion" => Some("CL"),
+        "datagrip" => Some("DB"),
+        "dataspell" => Some("DS"),
+        "goland" => Some("GO"),
+        "phpstorm" => Some("PS"),
+        "pycharm" => Some("PY"),
+        "rider" => Some("RD"),
+        "rubymine" => Some("RM"),
+        "rustrover" => Some("RR"),
+        "webstorm" => Some("WS"),
+        _ => None,
+    }
+}
+
+pub fn remote_scheme_for_editor(editor_id: &str) -> Option<&'static str> {
+    match editor_id {
+        "cursor" => Some("cursor"),
+        "vscode" => Some("vscode"),
+        "vscode-insiders" => Some("vscode-insiders"),
+        "vscodium" => Some("vscodium"),
+        "zed" => Some("zed"),
+        _ if jetbrains_product_code(editor_id).is_some() => Some("jetbrains"),
+        _ => None,
+    }
+}
+
+fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Builds a local editor SSH deep link for opening a remote workspace or file
+/// (mirrors `buildRemoteOpenUrl` in `packages/contracts/src/editor.ts`).
+pub fn build_remote_open_url(
+    editor_id: &str,
+    host: &str,
+    username: Option<&str>,
+    absolute_path: &str,
+    is_file: bool,
+) -> Option<String> {
+    let scheme = remote_scheme_for_editor(editor_id)?;
+    let host = host.trim();
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let username = username.map(str::trim).filter(|u| !u.is_empty());
+    if username.is_some_and(|u| u.chars().any(|c| c.is_whitespace() || c.is_control())) {
+        return None;
+    }
+    if absolute_path.is_empty() || absolute_path.chars().any(char::is_control) {
+        return None;
+    }
+
+    if let Some(code) = jetbrains_product_code(editor_id) {
+        let posix_path = absolute_path.replace('\\', "/");
+        let mut qs = url::form_urlencoded::Serializer::new(String::new());
+        qs.append_pair("h", host);
+        qs.append_pair("launchIde", "true");
+        qs.append_pair("ideHint", code);
+        qs.append_pair("projectHint", &posix_path);
+        if let Some(user) = username {
+            qs.append_pair("u", user);
+        }
+        let candidate = format!("{scheme}://gateway/ssh/environment?{}", qs.finish());
+        return safe_remote_editor_url(&candidate);
+    }
+
+    let posix_path = absolute_path.replace('\\', "/");
+    let rooted_path = if posix_path.starts_with('/') {
+        posix_path
+    } else {
+        format!("/{posix_path}")
+    };
+
+    if editor_id == "zed" {
+        // Zed embeds `[user@]host` directly in the path; reject embedded ports/colons.
+        if host.contains(':') || username.is_some_and(|u| u.contains(':')) {
+            return None;
+        }
+        // Zed roots paths on the system drive, so omit the Windows `C:` drive prefix.
+        let bytes = absolute_path.as_bytes();
+        let is_c_drive = bytes.len() >= 3
+            && matches!(bytes[0], b'C' | b'c')
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        let zed_path = if is_c_drive {
+            &rooted_path[3..]
+        } else {
+            rooted_path.as_str()
+        };
+        let encoded_path = zed_path
+            .split('/')
+            .map(encode_uri_component)
+            .collect::<Vec<_>>()
+            .join("/");
+        let zed_dest = match username {
+            Some(user) => format!("{}@{}", encode_uri_component(user), encode_uri_component(host)),
+            None => encode_uri_component(host),
+        };
+        let candidate = format!("{scheme}://ssh/{zed_dest}{encoded_path}");
+        return safe_remote_editor_url(&candidate);
+    }
+
+    let encoded_path = rooted_path
+        .split('/')
+        .map(encode_uri_component)
+        .collect::<Vec<_>>()
+        .join("/");
+    let plain_dest = match username {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_owned(),
+    };
+    // Remote-SSH splits the decoded authority on "+", so destinations containing "+" use
+    // VS Code's hex-encoded JSON form.
+    let destination = if plain_dest.contains('+') {
+        let mut obj = serde_json::Map::new();
+        obj.insert("hostName".to_owned(), serde_json::Value::String(host.to_owned()));
+        if let Some(user) = username {
+            obj.insert("user".to_owned(), serde_json::Value::String(user.to_owned()));
+        }
+        let encoded_json = serde_json::Value::Object(obj).to_string();
+        let mut hex = String::with_capacity(encoded_json.len() * 2);
+        for byte in encoded_json.as_bytes() {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    } else {
+        plain_dest
+    };
+    let suffix = if is_file { ":1:1" } else { "?windowId=_blank" };
+    let candidate = format!(
+        "{scheme}://vscode-remote/ssh-remote+{}{encoded_path}{suffix}",
+        encode_uri_component(&destination)
+    );
+    safe_remote_editor_url(&candidate)
+}
+
+fn posix_single_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn is_shell_bare_word(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b':' | b'@')
+        })
+}
+
+/// Builds a copyable `ssh` command that opens a login shell in the remote workspace directory.
+pub fn build_ssh_cd_command(
+    host: &str,
+    username: Option<&str>,
+    ssh_port: Option<u16>,
+    cwd: &str,
+) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let username = username.map(str::trim).filter(|u| !u.is_empty());
+    if username.is_some_and(|u| {
+        u.starts_with('-') || u.chars().any(|c| c.is_whitespace() || c.is_control())
+    }) {
+        return None;
+    }
+    if cwd.is_empty() || cwd.chars().any(char::is_control) {
+        return None;
+    }
+    let dest = match username {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_owned(),
+    };
+    let dest_arg = if is_shell_bare_word(&dest) {
+        dest
+    } else {
+        posix_single_quote(&dest)
+    };
+    let cwd_arg = if is_shell_bare_word(cwd) {
+        cwd.to_owned()
+    } else {
+        posix_single_quote(cwd)
+    };
+    let remote_cmd = format!("cd -- {cwd_arg} && exec \"${{SHELL:-/bin/sh}}\" -l");
+    let mut parts = vec!["ssh".to_owned()];
+    if let Some(port) = ssh_port.filter(|&p| p != 22 && p != 0) {
+        parts.push("-p".to_owned());
+        parts.push(port.to_string());
+    }
+    parts.push("-t".to_owned());
+    parts.push("--".to_owned());
+    parts.push(dest_arg);
+    parts.push(posix_single_quote(&remote_cmd));
+    Some(parts.join(" "))
 }
 
 /// Returns `true` when `candidate` is strictly newer than `current` under SemVer 2.0.0 ordering
@@ -803,6 +1056,52 @@ pub fn safe_external_url(raw: &str) -> Option<String> {
         return None;
     }
     Some(parsed.into())
+}
+
+/// Validates a local remote-editor SSH deep link before handing it to the OS URL launcher
+/// (mirrors `isRemoteEditorUrl` in `apps/desktop/src/electron/ElectronShell.ts`).
+pub fn safe_remote_editor_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let valid = match parsed.scheme() {
+        "zed" => {
+            if parsed.host_str() != Some("ssh") {
+                false
+            } else if let Some(rest) = parsed.path().strip_prefix('/')
+                && let Some((authority, path_after)) = rest.split_once('/')
+            {
+                let _ = path_after;
+                !authority.is_empty()
+                    && !authority.contains(':')
+                    && match authority.split_once('@') {
+                        Some((user, host)) => {
+                            !user.is_empty() && !host.is_empty() && !host.contains('@')
+                        }
+                        None => true,
+                    }
+            } else {
+                false
+            }
+        }
+        "jetbrains" => {
+            parsed.host_str() == Some("gateway")
+                && parsed.path() == "/ssh/environment"
+                && parsed.query_pairs().any(|(k, v)| k == "h" && !v.is_empty())
+        }
+        "cursor" | "vscode" | "vscode-insiders" | "vscodium" => {
+            parsed.host_str() == Some("vscode-remote")
+                && parsed.path().starts_with("/ssh-remote+")
+                && parsed.path().len() > "/ssh-remote+".len()
+        }
+        _ => false,
+    };
+    valid.then(|| parsed.into())
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

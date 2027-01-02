@@ -1427,6 +1427,9 @@ impl AppState {
                 if !cfg.available_editors.is_empty() {
                     self.available_editors = cfg.available_editors;
                 }
+                if let Some(targets) = cfg.remote_open_targets {
+                    self.remote_open_targets = targets;
+                }
                 if let Some(endpoints) = cfg.direct_endpoints {
                     self.direct_endpoints = endpoints.clone();
                     let env_id = self.environment.environment_id.clone();

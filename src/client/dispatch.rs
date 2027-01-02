@@ -2524,9 +2524,12 @@ fn handle_server_config_stream_item(session: &mut Session, mut val: Value, sink:
                 && let Some(mut cfg) = session.wire_config_json.take()
             {
                 let prev_editors = cfg.get("availableEditors").cloned();
+                let prev_remote_targets = cfg.get("remoteOpenTargets").cloned();
                 apply_discovery_update_json(&mut cfg, payload);
                 save_cached_server_config(&session.environment_id, &cfg);
-                if cfg.get("availableEditors") != prev_editors.as_ref() {
+                if cfg.get("availableEditors") != prev_editors.as_ref()
+                    || cfg.get("remoteOpenTargets") != prev_remote_targets.as_ref()
+                {
                     emit_server_config_snapshot(session, &cfg, false, sink);
                 }
                 session.wire_config_json = Some(cfg);

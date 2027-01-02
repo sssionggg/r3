@@ -1043,3 +1043,280 @@ fn workspace_card_editor_row_uses_matching_icon_for_finder_and_editors() {
     settle(&mut rt);
     assert!(says(&rt, "Open in Zed"));
 }
+
+#[test]
+fn probe_local_remote_editors_detects_macos_bundles_toolbox_and_path() {
+    let dir = std::env::temp_dir().join(format!("r3-probe-editors-{}", uuid::Uuid::new_v4()));
+    let apps = dir.join("Applications");
+    let toolbox = dir.join("toolbox");
+    let bin = dir.join("bin");
+    let sbin = dir.join("sbin");
+    std::fs::create_dir_all(apps.join("Zed.app/Contents")).unwrap();
+    std::fs::create_dir_all(apps.join("RustRover 2025.1.app/Contents")).unwrap();
+    std::fs::create_dir_all(apps.join("Visual Studio Code - Insiders.app/Contents")).unwrap();
+    std::fs::create_dir_all(&toolbox).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&sbin).unwrap();
+
+    let make_exec = |path: &std::path::Path| {
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+    make_exec(&toolbox.join("goland"));
+    make_exec(&bin.join("code"));
+    make_exec(&bin.join("zeditor"));
+    make_exec(&sbin.join("zed"));
+
+    let mac_found = crate::app::probe_local_remote_editors_in(
+        std::slice::from_ref(&apps),
+        Some(&toolbox),
+        std::slice::from_ref(&bin),
+        true,
+    );
+    assert_eq!(
+        mac_found,
+        vec![
+            "zed".to_owned(),
+            "vscode".to_owned(),
+            "vscode-insiders".to_owned(),
+            "goland".to_owned(),
+            "rustrover".to_owned(),
+        ]
+    );
+    assert!(!mac_found.iter().any(|e| e == "file-manager"));
+
+    let linux_found = crate::app::probe_local_remote_editors_in(
+        &[],
+        None,
+        std::slice::from_ref(&bin),
+        false,
+    );
+    assert_eq!(linux_found, vec!["zed".to_owned(), "vscode".to_owned()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remote_workspace_card_replaces_finder_with_local_ssh_editors_and_fallbacks() {
+    use crate::app::types::OPENED_EXTERNAL_URLS;
+    use crate::app::{ConnectionState, RemoteOpenHost, RemoteOpenState};
+    use crate::protocol::RemoteOpenTarget;
+    use crate::ssh::ActiveSshTunnelInfo;
+
+    let _ = OPENED_EXTERNAL_URLS.take();
+    let (mut state, sent) = live();
+    state.thread_workspace_card_open = true;
+    state.environment.environment_id = "env-mac-studio".to_owned();
+    state.environment.label = "Build Studio".to_owned();
+    state.connection = ConnectionState::Connected {
+        base_url: "https://workstation.tailnet.ts.net:3773".to_owned(),
+        ws_live: true,
+    };
+    // Remote server only reports Finder (`file-manager`), and user even had it preferred locally.
+    state.available_editors = vec!["file-manager".to_owned()];
+    state.preferred_editor = Some("file-manager".to_owned());
+    state.local_remote_editors = vec!["zed".to_owned(), "cursor".to_owned(), "vscode".to_owned()];
+    state.remote_open_targets = vec![RemoteOpenTarget {
+        kind: "tailscale".to_owned(),
+        host: "workstation.tailnet.ts.net".to_owned(),
+        username: Some("alice".to_owned()),
+    }];
+    let expected_cwd = state.active_workspace_cwd().expect("fixture cwd");
+
+    let mut rt = runtime(state);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    forget(&sent);
+
+    // 1. Remote machine with SSH target must never offer "Open in Finder"; shows local SSH editor.
+    assert!(!says(&rt, "Open in Finder"));
+    assert!(says(&rt, "Open in Zed"));
+
+    // Clicking opens a local zed://ssh/... deep link without sending shell.openInEditor to remote.
+    click(&mut rt, "card-open-editor");
+    let opened = OPENED_EXTERNAL_URLS.take();
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].starts_with("zed://ssh/alice@workstation.tailnet.ts.net/"));
+    assert!(
+        !commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::OpenInEditor { .. })),
+        "remote open must launch locally via SSH URL instead of server RPC"
+    );
+
+    // Editor dropdown lists local remote-capable editors, SSH hint, and remote utilities—no Finder.
+    click(&mut rt, "card-editor-menu-toggle");
+    let ed_menu = rt.popup_menu().expect("remote editor popup");
+    assert!(!popup_has_item(ed_menu, "editor:file-manager"));
+    assert!(popup_has_item(ed_menu, "editor:zed"));
+    assert!(popup_has_item(ed_menu, "editor:cursor"));
+    assert!(popup_has_item(ed_menu, "ssh-hint"));
+    assert!(popup_has_item(ed_menu, "copy-path"));
+    assert!(popup_has_item(ed_menu, "copy-ssh"));
+    assert!(popup_has_item(ed_menu, "open-terminal"));
+
+    pick_popup(&mut rt, "editor:cursor");
+    let opened_cursor = OPENED_EXTERNAL_URLS.take();
+    assert_eq!(opened_cursor.len(), 1);
+    assert!(opened_cursor[0].starts_with("cursor://vscode-remote/ssh-remote+alice%40workstation.tailnet.ts.net/"));
+    assert!(opened_cursor[0].ends_with("?windowId=_blank"));
+    assert!(says(&rt, "Open in Cursor"));
+
+    // Copy SSH command places a safe login-shell ssh command on the clipboard.
+    click(&mut rt, "card-editor-menu-toggle");
+    pick_popup(&mut rt, "copy-ssh");
+    let ssh_cmd = clipboard.content().unwrap().text().to_owned();
+    assert!(ssh_cmd.starts_with("ssh -t -- alice@workstation.tailnet.ts.net "));
+    assert!(ssh_cmd.contains(&expected_cwd));
+
+    // 2. Active SSH tunnel overrides remoteOpenTargets even when base_url is loopback.
+    rt.update(|s, _| {
+        s.connection = ConnectionState::Connected {
+            base_url: "http://127.0.0.1:41234".to_owned(),
+            ws_live: true,
+        };
+        s.active_ssh_tunnel = Some(ActiveSshTunnelInfo {
+            destination: "admin@studio-box".to_owned(),
+            ssh_port: Some(2222),
+            local_port: 41234,
+            remote_port: 3773,
+            forwards: Vec::new(),
+        });
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.remote_open_state(),
+        RemoteOpenState::RemoteLinks(RemoteOpenHost {
+            kind: "ssh-alias".to_owned(),
+            host: "studio-box".to_owned(),
+            username: Some("admin".to_owned()),
+            ssh_port: Some(2222),
+        })
+    );
+    click(&mut rt, "card-editor-menu-toggle");
+    pick_popup(&mut rt, "copy-ssh");
+    let tunnel_cmd = clipboard.content().unwrap().text().to_owned();
+    assert!(tunnel_cmd.starts_with("ssh -p 2222 -t -- admin@studio-box "));
+
+    // 3. Remote with no SSH route falls back to "Copy workspace path" and explains why in the menu.
+    rt.update(|s, _| {
+        s.active_ssh_tunnel = None;
+        s.remote_open_targets.clear();
+        s.connection = ConnectionState::Connected {
+            base_url: "https://relay.example.com:3773".to_owned(),
+            ws_live: true,
+        };
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.remote_open_state(), RemoteOpenState::RemoteUnavailable);
+    assert!(!says(&rt, "Open in Finder"));
+    assert!(says(&rt, "Copy workspace path"));
+
+    click(&mut rt, "card-open-editor");
+    assert_eq!(clipboard.content().unwrap().text(), expected_cwd);
+
+    click(&mut rt, "card-editor-menu-toggle");
+    let no_ssh_menu = rt.popup_menu().expect("remote unavailable popup");
+    assert!(popup_has_item(no_ssh_menu, "no-ssh"));
+    assert!(popup_has_item(no_ssh_menu, "copy-path"));
+    assert!(popup_has_item(no_ssh_menu, "open-terminal"));
+    assert!(!popup_has_item(no_ssh_menu, "editor:file-manager"));
+    rt.resolve_popup(None).unwrap();
+    settle(&mut rt);
+}
+
+#[test]
+fn workspace_card_hides_git_rows_for_non_repo_and_scratch_threads() {
+    let mut state = AppState::new_with_fixtures();
+    state.thread_workspace_card_open = true;
+    state.vcs_status = Some(VcsStatus {
+        is_repo: false,
+        ..Default::default()
+    });
+    let mut rt = mount_sized(state, 1440.0, 900.0);
+
+    assert!(rt.find("card-branch-toggle").is_none());
+    assert!(rt.find("card-git-toggle").is_none());
+    assert!(rt.find("card-changes-btn").is_none());
+    assert!(rt.find("card-open-editor").is_some());
+
+    // Switching to a Git repo restores all Git controls.
+    rt.update(|s, _| {
+        s.vcs_status = Some(VcsStatus {
+            is_repo: true,
+            ref_name: Some("main".to_owned()),
+            ..Default::default()
+        });
+    });
+    settle(&mut rt);
+    assert!(rt.find("card-branch-toggle").is_some());
+    assert!(rt.find("card-git-toggle").is_some());
+    assert!(rt.find("card-changes-btn").is_some());
+
+    // Scratch / "No project" thread hides Git controls even when vcs_status has not loaded yet.
+    rt.update(|s, _| {
+        s.vcs_status = None;
+        let active_proj_id = s.active_thread().unwrap().project_id.clone();
+        let proj = s.projects.iter_mut().find(|p| p.id == active_proj_id).unwrap();
+        proj.workspace_root = "/managed/scratch".to_owned();
+        s.scratch_workspace_root = Some("/managed/scratch".to_owned());
+    });
+    settle(&mut rt);
+    assert!(rt.find("card-branch-toggle").is_none());
+    assert!(rt.find("card-git-toggle").is_none());
+    assert!(rt.find("card-changes-btn").is_none());
+}
+
+#[test]
+fn workspace_card_shows_parent_lineage_and_subagents_and_navigates() {
+    let mut state = AppState::new_with_fixtures();
+    state.thread_workspace_card_open = true;
+    let parent_id = state.active_thread().unwrap().id.clone();
+    let proj_id = state.active_thread().unwrap().project_id.clone();
+
+    let mut sub_working = test_thread("thr-card-sub-run", &proj_id, "Inspect remote auth");
+    sub_working.status = "running".to_owned();
+    sub_working.lineage = Some(Box::new(crate::protocol::ThreadLineage {
+        relationship_to_parent: Some("subagent".to_owned()),
+        parent_thread_id: Some(parent_id.clone()),
+        root_thread_id: Some(parent_id.clone()),
+        ..Default::default()
+    }));
+    let mut sub_done = test_thread("thr-card-sub-done", &proj_id, "Summarize logs");
+    sub_done.status = "idle".to_owned();
+    sub_done.lineage = Some(Box::new(crate::protocol::ThreadLineage {
+        relationship_to_parent: Some("subagent".to_owned()),
+        parent_thread_id: Some(parent_id.clone()),
+        root_thread_id: Some(parent_id.clone()),
+        ..Default::default()
+    }));
+    state.threads.push(sub_working);
+    state.threads.push(sub_done);
+
+    let mut rt = mount_sized(state, 1440.0, 900.0);
+    assert!(rt.find("card-lineage-hdr").is_some());
+    assert!(says(&rt, "Subagents"));
+    assert!(says(&rt, "1 running"));
+    assert!(rt.find("card-subagent/thr-card-sub-run").is_some());
+    assert!(rt.find("card-subagent/thr-card-sub-done").is_some());
+
+    // Clicking a subagent opens it in the right panel.
+    click(&mut rt, "card-subagent/thr-card-sub-done");
+    assert!(rt.state.is_right_panel_open());
+
+    // Viewing the child thread directly shows its Parent thread row and navigates back on click.
+    rt.update(|s, _| {
+        s.select_thread("thr-card-sub-done".to_owned());
+        s.thread_workspace_card_open = true;
+    });
+    settle(&mut rt);
+    assert!(says(&rt, "Parent thread"));
+    let parent_key = format!("card-parent/{parent_id}");
+    assert!(rt.find(&parent_key).is_some());
+    click(&mut rt, &parent_key);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some(parent_id.as_str()));
+}
