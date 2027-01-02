@@ -11,12 +11,15 @@ use url::Url;
 
 use crate::protocol::{ACCESS_TOKEN_TYPE, TimelineItem};
 use crate::storage::PersistedConnectHostSession;
-use crate::t3_connect::{CachedRelayDpopToken, make_relay_http_agent, relay_exchange_dpop_token};
+use crate::t3_connect::{
+    CachedRelayDpopToken, RELAY_SCOPE_CONNECT, RELAY_SCOPE_STATUS, TokenDeadline,
+    make_relay_http_agent, relay_exchange_dpop_token,
+};
 
 use super::dispatch::extract_rpc_failure_detail;
 use super::http::{
     ConnectOutcome, DpopExchangeError, connect_t3_connect_session, exchange_dpop_bootstrap,
-    normalize_base_url, normalize_ws_base_url, now_epoch_ms,
+    mint_t3_connect_host_session_ex, normalize_base_url, normalize_ws_base_url, now_epoch_ms,
 };
 use super::*;
 
@@ -349,8 +352,10 @@ fn a_token_said_to_last_forever_is_kept_for_a_day() {
 
     let relay = relay_exchange_dpop_token(&agent, &url, "jwt", "environment:connect", &key)
         .expect("the relay's answer is taken");
-    assert!(relay.expires_at > Instant::now());
-    assert!(relay.expires_at <= Instant::now() + DAY);
+    assert!(relay.expires_at.monotonic > Instant::now());
+    assert!(relay.expires_at.monotonic <= Instant::now() + DAY);
+    assert!(relay.expires_at.wall > std::time::SystemTime::now());
+    assert!(relay.expires_at.wall <= std::time::SystemTime::now() + DAY);
     server.join().expect("both were asked");
 }
 
@@ -1255,6 +1260,8 @@ fn dpop_exchange_error_classifies_offline_vs_revoked_cleanly() {
         "Network error contacting Clerk: failed to lookup address information: nodename nor servname provided",
         "Network error during relay DPoP token exchange: Network is unreachable",
         "Host tunnel unreachable (HTTP 530)",
+        "T3 Connect environment bootstrap failed (HTTP 403: managed_endpoint_allocation_not_ready)",
+        "Clerk auth failed (HTTP 429: Too many requests)",
     ] {
         assert!(
             matches!(
@@ -1266,6 +1273,7 @@ fn dpop_exchange_error_classifies_offline_vs_revoked_cleanly() {
     }
     for msg in [
         "Clerk auth failed (HTTP 401)",
+        "Clerk auth failed (HTTP 401: Unable to authenticate)",
         "T3 Connect environment bootstrap failed (HTTP 404: environment not found)",
     ] {
         assert!(
@@ -1276,6 +1284,394 @@ fn dpop_exchange_error_classifies_offline_vs_revoked_cleanly() {
             "{msg}"
         );
     }
+}
+
+#[test]
+fn stale_relay_token_invalid_bearer_with_transient_refresh_failure_stays_transient() {
+    let dpop_key = Arc::new(DpopKeyPair::generate().expect("generate DPoP key"));
+    let (port, server) = spawn_mock_server(2, |_, _, _| {}, move |_, req, stream| {
+        if req.path == "/v1/environments/env-1/connect" {
+            assert_eq!(req.header("authorization"), Some("DPoP stale-relay-tok"));
+            respond_json(
+                stream,
+                "401 Unauthorized",
+                &json!({
+                    "_tag": "RelayAuthInvalidError",
+                    "code": "auth_invalid",
+                    "reason": "invalid_bearer",
+                    "traceId": "trace-stale",
+                }),
+            );
+        } else if req.path.starts_with("/v1/client/sessions/sess-1/tokens/t3-relay") {
+            respond_json(
+                stream,
+                "503 Service Unavailable",
+                &json!({
+                    "errors": [{ "message": "Clerk temporarily unavailable" }]
+                }),
+            );
+        } else {
+            panic!("unexpected request: {}", req.path);
+        }
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let mut h = T3ConnectHarness::new(
+        base.clone(),
+        5,
+        PersistedCloudAccount {
+            client_token: "clerk-client-tok".to_owned(),
+            session_id: "sess-1".to_owned(),
+            email: "dev@example.com".to_owned(),
+            account_id: "user_1".to_owned(),
+        },
+        Arc::clone(&dpop_key),
+    );
+    h.relay_cache = Some(CachedRelayDpopToken {
+        access_token: "stale-relay-tok".to_owned(),
+        expires_at: TokenDeadline::after(Duration::from_secs(1800)),
+        scope: format!("{RELAY_SCOPE_STATUS} {RELAY_SCOPE_CONNECT}"),
+        relay_url: base,
+        dpop_thumbprint: dpop_key.thumbprint().to_owned(),
+        account_id: "user_1".to_owned(),
+    });
+
+    let res = mint_t3_connect_host_session_ex(
+        &h.relay_agent,
+        &h.cfg,
+        &mut h.account,
+        &mut h.latest_client_token,
+        &h.dpop_key,
+        "env-1",
+        "Mac Studio",
+        &mut h.relay_cache,
+        false,
+        None,
+        &h.sink,
+    );
+    match res {
+        Err(DpopExchangeError::Transient(msg)) => {
+            assert!(
+                msg.contains("HTTP 503"),
+                "expected Clerk 503 to surface as transient error, got: {msg}"
+            );
+        }
+        Err(DpopExchangeError::Revoked(msg)) => {
+            panic!("transient refresh error after stale invalid_bearer must NOT revoke session: {msg}");
+        }
+        Err(DpopExchangeError::ApprovalPending) => panic!("unexpected approval pending"),
+        Ok(_) => panic!("expected transient error"),
+    }
+    assert!(
+        h.relay_cache.is_none(),
+        "rejected cached relay token must remain cleared after failed refresh"
+    );
+    server.join().expect("server thread finished");
+}
+
+#[test]
+fn stale_relay_token_invalid_bearer_with_permanent_clerk_error_surfaces_clerk_error() {
+    let dpop_key = Arc::new(DpopKeyPair::generate().expect("generate DPoP key"));
+    let (port, server) = spawn_mock_server(2, |_, _, _| {}, move |_, req, stream| {
+        if req.path == "/v1/environments/env-1/connect" {
+            respond_json(
+                stream,
+                "401 Unauthorized",
+                &json!({
+                    "_tag": "RelayAuthInvalidError",
+                    "code": "auth_invalid",
+                    "reason": "invalid_bearer",
+                }),
+            );
+        } else if req.path.starts_with("/v1/client/sessions/sess-1/tokens/t3-relay") {
+            respond_json(
+                stream,
+                "401 Unauthorized",
+                &json!({
+                    "errors": [{ "long_message": "Session revoked remotely" }]
+                }),
+            );
+        } else {
+            panic!("unexpected request: {}", req.path);
+        }
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let mut h = T3ConnectHarness::new(
+        base.clone(),
+        5,
+        PersistedCloudAccount {
+            client_token: "clerk-client-tok".to_owned(),
+            session_id: "sess-1".to_owned(),
+            email: "dev@example.com".to_owned(),
+            account_id: "user_1".to_owned(),
+        },
+        Arc::clone(&dpop_key),
+    );
+    h.relay_cache = Some(CachedRelayDpopToken {
+        access_token: "stale-relay-tok".to_owned(),
+        expires_at: TokenDeadline::after(Duration::from_secs(1800)),
+        scope: format!("{RELAY_SCOPE_STATUS} {RELAY_SCOPE_CONNECT}"),
+        relay_url: base,
+        dpop_thumbprint: dpop_key.thumbprint().to_owned(),
+        account_id: "user_1".to_owned(),
+    });
+
+    let res = mint_t3_connect_host_session_ex(
+        &h.relay_agent,
+        &h.cfg,
+        &mut h.account,
+        &mut h.latest_client_token,
+        &h.dpop_key,
+        "env-1",
+        "Mac Studio",
+        &mut h.relay_cache,
+        false,
+        None,
+        &h.sink,
+    );
+    match res {
+        Err(DpopExchangeError::Revoked(msg)) => {
+            assert!(
+                msg.contains("Clerk auth failed (HTTP 401: Session revoked remotely)"),
+                "expected true Clerk 401 reason instead of masked invalid_bearer, got: {msg}"
+            );
+        }
+        other => panic!("expected Revoked with Clerk error, got: {}", other.is_ok()),
+    }
+    server.join().expect("server thread finished");
+}
+
+#[test]
+fn sleep_expired_cached_relay_token_is_refreshed_before_calling_connect() {
+    let dpop_key = Arc::new(DpopKeyPair::generate().expect("generate DPoP key"));
+    let connect_calls = Arc::new(AtomicUsize::new(0));
+    let connect_calls_srv = Arc::clone(&connect_calls);
+    let (port, server) = spawn_mock_server(5, |_, _, _| {}, move |port, req, stream| {
+        let base = format!("http://127.0.0.1:{port}");
+        let ws_base = format!("ws://127.0.0.1:{port}");
+        if req.path.starts_with("/v1/client/sessions/sess-1/tokens/t3-relay") {
+            respond_ok(stream, &json!({ "jwt": "fresh-clerk-jwt" }));
+        } else if req.path == "/v1/client/dpop-token" {
+            respond_ok(
+                stream,
+                &json!({
+                    "access_token": "fresh-relay-tok",
+                    "issued_token_type": ACCESS_TOKEN_TYPE,
+                    "token_type": "DPoP",
+                    "expires_in": 1800,
+                    "scope": format!("{RELAY_SCOPE_STATUS} {RELAY_SCOPE_CONNECT}"),
+                }),
+            );
+        } else if req.path == "/v1/environments/env-1/connect" {
+            connect_calls_srv.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                req.header("authorization"),
+                Some("DPoP fresh-relay-tok"),
+                "must NOT send wall-clock-expired cached relay token after sleep"
+            );
+            respond_ok(
+                stream,
+                &json!({
+                    "environmentId": "env-1",
+                    "endpoint": {
+                        "httpBaseUrl": base,
+                        "wsBaseUrl": format!("{ws_base}/ws"),
+                        "providerKind": "cloudflare_tunnel"
+                    },
+                    "credential": "boot-cred-after-sleep"
+                }),
+            );
+        } else if req.path == "/.well-known/t3/environment" {
+            respond_ok(
+                stream,
+                &json!({
+                    "environmentId": "env-1",
+                    "label": "Mac Studio",
+                    "platform": { "os": "darwin", "arch": "arm64" },
+                    "serverVersion": "1.0.0",
+                    "capabilities": {}
+                }),
+            );
+        } else if req.path == "/oauth/token" {
+            respond_ok(
+                stream,
+                &json!({
+                    "access_token": "host-dpop-tok",
+                    "token_type": "DPoP",
+                    "expires_in": 3600
+                }),
+            );
+        } else {
+            panic!("unexpected request: {}", req.path);
+        }
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let mut h = T3ConnectHarness::new(
+        base.clone(),
+        5,
+        PersistedCloudAccount {
+            client_token: "clerk-client-tok".to_owned(),
+            session_id: "sess-1".to_owned(),
+            email: "dev@example.com".to_owned(),
+            account_id: "user_1".to_owned(),
+        },
+        Arc::clone(&dpop_key),
+    );
+    // Monotonic Instant is still 25m ahead (simulating macOS sleep pause), while wall clock expired.
+    h.relay_cache = Some(CachedRelayDpopToken {
+        access_token: "pre-sleep-relay-tok".to_owned(),
+        expires_at: TokenDeadline {
+            monotonic: Instant::now() + Duration::from_secs(1500),
+            wall: std::time::SystemTime::now() - Duration::from_secs(300),
+        },
+        scope: format!("{RELAY_SCOPE_STATUS} {RELAY_SCOPE_CONNECT}"),
+        relay_url: base,
+        dpop_thumbprint: dpop_key.thumbprint().to_owned(),
+        account_id: "user_1".to_owned(),
+    });
+
+    let (_, _, _, descriptor, access_token, _) = mint_t3_connect_host_session_ex(
+        &h.relay_agent,
+        &h.cfg,
+        &mut h.account,
+        &mut h.latest_client_token,
+        &h.dpop_key,
+        "env-1",
+        "Mac Studio",
+        &mut h.relay_cache,
+        false,
+        None,
+        &h.sink,
+    )
+    .expect("sleep-expired cached relay token should refresh cleanly");
+    assert_eq!(descriptor.environment_id, "env-1");
+    assert_eq!(access_token, "host-dpop-tok");
+    assert_eq!(connect_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        h.relay_cache.as_ref().map(|c| c.access_token.as_str()),
+        Some("fresh-relay-tok")
+    );
+    server.join().expect("server thread finished");
+}
+
+#[test]
+fn stale_relay_token_invalid_bearer_refreshes_and_recovers_on_retry() {
+    let dpop_key = Arc::new(DpopKeyPair::generate().expect("generate DPoP key"));
+    let connect_calls = Arc::new(AtomicUsize::new(0));
+    let connect_calls_srv = Arc::clone(&connect_calls);
+    let (port, server) = spawn_mock_server(6, |_, _, _| {}, move |port, req, stream| {
+        let base = format!("http://127.0.0.1:{port}");
+        let ws_base = format!("ws://127.0.0.1:{port}");
+        if req.path == "/v1/environments/env-1/connect" {
+            let n = connect_calls_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                assert_eq!(req.header("authorization"), Some("DPoP rotated-relay-tok"));
+                respond_json(
+                    stream,
+                    "401 Unauthorized",
+                    &json!({
+                        "_tag": "RelayAuthInvalidError",
+                        "code": "auth_invalid",
+                        "reason": "invalid_bearer",
+                    }),
+                );
+            } else {
+                assert_eq!(req.header("authorization"), Some("DPoP fresh-relay-tok"));
+                respond_ok(
+                    stream,
+                    &json!({
+                        "environmentId": "env-1",
+                        "endpoint": {
+                            "httpBaseUrl": base,
+                            "wsBaseUrl": format!("{ws_base}/ws"),
+                            "providerKind": "cloudflare_tunnel"
+                        },
+                        "credential": "boot-cred-retry"
+                    }),
+                );
+            }
+        } else if req.path.starts_with("/v1/client/sessions/sess-1/tokens/t3-relay") {
+            respond_ok(stream, &json!({ "jwt": "fresh-clerk-jwt" }));
+        } else if req.path == "/v1/client/dpop-token" {
+            respond_ok(
+                stream,
+                &json!({
+                    "access_token": "fresh-relay-tok",
+                    "issued_token_type": ACCESS_TOKEN_TYPE,
+                    "token_type": "DPoP",
+                    "expires_in": 1800,
+                    "scope": format!("{RELAY_SCOPE_STATUS} {RELAY_SCOPE_CONNECT}"),
+                }),
+            );
+        } else if req.path == "/.well-known/t3/environment" {
+            respond_ok(
+                stream,
+                &json!({
+                    "environmentId": "env-1",
+                    "label": "Mac Studio",
+                    "platform": { "os": "darwin", "arch": "arm64" },
+                    "serverVersion": "1.0.0",
+                    "capabilities": {}
+                }),
+            );
+        } else if req.path == "/oauth/token" {
+            respond_ok(
+                stream,
+                &json!({
+                    "access_token": "host-dpop-tok-2",
+                    "token_type": "DPoP",
+                    "expires_in": 3600
+                }),
+            );
+        } else {
+            panic!("unexpected request: {}", req.path);
+        }
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let mut h = T3ConnectHarness::new(
+        base.clone(),
+        5,
+        PersistedCloudAccount {
+            client_token: "clerk-client-tok".to_owned(),
+            session_id: "sess-1".to_owned(),
+            email: "dev@example.com".to_owned(),
+            account_id: "user_1".to_owned(),
+        },
+        Arc::clone(&dpop_key),
+    );
+    h.relay_cache = Some(CachedRelayDpopToken {
+        access_token: "rotated-relay-tok".to_owned(),
+        expires_at: TokenDeadline::after(Duration::from_secs(1800)),
+        scope: format!("{RELAY_SCOPE_STATUS} {RELAY_SCOPE_CONNECT}"),
+        relay_url: base,
+        dpop_thumbprint: dpop_key.thumbprint().to_owned(),
+        account_id: "user_1".to_owned(),
+    });
+
+    let (_, _, _, _, access_token, _) = mint_t3_connect_host_session_ex(
+        &h.relay_agent,
+        &h.cfg,
+        &mut h.account,
+        &mut h.latest_client_token,
+        &h.dpop_key,
+        "env-1",
+        "Mac Studio",
+        &mut h.relay_cache,
+        false,
+        None,
+        &h.sink,
+    )
+    .expect("invalid_bearer on rotated relay token should refresh and succeed");
+    assert_eq!(access_token, "host-dpop-tok-2");
+    assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        h.relay_cache.as_ref().map(|c| c.access_token.as_str()),
+        Some("fresh-relay-tok")
+    );
+    server.join().expect("server thread finished");
 }
 
 #[test]
