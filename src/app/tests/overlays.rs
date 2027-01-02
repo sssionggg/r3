@@ -600,6 +600,65 @@ fn start_github_hub_setup_launches_least_privilege_agent_in_scratch() {
 }
 
 #[test]
+fn settings_scheduled_task_full_access_toggle_enables_github_setup_full_access() {
+    let (mut state, sent) = live();
+    on_github(&mut state);
+    state.open_modal(ActiveModal::Settings);
+    state.settings_tab = SettingsTab::General;
+    let mut rt = sized(state, 1200.0, 900.0);
+    sent_to_server(&sent);
+
+    // Searchable from Settings search by GitHub / scheduled task keywords.
+    rt.update(|s, _| s.settings_search = TextEdit::new("github scheduled"));
+    settle(&mut rt);
+    assert!(
+        rt.find("settings-match/settings-scheduled-tasks-full-access").is_some(),
+        "Settings search must index the scheduled-task full access toggle"
+    );
+    click(&mut rt, "settings-match/settings-scheduled-tasks-full-access");
+    assert_eq!(rt.state.settings_tab, SettingsTab::General);
+
+    // Off by default; clicking the toggle enables full access for scheduled tasks and GitHub setup.
+    assert!(!rt.state.persisted.scheduled_tasks_allow_full_access);
+    click(&mut rt, "settings-scheduled-tasks-full-access");
+    assert!(rt.state.persisted.scheduled_tasks_allow_full_access);
+
+    // Launching GitHub → Hub setup now uses `full-access` and reports it in the setup context.
+    rt.update(|s, _| {
+        assert!(s.start_github_hub_setup());
+    });
+    let launch = sent_to_server(&sent)
+        .into_iter()
+        .find_map(|c| match c {
+            ClientCommand::LaunchThread(req) => Some(req),
+            _ => None,
+        })
+        .expect("launches full-access GitHub setup thread");
+    assert_eq!(launch.runtime_mode, "full-access");
+    let prompt = launch.initial_prompt.as_deref().unwrap_or_default();
+    assert!(prompt.contains("full-access"), "{prompt}");
+
+    // If the provider does not support `full-access`, fall back to least-privilege mode safely.
+    rt.update(|s, _| {
+        for p in &mut s.providers {
+            p.supported_runtime_modes = vec![
+                "approval-required".to_owned(),
+                "auto-accept-edits".to_owned(),
+            ];
+        }
+        assert!(s.start_github_hub_setup());
+    });
+    let fallback = sent_to_server(&sent)
+        .into_iter()
+        .find_map(|c| match c {
+            ClientCommand::LaunchThread(req) => Some(req),
+            _ => None,
+        })
+        .expect("launches fallback thread when provider lacks full-access");
+    assert_eq!(fallback.runtime_mode, "auto-accept-edits");
+}
+
+#[test]
 fn background_launch_toast_centers_above_hub_composer_opens_sheet_and_pulses_working_pill() {
     let mut state = AppState::new_with_fixtures();
     state.switch_tab(WorkspaceTab::Master);

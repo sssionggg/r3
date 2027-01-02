@@ -475,7 +475,53 @@ fn access_field(s: &AppState, k: &Kit) -> El {
         } else {
             note(detail, k)
         };
-        return labelled("Access", body, k)
+        let mut content = col().w_full().gap(6.0).child(body);
+        if let Some(bound_thr) = bound {
+            let can_operate = s.can("orchestration:operate") && !s.new_task.saving;
+            let bound_tid_toggle = bound_tid.to_owned();
+            let bound_tid_open = bound_tid.to_owned();
+            let mut actions = row().gap(8.0).center_y().flex_wrap();
+            if effective_mode == "full-access" {
+                let restricted = s.least_privilege_automation_mode(Some(&bound_thr.model_selection));
+                let restricted_label = crate::ui::theme::runtime_mode_label(restricted);
+                actions = actions.child(
+                    small_button(
+                        "sched-new-access/bound-restrict",
+                        format!("Switch thread to {restricted_label}"),
+                        ButtonVariant::Outline,
+                    )
+                    .disabled(!can_operate)
+                    .on_press(move |s: &mut AppState| {
+                        s.set_bound_task_thread_runtime_mode(&bound_tid_toggle, restricted);
+                    })
+                    .build(k),
+                );
+            } else if s.provider_supports_runtime_mode(Some(&bound_thr.model_selection), "full-access") {
+                actions = actions.child(
+                    small_button(
+                        "sched-new-access/bound-full-access",
+                        "Allow full access on thread",
+                        ButtonVariant::Outline,
+                    )
+                    .disabled(!can_operate)
+                    .on_press(move |s: &mut AppState| {
+                        s.set_bound_task_thread_runtime_mode(&bound_tid_toggle, "full-access");
+                    })
+                    .build(k),
+                );
+            }
+            actions = actions.child(
+                small_button("sched-new-access/bound-open-thread", "Open thread", ButtonVariant::Ghost)
+                    .disabled(s.new_task.saving)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.select_thread(bound_tid_open.clone());
+                        s.apply_pending_layout_effects(tx);
+                    })
+                    .build(k),
+            );
+            content = content.child(actions);
+        }
+        return labelled("Access", content, k)
             .key("sched-new-access")
             .w_full();
     }
