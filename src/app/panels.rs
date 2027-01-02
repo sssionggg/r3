@@ -4291,6 +4291,7 @@ impl AppState {
                 self.master.mention_open = false;
                 self.master.switch_menu_open = false;
                 self.ensure_master_subscribed();
+                self.ensure_hub_scheduled_tasks_subscribed();
                 self.refresh_open_pull_requests_if_stale();
                 self.prefetch_recent_master_previews();
                 self.sync_top_master_sheet_native_thread();
@@ -5248,6 +5249,30 @@ impl AppState {
             self.scheduled_tasks_subscribed = true;
             self.send_live(ClientCommand::SubscribeWorkflows);
             self.send_live(ClientCommand::SubscribeScheduledTasks);
+        }
+    }
+
+    /// Ensures scheduled tasks are subscribed on the focused server and every live pooled server
+    /// so Hub knows which threads belong to `r3-hub` feeder automations immediately.
+    pub(super) fn ensure_hub_scheduled_tasks_subscribed(&mut self) {
+        if self.connection.is_live() && !self.scheduled_tasks_subscribed {
+            self.scheduled_tasks_subscribed = true;
+            if self.scheduled_tasks_feed != FeedState::Ready {
+                self.scheduled_tasks_feed = FeedState::Loading;
+            }
+            self.send_live(ClientCommand::SubscribeScheduledTasks);
+        }
+        for other in self.other_servers.list_mut() {
+            if other.reach == super::Reach::Live
+                && !other.live.scheduled_tasks_subscribed
+                && let Some(bridge) = other.bridge.as_ref()
+            {
+                other.live.scheduled_tasks_subscribed = true;
+                if other.live.scheduled_tasks_feed != FeedState::Ready {
+                    other.live.scheduled_tasks_feed = FeedState::Loading;
+                }
+                bridge.send(ClientCommand::SubscribeScheduledTasks);
+            }
         }
     }
 

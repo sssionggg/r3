@@ -3360,6 +3360,7 @@ impl AppState {
     /// `apps/desktop/src/ipc/methods/notificationBadge.ts`.
     pub fn dock_badge_count(&self) -> u32 {
         let asks = self.child_asks();
+        let focused_env = master_feed::norm_env_id(&self.environment.environment_id);
         let count = self
             .threads
             .iter()
@@ -3367,8 +3368,9 @@ impl AppState {
                 !self.is_master_thread(&t.id)
                     && t.is_in_inbox()
                     && (t.needs_attention()
-                        || self.thread_completed_unseen.contains(&t.id)
-                        || asks.contains_key(t.id.as_str()))
+                        || asks.contains_key(t.id.as_str())
+                        || (self.thread_completed_unseen.contains(&t.id)
+                            && !self.is_hub_feeder_automation_thread(&focused_env, t)))
             })
             .count()
             + self.threads_to_look_at_elsewhere();

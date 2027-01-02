@@ -377,6 +377,7 @@ impl OtherServer {
     fn close(&mut self) {
         self.sent.clear();
         self.joined = false;
+        self.live.scheduled_tasks_subscribed = false;
         if let Some(bridge) = self.bridge.take() {
             bridge.retire();
         }
@@ -2072,6 +2073,10 @@ impl AppState {
                 server.live.scheduled_tasks = res.tasks;
                 server.live.scheduled_tasks_zone = res.time_zone;
                 server.live.scheduled_tasks_feed = FeedState::Ready;
+                server.live.scheduled_tasks_subscribed = true;
+                self.master_feed.bump();
+                self.dock_badge_cache_key = None;
+                self.sync_dock_badge();
                 return;
             }
             ClientEvent::ScheduledTasksFailed(err) => {
@@ -2783,6 +2788,14 @@ impl AppState {
                     clear_prefetches = true;
                     None
                 } else {
+                    if self.active_tab == super::WorkspaceTab::Master
+                        && !server.live.scheduled_tasks_subscribed
+                        && let Some(bridge) = server.bridge.as_ref()
+                    {
+                        server.live.scheduled_tasks_subscribed = true;
+                        server.live.scheduled_tasks_feed = FeedState::Loading;
+                        bridge.send(ClientCommand::SubscribeScheduledTasks);
+                    }
                     if is_home_env {
                         resubscribe_home_master = true;
                     }
@@ -2851,6 +2864,15 @@ impl AppState {
                     && !server.live.prs_loaded_once
                     && server.live.pr_refresh_epoch == 0
                     && server.live.pull_requests.is_empty();
+                if self.active_tab == super::WorkspaceTab::Master
+                    && server.reach == Reach::Live
+                    && !server.live.scheduled_tasks_subscribed
+                    && let Some(bridge) = server.bridge.as_ref()
+                {
+                    server.live.scheduled_tasks_subscribed = true;
+                    server.live.scheduled_tasks_feed = FeedState::Loading;
+                    bridge.send(ClientCommand::SubscribeScheduledTasks);
+                }
                 if is_home_env {
                     resubscribe_home_master = true;
                 }
@@ -3265,7 +3287,8 @@ impl AppState {
                     .filter(|t| {
                         t.needs_attention()
                             || asks.contains_key(t.id.as_str())
-                            || self.is_unseen_elsewhere(server, t)
+                            || (self.is_unseen_elsewhere(server, t)
+                                && !self.is_hub_feeder_automation_thread(&server.id, t))
                     })
                     .count()
             })

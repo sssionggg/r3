@@ -524,8 +524,14 @@ impl AppState {
     pub(super) fn note_finished_run(&mut self, thread_id: &str) {
         if self.is_looking_at(thread_id) {
             self.mark_thread_visited(thread_id);
-        } else if !self.thread_by_id(thread_id).is_some_and(has_nothing_to_show) {
-            self.thread_completed_unseen.insert(thread_id.to_owned());
+        } else {
+            let env_id = self.environment.environment_id.clone();
+            let quiet = self.thread_by_id(thread_id).is_some_and(|t| {
+                has_nothing_to_show(t) || self.is_hub_feeder_automation_thread(&env_id, t)
+            });
+            if !quiet {
+                self.thread_completed_unseen.insert(thread_id.to_owned());
+            }
         }
     }
 

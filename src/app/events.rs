@@ -1060,6 +1060,11 @@ impl AppState {
                     _ => {}
                 }
                 if ws_live {
+                    if !self.scheduled_tasks_subscribed {
+                        self.scheduled_tasks_subscribed = true;
+                        self.scheduled_tasks_feed = FeedState::Loading;
+                        self.send_live(ClientCommand::SubscribeScheduledTasks);
+                    }
                     self.ensure_active_workspace_snapshot(false);
                     self.mark_usage_bar_dirty();
                 }
@@ -1335,6 +1340,11 @@ impl AppState {
                 }
                 self.thread_changes_socket(live);
                 if live {
+                    if !self.scheduled_tasks_subscribed {
+                        self.scheduled_tasks_subscribed = true;
+                        self.scheduled_tasks_feed = FeedState::Loading;
+                        self.send_live(ClientCommand::SubscribeScheduledTasks);
+                    }
                     if !self.threads.is_empty() {
                         self.try_deliver_pending_wake_recap();
                     }

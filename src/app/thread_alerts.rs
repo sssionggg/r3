@@ -225,6 +225,11 @@ impl AppState {
         if alert_why == Why::Finished && unseen == Some(false) {
             return;
         }
+        // Hub-feeder automations emit their own `Hub · ...` alerts for `decide` cards; don't
+        // spam generic "Finished" banners on quiet polls or webhook runs.
+        if why == Why::Finished && self.is_hub_feeder_automation_thread(&key.env_id, thread) {
+            return;
+        }
         let title = match why {
             Why::Finished => "Finished".to_owned(),
             Why::PlanReady => "Plan ready".to_owned(),

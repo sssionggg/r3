@@ -29,9 +29,9 @@ use crate::hub_events::{
 };
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, PendingBackgroundTaskSummary, ProjectEntry,
-    ProjectShell, PullRequestEntry, ServerProvider, ThreadShell, TimelineItem, ToolActivityKind,
-    VcsRef, is_runtime_request_pending, looks_like_shell_command, parse_iso8601_utc_ms,
-    single_line_title, summarize_command_activity,
+    ProjectShell, PullRequestEntry, ScheduledTaskSummary, ServerProvider, ThreadShell,
+    TimelineItem, ToolActivityKind, VcsRef, is_runtime_request_pending, looks_like_shell_command,
+    parse_iso8601_utc_ms, single_line_title, summarize_command_activity,
 };
 use crate::storage::{app_file_path, load_json_from, write_private_atomic};
 use crate::tracked::TrackedVec;
@@ -505,8 +505,13 @@ pub(crate) fn norm_env_id(env_id: &str) -> String {
 
 /// When a thread's last run ended, or else when it last changed.
 fn completed_ms_of(thr: &ThreadShell) -> Option<i64> {
-    thr.latest_result_completed_at()
-        .or(thr.latest_run_completed_at.as_deref())
+    let result_at = if thr.latest_run_quiet == Some(true) {
+        thr.latest_result_completed_at()
+    } else {
+        thr.latest_result_completed_at()
+            .or(thr.latest_run_completed_at.as_deref())
+    };
+    result_at
         .and_then(parse_iso8601_utc_ms)
         .or_else(|| {
             let message = thr.latest_visible_message.as_deref()?;
@@ -514,6 +519,31 @@ fn completed_ms_of(thr: &ThreadShell) -> Option<i64> {
         })
         .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
         .or_else(|| parse_iso8601_utc_ms(&thr.created_at))
+}
+
+/// Whether the latest turn on `thr` was manually authored by a user rather than fired by a
+/// scheduled task (allowing manual follow-up turns in a bound Hub-feeder automation thread to
+/// surface normally until the next scheduled run).
+fn latest_turn_was_user_authored(thr: &ThreadShell) -> bool {
+    let Some(authored_ms) = thr
+        .latest_user_authored_message_at
+        .as_deref()
+        .and_then(parse_iso8601_utc_ms)
+    else {
+        return false;
+    };
+    let latest_user_ms = thr
+        .latest_user_message_at
+        .as_deref()
+        .and_then(parse_iso8601_utc_ms);
+    if latest_user_ms.is_some_and(|u| u > authored_ms) {
+        return false;
+    }
+    let latest_req_ms = thr
+        .latest_run_requested_at
+        .as_deref()
+        .and_then(parse_iso8601_utc_ms);
+    !latest_req_ms.is_some_and(|req| req > authored_ms.saturating_add(5_000))
 }
 
 fn running_sort_ms_for_thread(thr: &ThreadShell, fallback_ms: i64) -> i64 {
@@ -1330,6 +1360,9 @@ pub struct MasterFeedState {
     /// Latest suppressed run per `(env_id, thread_id)` for threads whose completion emitted
     /// custom Hub events with `keep_thread_row != Some(true)`.
     suppressed_runs: HashMap<(String, String), (Option<String>, i64)>,
+    /// Latest run per `(env_id, thread_id)` that explicitly passed `keep_thread_row: true` so a
+    /// Hub-feeder automation can opt a specific run back into the Hub stream.
+    explicitly_kept_runs: HashMap<(String, String), (Option<String>, i64)>,
     /// Whose rows the stream shows.
     pub from: HubFrom,
     /// The menu of the composer's recipient is open.
@@ -1448,6 +1481,7 @@ impl Default for MasterFeedState {
             processed_hub_messages: VecDeque::new(),
             processed_hub_message_set: HashSet::new(),
             suppressed_runs: HashMap::new(),
+            explicitly_kept_runs: HashMap::new(),
             from: HubFrom::default(),
             to_menu_open: false,
             expanded_folds: HashSet::new(),
@@ -1599,6 +1633,53 @@ impl MasterFeedState {
                 .map(|(k, _)| k.clone())
         {
             self.suppressed_runs.remove(&oldest);
+        }
+    }
+
+    fn record_explicitly_kept_run(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        run_id: Option<String>,
+        happened_ms: i64,
+    ) {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        self.explicitly_kept_runs
+            .entry(key)
+            .and_modify(|cur| {
+                if happened_ms >= cur.1 {
+                    *cur = (run_id.clone(), happened_ms);
+                }
+            })
+            .or_insert((run_id, happened_ms));
+        if self.explicitly_kept_runs.len() > MAX_SUPPRESSED_RUNS
+            && let Some(oldest) = self
+                .explicitly_kept_runs
+                .iter()
+                .min_by_key(|(_, (_, ms))| *ms)
+                .map(|(k, _)| k.clone())
+        {
+            self.explicitly_kept_runs.remove(&oldest);
+        }
+    }
+
+    pub fn is_thread_run_explicitly_kept(
+        &self,
+        env_id: &str,
+        thread_id: &str,
+        latest_run_id: Option<&str>,
+        row_sort_ms: i64,
+    ) -> bool {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        let Some((kept_run, kept_ms)) = self.explicitly_kept_runs.get(&key) else {
+            return false;
+        };
+        match (
+            kept_run.as_deref().filter(|s| !s.is_empty()),
+            latest_run_id.filter(|s| !s.is_empty()),
+        ) {
+            (Some(kr), Some(lr)) => kr == lr,
+            _ => row_sort_ms <= kept_ms.saturating_add(5_000),
         }
     }
 
@@ -1787,6 +1868,7 @@ impl MasterFeedState {
         self.processed_hub_messages.clear();
         self.processed_hub_message_set.clear();
         self.suppressed_runs.clear();
+        self.explicitly_kept_runs.clear();
         self.custom_scan_prefetched.clear();
         self.seeded_envs.clear();
         self.pr_seeded_envs.clear();
@@ -1839,6 +1921,7 @@ impl MasterFeedState {
         self.processed_hub_message_set
             .retain(|k| !k.starts_with(&msg_prefix) && !k.starts_with(&prev_prefix));
         self.suppressed_runs.retain(|(e, _), _| e != &env);
+        self.explicitly_kept_runs.retain(|(e, _), _| e != &env);
         self.custom_scan_prefetched.retain(|(e, _, _)| e != &env);
         self.seeded_envs.remove(&env);
         self.pr_seeded_envs.remove(&env);
@@ -1955,6 +2038,7 @@ impl MasterFeedState {
             self.custom_events = TrackedVec::from(next);
         }
         self.suppressed_runs.retain(|_, (_, ms)| *ms >= cutoff);
+        self.explicitly_kept_runs.retain(|_, (_, ms)| *ms >= cutoff);
     }
 
     pub fn clear_needs_you_hover_freeze(&mut self) {
@@ -2243,6 +2327,17 @@ impl AppState {
         if thread.deleted_at.is_some() || thread.is_archived() || !thread.is_listed() {
             return;
         }
+        // Hub-feeder automations emit structured `r3-hub` cards instead of generic finished rows.
+        // Still scan/prefetch their reply for `r3-hub` blocks while avoiding cluttering the
+        // journal with no-op completion entries.
+        if why == Why::Finished
+            && !thread.needs_attention()
+            && self.is_hub_feeder_automation_thread(&key.env_id, &thread)
+        {
+            self.scan_thread_preview_or_prefetch_hub_events(&key.env_id, &key.thread_id, true, true);
+            self.master_feed.bump();
+            return;
+        }
         // Trigger bounded snapshot hydration whenever a thread enters waiting-on-user so inline
         // approvals and questions display full commands/options within ~100ms.
         if why == Why::NeedsYou && thread.is_waiting_on_user() {
@@ -2495,9 +2590,12 @@ impl AppState {
             ) || thr.latest_run_stop_requested == Some(true);
             let woke_ms = self.unseen_snooze_wake_ms_in_env(&env, thr);
             let run_id = thr.latest_run_id.as_deref().map(str::to_owned);
-            let completed_at = thr
-                .latest_result_completed_at()
-                .or(thr.latest_run_completed_at.as_deref());
+            let completed_at = if thr.latest_run_quiet == Some(true) {
+                thr.latest_result_completed_at()
+            } else {
+                thr.latest_result_completed_at()
+                    .or(thr.latest_run_completed_at.as_deref())
+            };
             let kind = if let Some(woke_at_ms) = woke_ms {
                 Some((MasterFeedKind::Woke { woke_at_ms }, woke_at_ms))
             } else if thr.has_actionable_plan() {
@@ -2512,7 +2610,11 @@ impl AppState {
                     .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
                     .unwrap_or_else(now_epoch_ms);
                 Some((MasterFeedKind::Failed { run_id }, ts))
-            } else if unread && !is_cancelled_or_stopped && completed_at.is_some() {
+            } else if unread
+                && !is_cancelled_or_stopped
+                && completed_at.is_some()
+                && !self.is_hub_feeder_automation_thread(&env, thr)
+            {
                 let ts = completed_at
                     .and_then(parse_iso8601_utc_ms)
                     .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
@@ -4805,6 +4907,91 @@ impl AppState {
         self.master_feed.bump();
     }
 
+    /// Scheduled tasks loaded for `env_id` (either the focused server or a pooled `OtherServer`).
+    pub(crate) fn scheduled_tasks_in_env(&self, env_id: &str) -> &[ScheduledTaskSummary] {
+        let env = norm_env_id(env_id);
+        if norm_env_id(&self.environment.environment_id) == env {
+            &self.scheduled_tasks
+        } else if let Some(other) = self.other_servers.get(&env) {
+            &other.live.scheduled_tasks
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether `thr` on `env_id` is currently acting as a background `r3-hub` feeder automation
+    /// whose own thread row should stay out of Hub (unless it fails, asks for user action, is
+    /// explicitly opened, or the user manually authored its latest turn).
+    pub(crate) fn is_hub_feeder_automation_thread(&self, env_id: &str, thr: &ThreadShell) -> bool {
+        if latest_turn_was_user_authored(thr) {
+            return false;
+        }
+        let env = norm_env_id(env_id);
+        let tasks = self.scheduled_tasks_in_env(&env);
+        if tasks.is_empty() {
+            return false;
+        }
+        if !self.timeline_slice_is_stale_for_thread(&env, thr) {
+            let slice = self.timeline_slice_in_env(&env, &thr.id);
+            if let Some(TimelineItem::UserMessage { automation, .. }) = slice
+                .iter()
+                .rev()
+                .find(|it| matches!(it, TimelineItem::UserMessage { .. }))
+            {
+                match automation.as_deref() {
+                    None => return false,
+                    Some(auto) => {
+                        if let Some(tid) = auto.scheduled_task_id.as_deref() {
+                            return tasks
+                                .iter()
+                                .any(|t| t.id == tid && t.suppresses_hub_thread_row());
+                        }
+                    }
+                }
+            }
+        }
+        if tasks
+            .iter()
+            .any(|t| t.suppresses_hub_thread_row() && t.bound_thread_id() == Some(thr.id.as_str()))
+        {
+            return true;
+        }
+        thr.latest_user_authored_message_at.is_none()
+            && tasks.iter().any(|t| {
+                t.suppresses_hub_thread_row()
+                    && t.bound_thread_id().is_none()
+                    && t.project_id == thr.project_id
+                    && t.title == thr.title
+            })
+    }
+
+    /// Whether a thread's generic Hub row is suppressed for this run (either because the run
+    /// emitted `r3-hub` events with `keep_thread_row != true`, or because it is a Hub-feeder
+    /// automation thread that hasn't explicitly opted into `keep_thread_row: true` or been marked
+    /// unread by the user).
+    pub(crate) fn is_hub_thread_suppressed(
+        &self,
+        env_id: &str,
+        thr: &ThreadShell,
+        row_sort_ms: i64,
+    ) -> bool {
+        if self.master_feed.is_thread_run_explicitly_kept(
+            env_id,
+            &thr.id,
+            thr.latest_run_id.as_deref(),
+            row_sort_ms,
+        ) {
+            return false;
+        }
+        self.master_feed.is_thread_run_suppressed(
+            env_id,
+            &thr.id,
+            thr.latest_run_id.as_deref(),
+            row_sort_ms,
+        ) || (self.is_hub_feeder_automation_thread(env_id, thr)
+            && !super::read_state::is_marked_unread(thr))
+    }
+
     /// Unified "currently running" predicate for HQ across focused and pooled servers.
     /// Threads blocked on user input (`is_waiting_on_user`) belong in `Needs you`, not `LIVE`.
     pub fn is_thread_running_for_hq(&self, env_id: &str, thr: &ThreadShell) -> bool {
@@ -4814,6 +5001,7 @@ impl AppState {
             || !thr.is_listed()
             || self.is_master_on(&env, &thr.id)
             || thr.is_waiting_on_user()
+            || self.is_hub_feeder_automation_thread(&env, thr)
         {
             return false;
         }
@@ -4854,9 +5042,14 @@ impl AppState {
     /// last visit) on either the focused server or a pooled `OtherServer`.
     pub fn is_thread_unread_in_env(&self, env_id: &str, thr: &ThreadShell) -> bool {
         let env = norm_env_id(env_id);
+        let quiet_without_result =
+            thr.latest_run_quiet == Some(true) && thr.last_result_at.is_none();
         if norm_env_id(&self.environment.environment_id) == env {
             if self.is_thread_unread(thr) {
                 return true;
+            }
+            if quiet_without_result {
+                return false;
             }
             let has_visit = if self.server_tracks_visits() {
                 thr.last_visited_at.is_some()
@@ -4879,6 +5072,9 @@ impl AppState {
                             && other.live.thread_completed_unseen.contains(&thr.id))))
             {
                 return true;
+            }
+            if quiet_without_result {
+                return false;
             }
             let has_visit = if other.tracks_visits() {
                 thr.last_visited_at.is_some()
@@ -5398,10 +5594,16 @@ impl AppState {
                 thr.effective_runtime_status(),
                 "interrupted" | "cancelled"
             ) || thr.latest_run_stop_requested == Some(true);
-            let completed_at = thr
-                .latest_result_completed_at()
-                .or(thr.latest_run_completed_at.as_deref());
+            let is_quiet_only =
+                thr.latest_run_quiet == Some(true) && thr.last_result_at.is_none();
+            let completed_at = if thr.latest_run_quiet == Some(true) {
+                thr.latest_result_completed_at()
+            } else {
+                thr.latest_result_completed_at()
+                    .or(thr.latest_run_completed_at.as_deref())
+            };
             let has_completed_work = !is_cancelled_or_stopped
+                && !is_quiet_only
                 && (completed_at.is_some()
                     || thr.latest_visible_message.is_some()
                     || thr.item_count > 0);
@@ -5495,12 +5697,7 @@ impl AppState {
                 && !acc.has_woke_entry
                 && prs.is_empty()
                 && acc.batch_group_id.is_none()
-                && self.master_feed.is_thread_run_suppressed(
-                    &acc.env_id,
-                    &acc.thread_id,
-                    thr.latest_run_id.as_deref(),
-                    acc.sort_ms,
-                );
+                && self.is_hub_thread_suppressed(&acc.env_id, thr, acc.sort_ms);
             if is_suppressed {
                 continue;
             }
@@ -8962,19 +9159,6 @@ impl AppState {
 
         for mut input in inputs {
             let source_route = self.hub_source_route(&source_of(&input));
-            if input.action == CustomEventAction::Upsert
-                && let Some(route) = source_route
-            {
-                let Some(level) = route.level() else {
-                    continue;
-                };
-                input.level = level;
-            }
-            if input.action == CustomEventAction::Resolve
-                && source_route == Some(crate::hub_events::HubRoute::Off)
-            {
-                continue;
-            }
             // Only the scanner can identify a reply's server, thread and message time.
             let timestamp = input.happened_ms.unwrap_or(default_now_ms);
             let (provenance, env_id, thread_id, happened_ms) = match &origin {
@@ -8991,15 +9175,65 @@ impl AppState {
                     timestamp,
                 ),
             };
+            let suppress_thread_row = origin
+                .as_ref()
+                .is_some_and(|o| o.default_suppress_thread_row)
+                && input.keep_thread_row != Some(true);
+            let explicitly_keep_thread_row = origin
+                .as_ref()
+                .is_some_and(|o| o.default_suppress_thread_row)
+                && input.keep_thread_row == Some(true);
+            if explicitly_keep_thread_row
+                && let Some(ref o) = origin
+            {
+                self.master_feed.record_explicitly_kept_run(
+                    &o.env_id,
+                    &o.thread_id,
+                    o.run_id.clone(),
+                    happened_ms,
+                );
+                self.master_feed.bump();
+            }
+            if input.action == CustomEventAction::Upsert
+                && let Some(route) = source_route
+            {
+                let Some(level) = route.level() else {
+                    if suppress_thread_row
+                        && let Some(ref o) = origin
+                    {
+                        self.master_feed.record_suppressed_run(
+                            &o.env_id,
+                            &o.thread_id,
+                            o.run_id.clone(),
+                            happened_ms,
+                        );
+                        self.master_feed.mark_custom_dirty();
+                    }
+                    continue;
+                };
+                input.level = level;
+            }
+            if input.action == CustomEventAction::Resolve
+                && source_route == Some(crate::hub_events::HubRoute::Off)
+            {
+                if suppress_thread_row
+                    && let Some(ref o) = origin
+                {
+                    self.master_feed.record_suppressed_run(
+                        &o.env_id,
+                        &o.thread_id,
+                        o.run_id.clone(),
+                        happened_ms,
+                    );
+                    self.master_feed.mark_custom_dirty();
+                }
+                continue;
+            }
             let same_scope = |ev: &HubCustomEvent| {
                 ev.provenance == provenance && ev.env_id == env_id && ev.key == input.key
             };
             let source_msg_id = origin.as_ref().and_then(|o| o.message_id.clone());
             let source_run_id = origin.as_ref().and_then(|o| o.run_id.clone());
-            let suppress_thread_row = origin
-                .as_ref()
-                .is_some_and(|o| o.default_suppress_thread_row)
-                && input.keep_thread_row != Some(true);
 
             match input.action {
                 CustomEventAction::Dismiss => {
