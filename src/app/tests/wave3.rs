@@ -1382,7 +1382,11 @@ fn a_rule_for_a_source_is_stronger_than_the_level_of_its_events() {
     click(&mut rt, "hub-source-route/github/as-sent");
     assert_eq!(rt.state.hub_source_route("github"), None);
     click(&mut rt, "hub-github-open");
-    assert_eq!(rt.state.active_modal, ActiveModal::GitHubOnboarding);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(
+        rt.state.active_thread().map(|t| t.title.as_str()),
+        Some("Set up GitHub → Hub")
+    );
 }
 
 #[test]

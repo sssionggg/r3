@@ -1399,8 +1399,6 @@ pub enum ActiveModal {
     LinkSeveral,
     /// Annual T3 Code Wrapped summary (`server.getWrappedHistory`).
     Wrapped,
-    /// Choosing which GitHub events reach Hub, and how they get there.
-    GitHubOnboarding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1694,6 +1692,7 @@ pub enum PaletteAction {
     ToggleVoiceDictation,
     ToggleMasterChatbox,
     StartFreshMasterThread,
+    StartGithubSetup,
     ToggleSidebar,
     ToggleBoringSidebar,
     ToggleTerminal,

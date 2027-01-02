@@ -9442,9 +9442,6 @@ impl AppState {
     /// and performs debounced background flushes so UI/remote-server custom event updates persist
     /// cleanly even without focused-server bridge traffic.
     pub fn poll_hub_inbox(&mut self) -> bool {
-        if self.offer_github_onboarding() {
-            return true;
-        }
         let incoming = self
             .master_feed
             .hub_inbox_watcher

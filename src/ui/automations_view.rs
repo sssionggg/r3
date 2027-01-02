@@ -8,7 +8,7 @@ use rune_kit::{
 use serde_json::Value;
 
 use crate::app::{
-    ActiveModal, AppState, DeleteTarget, FeedState, HubTestPreset, RefreshTarget, TaskForm, TaskRepeat, TaskWorkspace,
+    AppState, DeleteTarget, FeedState, HubTestPreset, RefreshTarget, TaskForm, TaskRepeat, TaskWorkspace,
     open_external_url, workflow_reason_key,
 };
 use crate::hub_events::{HubRoute, cli::GUIDE, source_label};
@@ -16,10 +16,10 @@ use crate::protocol::{ScheduledTaskSummary, WorkflowQuestion, format_next_run_in
 use crate::ui::custom::kit::solid;
 use crate::ui::master_home::{hub_route_choice, row_glyph, source_mark};
 use crate::ui::theme::{
-    Button, CONTROL_H_MD, ICON_ALERT, ICON_CHEVRON_DOWN, ICON_PLUS, ICON_TRASH, TabStop as _,
-    count_label, elevate_raised, field_kit, h_hairline, icon_tooltip, meta_font, meta_text, num,
-    refresh_icon_button, scroll_pane, sentence_case, small_button, status_label, status_text,
-    switch_kit,
+    Button, CONTROL_H_MD, ICON_ALERT, ICON_CHEVRON_DOWN, ICON_PLUS, ICON_SPARK, ICON_TRASH,
+    TabStop as _, count_label, elevate_raised, field_kit, h_hairline, icon_tooltip, meta_font,
+    meta_text, num, refresh_icon_button, scroll_pane, sentence_case, small_button, status_label,
+    status_text, switch_kit,
 };
 
 const DAYS: [(&str, &str); 7] = [
@@ -1766,7 +1766,7 @@ fn hub_source_row(s: &AppState, source: &str, active: usize, k: &Kit) -> El {
         0 => "Nothing in Hub now".to_owned(),
         n => count(n, "event in Hub", "events in Hub"),
     };
-    let about = if is_github && !s.persisted.github_onboarding_done {
+    let about = if is_github && active == 0 && !s.has_github_hub_automation() {
         "Reviews, checks and comments on your pull requests".to_owned()
     } else {
         in_hub
@@ -1809,8 +1809,13 @@ fn hub_source_row(s: &AppState, source: &str, active: usize, k: &Kit) -> El {
     ));
     if is_github {
         item = item.child(
-            small_button("hub-github-open", "Setup", ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| s.open_modal(ActiveModal::GitHubOnboarding))
+            small_button("hub-github-open", "Set up with agent", ButtonVariant::Outline)
+                .icon(&ICON_SPARK)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    if s.start_github_hub_setup() {
+                        s.apply_pending_layout_effects(tx);
+                    }
+                })
                 .build(k),
         );
     }

@@ -562,19 +562,12 @@ pub struct PersistedState {
     /// Whether plain read rows in Hub compress to a single compact line (default `true`).
     #[serde(default = "default_true")]
     pub hub_compact_read_rows: bool,
-    /// GitHub → Hub was set up once, so it isn't offered again by itself.
+    /// GitHub → Hub was set up once, so the Hub setup banner isn't offered again.
     #[serde(default)]
     pub github_onboarding_done: bool,
-    /// The user put GitHub → Hub off with "Not now".
-    #[serde(default)]
-    pub github_onboarding_dismissed: bool,
-    /// The user closed the line in Hub that offers GitHub → Hub again.
+    /// The user closed or launched the one-line Hub banner that offers GitHub → Hub setup.
     #[serde(default)]
     pub github_setup_banner_hidden: bool,
-    /// Managed GitHub → Hub automation task ID per environment so re-running setup updates only
-    /// r3's own task and never overwrites an unrelated automation.
-    #[serde(default)]
-    pub github_onboarding_task_ids: HashMap<String, String>,
     /// Where the custom events of a source land in Hub, whatever level they were pushed with.
     /// The keys are source names in lowercase.
     #[serde(default, deserialize_with = "known_entries")]
@@ -662,9 +655,7 @@ impl Default for PersistedState {
             hub_dock_width: None,
             hub_compact_read_rows: true,
             github_onboarding_done: false,
-            github_onboarding_dismissed: false,
             github_setup_banner_hidden: false,
-            github_onboarding_task_ids: HashMap::new(),
             hub_source_routes: Vec::new(),
             host_pressure_dismissals: Vec::new(),
         }
@@ -1919,9 +1910,7 @@ mod tests {
 
         let state = PersistedState {
             github_onboarding_done: true,
-            github_onboarding_dismissed: false,
             github_setup_banner_hidden: false,
-            github_onboarding_task_ids: HashMap::new(),
             hub_source_routes: vec![HubSourceRoute {
                 source: "github".to_owned(),
                 route: crate::hub_events::HubRoute::Off,

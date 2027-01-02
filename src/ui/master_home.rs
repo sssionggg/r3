@@ -7057,7 +7057,7 @@ fn hub_from_bar(
     )
 }
 
-/// The line that stays when the setup of GitHub was skipped, until it is closed too.
+/// Subtle one-line prompt in Hub to configure GitHub automations with an agent, until launched or closed.
 fn github_setup_banner(s: &AppState, k: &Kit) -> Option<El> {
     let c = &k.c;
     s.shows_github_setup_banner().then(|| {
@@ -7066,16 +7066,17 @@ fn github_setup_banner(s: &AppState, k: &Kit) -> Option<El> {
                 .key("hub-github-banner")
                 .w_full()
                 .max_w(STREAM_MAX_W)
-                .h(30.0)
+                .h(32.0)
                 .pl(10.0)
                 .pr(4.0)
                 .gap(8.0)
                 .radius(k.radius.sm)
                 .center_y()
                 .fill(c.layer_01)
+                .border(1.0, c.border_weak)
                 .child(icon(&ICON_PR, 12.0).color(c.text_muted))
                 .child(
-                    text("GitHub automations aren’t set up yet.")
+                    text("GitHub events aren’t connected to Hub yet.")
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
@@ -7084,9 +7085,12 @@ fn github_setup_banner(s: &AppState, k: &Kit) -> Option<El> {
                         .truncate(),
                 )
                 .child(
-                    small_button("hub-github-banner-setup", "Set up", ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState| {
-                            s.open_modal(crate::app::ActiveModal::GitHubOnboarding);
+                    small_button("hub-github-banner-setup", "Set up with agent", ButtonVariant::Outline)
+                        .icon(&ICON_SPARK)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            if s.start_github_hub_setup() {
+                                s.apply_pending_layout_effects(tx);
+                            }
                         })
                         .build(k),
                 )
