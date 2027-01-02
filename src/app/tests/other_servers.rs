@@ -673,6 +673,10 @@ fn a_thread_is_settled_without_opening_its_server() {
     let button = "elsewhere-settle/env-build/far-1";
     assert!(!shows(&rt, button));
     hover(&mut rt, &far_key("far-1"));
+    assert!(matches!(
+        &asked(&rt, BUILD)[..],
+        [ClientCommand::PrefetchThreadSnapshot(tid)] if tid == "far-1"
+    ));
     click(&mut rt, button);
     let sent_there = asked(&rt, BUILD);
     let [ClientCommand::ChangeThread { command_id, thread_id, change: ThreadChange::Settle }] =

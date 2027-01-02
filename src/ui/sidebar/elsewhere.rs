@@ -102,14 +102,20 @@ fn is_hovered(s: &AppState, thread: &ThreadShell) -> bool {
 fn wired(el: El, it: &ThreadElsewhere<'_>, k: &Kit) -> El {
     let (server, thread) = (it.server.id.clone(), it.thread.id.clone());
     let (menu_server, menu_thread) = (server.clone(), thread.clone());
-    let hovered = thread.clone();
+    let (hover_server, hover_thread) = (server.clone(), thread.clone());
+    let (press_server, press_thread) = (server.clone(), thread.clone());
     el.role("button")
         .label(format!("{}, on {}", it.thread.title, it.server.label))
         .tab_stop(k)
         .w_full()
         .cursor(Cursor::Pointer)
         .on_hover_change(move |s: &mut AppState, over, _| {
-            s.on_row_elsewhere_hover(&hovered, over);
+            s.on_row_elsewhere_hover(&hover_server, &hover_thread, over);
+        })
+        .on_pressing_change(move |s: &mut AppState, pressing: bool, _| {
+            if pressing {
+                s.prefetch_thread_intent_in_env(&press_server, &press_thread);
+            }
         })
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.open_thread_elsewhere(&server, &thread);
@@ -512,6 +518,8 @@ fn elsewhere_classic_row(it: &ThreadElsewhere<'_>, selected: bool, k: &Kit) -> E
     };
     let (server, id) = (it.server.id.clone(), thread.id.clone());
     let (menu_server, menu_thread) = (server.clone(), id.clone());
+    let (hover_server, hover_thread) = (server.clone(), id.clone());
+    let (press_server, press_thread) = (server.clone(), id.clone());
     let mut r = SidebarRow::new(single_line_title(&thread.title))
         .height(40.0)
         .subtitle(subtitle)
@@ -532,6 +540,14 @@ fn elsewhere_classic_row(it: &ThreadElsewhere<'_>, selected: bool, k: &Kit) -> E
     }
     r.build(k)
         .key(format!("thread/{}", thread.id))
+        .on_hover_change(move |s: &mut AppState, over, _| {
+            s.on_row_elsewhere_hover(&hover_server, &hover_thread, over);
+        })
+        .on_pressing_change(move |s: &mut AppState, pressing: bool, _| {
+            if pressing {
+                s.prefetch_thread_intent_in_env(&press_server, &press_thread);
+            }
+        })
         .on_secondary_press(move |s: &mut AppState, at, tx| {
             crate::ui::native_menus::open_elsewhere_menu(s, &menu_server, &menu_thread, at, tx);
         })

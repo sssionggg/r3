@@ -14865,3 +14865,264 @@ fn hub_click_upper_row_in_wide_window_stays_in_viewport_after_docked_reflow() {
     );
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_row_hover_and_steppers_preload_focused_and_remote_threads() {
+    let (mut state, rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    let now_ms = state.adjusted_epoch_ms();
+    let make_shell = |id: &str, title: &str, offset_ms: i64| {
+        let mut t = test_thread(id, "proj-t3code", title);
+        let ts = crate::protocol::iso8601_utc_from_epoch_ms(now_ms - offset_ms);
+        t.created_at = ts.clone();
+        t.updated_at = ts.clone();
+        t.latest_run_completed_at = Some(ts.clone().into());
+        // Include latestVisibleMessage so background preview prefetcher skips these rows.
+        t.latest_visible_message = Some(Box::new(crate::protocol::LatestVisibleMessage {
+            role: "assistant".to_owned(),
+            text: format!("Summary for {title}"),
+            updated_at: ts,
+        }));
+        t
+    };
+
+    state.threads = vec![
+        make_shell("t-hub-prev", "Prev hub thread", 180_000),
+        make_shell("t-hub-mid", "Mid hub thread", 120_000),
+        make_shell("t-hub-next", "Next hub thread", 60_000),
+    ]
+    .into();
+    state.timelines.clear();
+    state.cached_thread_pages.clear();
+
+    let (bridge_remote, rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Slow VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.mark_way_synced();
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "acme-api".to_owned(),
+        workspace_root: "/srv/acme-api".to_owned(),
+        ..Default::default()
+    }];
+    let mut r_thr = make_shell("r-hub-1", "Remote acme-api thread", 90_000);
+    r_thr.project_id = "proj-remote".to_owned();
+    remote.threads = vec![r_thr];
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Slow VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = sized(state, 1440.0, 900.0);
+    settle_frames(&mut rt, 4);
+    while rx_home.try_recv().is_ok() {}
+    while rx_remote.try_recv().is_ok() {}
+
+    // 1. Brief hover (< 150ms) on a focused Hub row and leave cancels without firing prefetch.
+    rt.update(|s, tx| {
+        s.set_master_hovered_row(Some(("env-home".to_owned(), "t-hub-mid".to_owned())));
+        s.poll_thread_hover_prefetch(1.0, tx);
+        s.poll_thread_hover_prefetch(1.08, tx);
+        s.set_master_hovered_row(None);
+        s.poll_thread_hover_prefetch(1.25, tx);
+    });
+    assert!(
+        rx_home.try_recv().is_err(),
+        "leaving a Hub row before 150ms must cancel hover prefetch"
+    );
+
+    // 2. Dwelling >= 150ms on a focused Hub row dispatches PrefetchThreadSnapshot.
+    rt.update(|s, tx| {
+        s.set_master_hovered_row(Some(("env-home".to_owned(), "t-hub-mid".to_owned())));
+        s.poll_thread_hover_prefetch(2.0, tx);
+        s.poll_thread_hover_prefetch(2.16, tx);
+    });
+    let mut saw_mid = false;
+    while let Ok(cmd) = rx_home.try_recv() {
+        if matches!(cmd, ClientCommand::PrefetchThreadSnapshot(ref id) if id == "t-hub-mid") {
+            saw_mid = true;
+        }
+    }
+    assert!(saw_mid, "150ms Hub row hover dwell must preload focused thread");
+    assert!(rt.state.in_flight_idle_prefetches.contains("t-hub-mid"));
+
+    // 3. When the hover-preloaded page arrives, peeking the row hydrates immediately with ZERO loading spinner.
+    let mid_page = Arc::new(CachedThreadPage {
+        snapshot_sequence: 12,
+        items: vec![TimelineItem::AssistantMessage {
+            id: "a-mid".to_owned(),
+            message_id: "m-mid".to_owned(),
+            text: "Instant from hover cache".to_owned(),
+            streaming: false,
+            timestamp: crate::protocol::iso8601_utc_from_epoch_ms(now_ms - 120_000),
+            meta: None,
+        }],
+        ..CachedThreadPage::default()
+    });
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::IdleThreadSnapshotCached {
+            environment_id: "env-home".to_owned(),
+            thread_id: "t-hub-mid".to_owned(),
+            page: mid_page,
+        });
+    });
+    rt.update(|s, _| {
+        s.master_peek_thread("env-home".to_owned(), "t-hub-mid".to_owned());
+    });
+    assert!(
+        !rt.state.loading_threads.contains("t-hub-mid"),
+        "peeking a hover-preloaded Hub thread must not enter loading_threads"
+    );
+    let mut saw_cursor_resume = false;
+    let mut saw_cold_select = false;
+    while let Ok(cmd) = rx_home.try_recv() {
+        match cmd {
+            ClientCommand::SelectThreadWithCursor {
+                ref thread_id,
+                after_sequence: Some(12),
+            } if thread_id == "t-hub-mid" => saw_cursor_resume = true,
+            ClientCommand::SelectThread(ref thread_id) if thread_id == "t-hub-mid" => {
+                saw_cold_select = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_cursor_resume && !saw_cold_select,
+        "peeking a hover-preloaded Hub thread must resume incrementally via SelectThreadWithCursor"
+    );
+
+    // 3b. While viewing `t-hub-mid` in the Hub Slide-Over Sheet, hovering `‹` (Previous card)
+    //     past its 160ms tooltip delay preloads `t-hub-prev` before the user clicks it.
+    settle_frames(&mut rt, 40);
+    let prev_rect = info(&rt, "master-sheet-prev").rect;
+    rt.pointer_move(
+        prev_rect[0] + prev_rect[2] * 0.5,
+        prev_rect[1] + prev_rect[3] * 0.5,
+    );
+    rt.frame(0.25);
+    let mut saw_prev_stepper_prefetch = false;
+    while let Ok(cmd) = rx_home.try_recv() {
+        if matches!(cmd, ClientCommand::PrefetchThreadSnapshot(ref id) if id == "t-hub-prev") {
+            saw_prev_stepper_prefetch = true;
+        }
+    }
+    assert!(
+        saw_prev_stepper_prefetch,
+        "hovering the Hub sheet `‹` stepper past its hover delay must preload the previous thread (targets={:?}, prev_rect={prev_rect:?}, tooltip={:?}, in_flight={:?})",
+        rt.state.master_triage_targets(),
+        rt.state.active_tooltip,
+        rt.state.in_flight_idle_prefetches,
+    );
+
+    // 4. Dwelling >= 150ms on a remote Hub row dispatches PrefetchThreadSnapshot on the remote bridge,
+    //    and clicking it mid-flight shows "Loading thread…" until IdleThreadSnapshotCached lands.
+    while rx_remote.try_recv().is_ok() {}
+    rt.update(|s, tx| {
+        s.set_master_hovered_row(Some(("env-remote".to_owned(), "r-hub-1".to_owned())));
+        s.poll_thread_hover_prefetch(3.0, tx);
+        s.poll_thread_hover_prefetch(3.16, tx);
+    });
+    let mut saw_remote_prefetch = false;
+    while let Ok(cmd) = rx_remote.try_recv() {
+        if matches!(cmd, ClientCommand::PrefetchThreadSnapshot(ref id) if id == "r-hub-1") {
+            saw_remote_prefetch = true;
+        }
+    }
+    assert!(
+        saw_remote_prefetch,
+        "150ms Hub row hover dwell on remote row must preload via pooled server bridge (in_flight={})",
+        rt.state.is_thread_prefetch_in_flight_in_env("env-remote", "r-hub-1"),
+    );
+    assert!(
+        rt.state.is_thread_prefetch_in_flight_in_env("env-remote", "r-hub-1"),
+        "remote hover prefetch must report in-flight state"
+    );
+    rt.update(|s, _| {
+        s.master_peek_thread("env-remote".to_owned(), "r-hub-1".to_owned());
+    });
+    settle_frames(&mut rt, 2);
+    assert!(
+        shows_text(&rt, "Loading thread…"),
+        "opening a remote thread while its hover prefetch is still in flight must show loading spinner"
+    );
+    let mut dup_remote_prefetch = false;
+    while let Ok(cmd) = rx_remote.try_recv() {
+        if matches!(cmd, ClientCommand::PrefetchThreadSnapshot(ref id) if id == "r-hub-1") {
+            dup_remote_prefetch = true;
+        }
+    }
+    assert!(
+        !dup_remote_prefetch,
+        "opening a remote thread whose hover prefetch is already in flight must not send a duplicate prefetch"
+    );
+    let remote_page = Arc::new(CachedThreadPage {
+        snapshot_sequence: 5,
+        items: vec![TimelineItem::AssistantMessage {
+            id: "a-rem".to_owned(),
+            message_id: "m-rem".to_owned(),
+            text: "Remote acme-api reply ready".to_owned(),
+            streaming: false,
+            timestamp: crate::protocol::iso8601_utc_from_epoch_ms(now_ms - 90_000),
+            meta: None,
+        }],
+        ..CachedThreadPage::default()
+    });
+    rt.update(|s, _| {
+        s.hear_other_server(
+            "env-remote",
+            ClientEvent::IdleThreadSnapshotCached {
+                environment_id: "env-remote".to_owned(),
+                thread_id: "r-hub-1".to_owned(),
+                page: remote_page,
+            },
+        );
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.timeline_slice_in_env("env-remote", "r-hub-1").len(),
+        1,
+        "remote hover prefetch landing must populate timeline_slice_in_env"
+    );
+    assert!(
+        !shows_text(&rt, "Loading thread…") && !shows_text(&rt, "No messages loaded yet"),
+        "remote hover prefetch landing must clear the Hub sheet loading/empty state"
+    );
+    assert!(
+        shows(&rt, "asst-meta/a-rem"),
+        "remote hover prefetch landing must immediately render the assistant message in the open Hub sheet"
+    );
+    assert!(!rt.state.is_thread_prefetch_in_flight_in_env("env-remote", "r-hub-1"));
+
+    // 5. Keyboard focus navigation (j/k) on the base Hub stream also arms 150ms preloading.
+    rt.update(|s, _| {
+        s.close_all_master_sheets();
+        s.blur_master_composers();
+    });
+    settle_frames(&mut rt, 2);
+    while rx_home.try_recv().is_ok() {}
+    rt.update(|s, tx| {
+        let down = rune::KeyEvent::from(rune::Key::Text("j".into()));
+        assert!(s.handle_master_triage_key(&down, tx));
+        s.poll_thread_hover_prefetch(5.0, tx);
+        s.poll_thread_hover_prefetch(5.16, tx);
+    });
+    let mut saw_focus_prefetch = false;
+    while let Ok(cmd) = rx_home.try_recv() {
+        if matches!(cmd, ClientCommand::PrefetchThreadSnapshot(ref id) if id == "t-hub-next") {
+            saw_focus_prefetch = true;
+        }
+    }
+    assert!(
+        saw_focus_prefetch,
+        "dwelling 150ms on keyboard-focused Hub row must preload its snapshot"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}

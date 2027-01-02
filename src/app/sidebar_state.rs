@@ -1437,32 +1437,186 @@ impl AppState {
                 && self.completed_after_last_visit(side))
     }
 
+    /// Whether a bounded HTTP prefetch for `(env_id, thread_id)` is currently in flight or queued.
+    pub fn is_thread_prefetch_in_flight_in_env(&self, env_id: &str, thread_id: &str) -> bool {
+        if thread_id.is_empty() {
+            return false;
+        }
+        let env = super::master_feed::norm_env_id(env_id);
+        let focused = super::master_feed::norm_env_id(&self.environment.environment_id);
+        let in_master_queue = self
+            .master_feed
+            .prefetch_in_flight
+            .iter()
+            .chain(self.master_feed.prefetch_queue.iter())
+            .any(|(e, t)| e == &env && t == thread_id);
+        if in_master_queue {
+            return true;
+        }
+        if env_id.is_empty() || env == focused {
+            self.in_flight_idle_prefetches.contains(thread_id)
+        } else {
+            self.other_servers
+                .get(&env)
+                .is_some_and(|other| other.live.in_flight_idle_prefetches.contains(thread_id))
+        }
+    }
+
     pub fn should_prefetch_thread(&self, thread_id: &str) -> bool {
-        self.connection.is_live()
-            && !thread_id.is_empty()
-            && self.selected_thread.as_deref() != Some(thread_id)
-            && !self.draft_threads.contains(thread_id)
-            && !self.timelines.contains_key(thread_id)
-            && !self.cached_thread_pages.contains_key(thread_id)
-            && !self.in_flight_idle_prefetches.contains(thread_id)
+        let focused = self.environment.environment_id.clone();
+        self.should_prefetch_thread_in_env(&focused, thread_id)
+    }
+
+    /// Whether `(env_id, thread_id)` (on either the focused server or a live pooled server) should
+    /// be preloaded via HTTP `/bounded` ahead of opening.
+    pub fn should_prefetch_thread_in_env(&self, env_id: &str, thread_id: &str) -> bool {
+        if thread_id.is_empty() || env_id == super::master_feed::CUSTOM_EVENT_ROW_ENV {
+            return false;
+        }
+        let env = super::master_feed::norm_env_id(env_id);
+        let focused = super::master_feed::norm_env_id(&self.environment.environment_id);
+        if env_id.is_empty() || env == focused {
+            self.connection.is_live()
+                && (self.active_tab != WorkspaceTab::Chat
+                    || self.selected_thread.as_deref() != Some(thread_id))
+                && !self.draft_threads.contains(thread_id)
+                && !self.loading_threads.contains(thread_id)
+                && !self.timelines.contains_key(thread_id)
+                && !self.cached_thread_pages.contains_key(thread_id)
+                && !self.in_flight_idle_prefetches.contains(thread_id)
+                && !self
+                    .master_feed
+                    .prefetch_in_flight
+                    .contains(&(focused, thread_id.to_owned()))
+        } else {
+            let Some(other) = self.other_servers.get(&env) else {
+                return false;
+            };
+            if other.reach != super::Reach::Live
+                || other.bridge.is_none()
+                || other.live.draft_threads.contains(thread_id)
+                || other.live.loading_threads.contains(thread_id)
+                || other.live.in_flight_idle_prefetches.contains(thread_id)
+                || self
+                    .master_feed
+                    .prefetch_in_flight
+                    .contains(&(env.clone(), thread_id.to_owned()))
+            {
+                return false;
+            }
+            let uncached = !other.live.timelines.contains_key(thread_id)
+                && !other.live.cached_thread_pages.contains_key(thread_id);
+            uncached
+                || other.live.stale_timeline_threads.contains(thread_id)
+                || other
+                    .thread(thread_id)
+                    .is_some_and(|t| self.timeline_slice_is_stale_for_thread(&env, t))
+        }
+    }
+
+    fn hover_prefetch_matches(&self, env_id: Option<&str>, thread_id: &str) -> bool {
+        if self.thread_hover_prefetch_pending.as_deref() != Some(thread_id) {
+            return false;
+        }
+        match (self.thread_hover_prefetch_env.as_deref(), env_id) {
+            (None, None) => true,
+            (Some(cur), Some(target)) => cur == super::master_feed::norm_env_id(target),
+            (None, Some(target)) => {
+                target.is_empty()
+                    || super::master_feed::norm_env_id(target)
+                        == super::master_feed::norm_env_id(&self.environment.environment_id)
+            }
+            (Some(cur), None) => {
+                cur == super::master_feed::norm_env_id(&self.environment.environment_id)
+            }
+        }
+    }
+
+    pub(crate) fn clear_thread_hover_prefetch(&mut self) {
+        self.thread_hover_prefetch_pending = None;
+        self.thread_hover_prefetch_env = None;
+        self.thread_hover_prefetch_at = None;
+    }
+
+    pub(crate) fn clear_thread_hover_prefetch_for_source(
+        &mut self,
+        source: super::ThreadHoverPrefetchSource,
+    ) {
+        if self.thread_hover_prefetch_source == source {
+            self.clear_thread_hover_prefetch();
+        }
+    }
+
+    /// Arms the 150ms hover-intent preload timer for `(env_id, thread_id)`.
+    pub(crate) fn arm_thread_hover_prefetch(
+        &mut self,
+        env_id: Option<&str>,
+        thread_id: &str,
+        source: super::ThreadHoverPrefetchSource,
+    ) {
+        let resolved_env = match env_id {
+            Some(e) if !e.is_empty() => e.to_owned(),
+            _ => self.environment.environment_id.clone(),
+        };
+        if !self.should_prefetch_thread_in_env(&resolved_env, thread_id) {
+            self.clear_thread_hover_prefetch();
+            return;
+        }
+        let target_env = env_id
+            .filter(|e| !e.is_empty())
+            .map(super::master_feed::norm_env_id);
+        let unchanged = self.thread_hover_prefetch_pending.as_deref() == Some(thread_id)
+            && self.thread_hover_prefetch_env == target_env
+            && self.thread_hover_prefetch_source == source;
+        if !unchanged {
+            self.thread_hover_prefetch_pending = Some(thread_id.to_owned());
+            self.thread_hover_prefetch_env = target_env;
+            self.thread_hover_prefetch_source = source;
+            self.thread_hover_prefetch_at = None;
+        }
+    }
+
+    /// Disarms the hover-intent preload timer if it currently points at `(env_id, thread_id)`.
+    pub(crate) fn disarm_thread_hover_prefetch(&mut self, env_id: Option<&str>, thread_id: &str) {
+        if self.hover_prefetch_matches(env_id, thread_id) {
+            self.clear_thread_hover_prefetch();
+        }
     }
 
     /// Immediately warms a thread's bounded snapshot over gzipped HTTP `/bounded` (called on
     /// `pointerdown` and after the 150ms hover-intent delay, matching Electron `useThreadIntentPrefetch`).
     pub fn prefetch_thread_intent(&mut self, thread_id: &str) {
-        if self.thread_hover_prefetch_pending.as_deref() == Some(thread_id) {
-            self.thread_hover_prefetch_pending = None;
-            self.thread_hover_prefetch_at = None;
+        let focused = self.environment.environment_id.clone();
+        self.prefetch_thread_intent_in_env(&focused, thread_id);
+    }
+
+    /// Immediately warms `(env_id, thread_id)` over gzipped HTTP `/bounded` on either the focused
+    /// server or a live pooled `OtherServer`.
+    pub fn prefetch_thread_intent_in_env(&mut self, env_id: &str, thread_id: &str) {
+        if self.hover_prefetch_matches(Some(env_id), thread_id) {
+            self.clear_thread_hover_prefetch();
         }
-        if !self.should_prefetch_thread(thread_id) {
+        if !self.should_prefetch_thread_in_env(env_id, thread_id) {
             return;
         }
-        self.in_flight_idle_prefetches.insert(thread_id.to_owned());
-        self.send_live(ClientCommand::PrefetchThreadSnapshot(thread_id.to_owned()));
+        let env = super::master_feed::norm_env_id(env_id);
+        let focused = super::master_feed::norm_env_id(&self.environment.environment_id);
+        // Promote ahead of any lower-priority background Hub preview queue entry for the same thread.
+        self.master_feed
+            .prefetch_queue
+            .retain(|(e, t)| !(e == &env && t == thread_id));
+        if env_id.is_empty() || env == focused {
+            self.in_flight_idle_prefetches.insert(thread_id.to_owned());
+            self.send_live(ClientCommand::PrefetchThreadSnapshot(thread_id.to_owned()));
+        } else if self.send_to_env(&env, ClientCommand::PrefetchThreadSnapshot(thread_id.to_owned()))
+            && let Some(other) = self.other_servers.get_mut_pub(&env)
+        {
+            other.live.in_flight_idle_prefetches.insert(thread_id.to_owned());
+        }
     }
 
     /// Drives the 150ms hover-intent prefetch timer using `tx.wake_after` so quick scrubs across
-    /// sidebar rows never fire wasted requests while lingering on a row warms it before click.
+    /// sidebar or Hub rows never fire wasted requests while lingering warms a thread before click.
     pub fn poll_thread_hover_prefetch(&mut self, t: f64, tx: &mut Tx) -> bool {
         if let Some(id) = self.sidebar_reveal_thread.take() {
             tx.scroll_into_view(format!("thread/{id}"));
@@ -1470,16 +1624,36 @@ impl AppState {
         let Some(pending_tid) = self.thread_hover_prefetch_pending.clone() else {
             return false;
         };
-        if self.sidebar_hovered_thread.as_deref() != Some(pending_tid.as_str())
-            || !self.should_prefetch_thread(&pending_tid)
-        {
-            self.thread_hover_prefetch_pending = None;
-            self.thread_hover_prefetch_at = None;
+        let pending_env = self
+            .thread_hover_prefetch_env
+            .clone()
+            .unwrap_or_else(|| super::master_feed::norm_env_id(&self.environment.environment_id));
+        let still_armed = match self.thread_hover_prefetch_source {
+            super::ThreadHoverPrefetchSource::Sidebar => {
+                self.sidebar_hovered_thread.as_deref() == Some(pending_tid.as_str())
+            }
+            super::ThreadHoverPrefetchSource::MasterRow => {
+                self.is_master_page_active()
+                    && self.master_feed.hovered_row_key.as_ref().is_some_and(|(e, id)| {
+                        super::master_feed::norm_env_id(e) == pending_env && id == &pending_tid
+                    })
+            }
+            super::ThreadHoverPrefetchSource::MasterFocus => {
+                self.is_master_page_active()
+                    && self.master_feed.sheet_stack.is_empty()
+                    && self.master_feed.focused_row_key.as_ref().is_some_and(|(e, id)| {
+                        super::master_feed::norm_env_id(e) == pending_env && id == &pending_tid
+                    })
+            }
+            super::ThreadHoverPrefetchSource::MasterControl => self.is_master_page_active(),
+        };
+        if !still_armed || !self.should_prefetch_thread_in_env(&pending_env, &pending_tid) {
+            self.clear_thread_hover_prefetch();
             return false;
         }
         if let Some(fire_at) = self.thread_hover_prefetch_at {
             if t >= fire_at {
-                self.prefetch_thread_intent(&pending_tid);
+                self.prefetch_thread_intent_in_env(&pending_env, &pending_tid);
             } else {
                 tx.wake_after(std::time::Duration::from_secs_f64((fire_at - t).max(0.005)));
             }
@@ -1490,36 +1664,38 @@ impl AppState {
         false
     }
 
-    /// Nothing is fetched ahead for a thread of another server.
-    pub fn on_row_elsewhere_hover(&mut self, thread_id: &str, hovered: bool) {
+    /// Hovering a thread on another connected server warms its bounded snapshot on that server's
+    /// live bridge after the 150ms hover-intent delay so clicking swaps focus instantaneously.
+    pub fn on_row_elsewhere_hover(&mut self, server_id: &str, thread_id: &str, hovered: bool) {
         if hovered {
             self.sidebar_hovered_thread = Some(thread_id.to_owned());
-        } else if self.sidebar_hovered_thread.as_deref() == Some(thread_id) {
-            self.sidebar_hovered_thread = None;
+            self.arm_thread_hover_prefetch(
+                Some(server_id),
+                thread_id,
+                super::ThreadHoverPrefetchSource::Sidebar,
+            );
+        } else {
+            if self.sidebar_hovered_thread.as_deref() == Some(thread_id) {
+                self.sidebar_hovered_thread = None;
+            }
+            self.disarm_thread_hover_prefetch(Some(server_id), thread_id);
         }
     }
 
     pub fn on_thread_row_hover(&mut self, thread_id: &str, hovered: bool) {
         if hovered {
             self.sidebar_hovered_thread = Some(thread_id.to_owned());
-            if self.should_prefetch_thread(thread_id) {
-                if self.thread_hover_prefetch_pending.as_deref() != Some(thread_id) {
-                    self.thread_hover_prefetch_pending = Some(thread_id.to_owned());
-                    self.thread_hover_prefetch_at = None;
-                }
-            } else {
-                self.thread_hover_prefetch_pending = None;
-                self.thread_hover_prefetch_at = None;
-            }
+            self.arm_thread_hover_prefetch(
+                None,
+                thread_id,
+                super::ThreadHoverPrefetchSource::Sidebar,
+            );
             self.pr_hover.enter_target(thread_id.to_owned());
         } else {
             if self.sidebar_hovered_thread.as_deref() == Some(thread_id) {
                 self.sidebar_hovered_thread = None;
             }
-            if self.thread_hover_prefetch_pending.as_deref() == Some(thread_id) {
-                self.thread_hover_prefetch_pending = None;
-                self.thread_hover_prefetch_at = None;
-            }
+            self.disarm_thread_hover_prefetch(None, thread_id);
             if self.active_tooltip.as_ref().is_some_and(|tip| {
                 tip.anchor_key
                     .strip_prefix("row-snooze/")

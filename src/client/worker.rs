@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -132,32 +132,58 @@ impl PendingConnectRetryState {
 }
 
 /// Tracks active HTTP `/bounded` thread fetches so we deduplicate concurrent requests for the
-/// same thread while keeping direct single-thread prefetches (`PrefetchThreadSnapshot`) isolated
-/// from serial idle-batch prewarming (`PrefetchIdleThreadSnapshots`).
+/// same thread while keeping direct single-thread prefetches (`PrefetchThreadSnapshot`) and
+/// user clicks (`SelectThread`) isolated from serial idle-batch prewarming
+/// (`PrefetchIdleThreadSnapshots`).
 #[derive(Default)]
 struct InFlightThreadHttp {
+    /// Threads with an HTTP `/bounded` request actively executing right now.
     all: HashSet<String>,
+    /// Subset of `all` launched by direct hover/pointer-down/Hub prefetches.
     direct: HashSet<String>,
+    /// Pending serial idle-batch prefetches waiting for their turn (not yet in `all`, so hover or
+    /// click can promote them immediately without waiting behind earlier slow fetches).
+    idle_queue: VecDeque<String>,
+    /// The single currently executing serial idle-batch thread (also present in `all`).
+    idle_active: Option<String>,
 }
 
 impl InFlightThreadHttp {
-    fn contains(&self, thread_id: &str) -> bool {
+    fn contains_active(&self, thread_id: &str) -> bool {
         self.all.contains(thread_id)
     }
 
+    fn contains_queued(&self, thread_id: &str) -> bool {
+        self.idle_queue.iter().any(|id| id == thread_id)
+    }
+
     fn is_empty(&self) -> bool {
-        self.all.is_empty()
+        self.all.is_empty() && self.idle_queue.is_empty()
     }
 
     fn direct_len(&self) -> usize {
         self.direct.len()
     }
 
+    fn enqueue_idle(&mut self, thread_id: String) -> bool {
+        if self.all.contains(&thread_id) || self.contains_queued(&thread_id) {
+            return false;
+        }
+        self.idle_queue.push_back(thread_id);
+        true
+    }
+
+    fn promote_from_idle_queue(&mut self, thread_id: &str) {
+        self.idle_queue.retain(|id| id != thread_id);
+    }
+
     fn insert_batch(&mut self, thread_id: String) -> bool {
+        self.promote_from_idle_queue(&thread_id);
         self.all.insert(thread_id)
     }
 
     fn insert_direct(&mut self, thread_id: String) -> bool {
+        self.promote_from_idle_queue(&thread_id);
         if self.all.insert(thread_id.clone()) {
             self.direct.insert(thread_id);
             true
@@ -169,11 +195,45 @@ impl InFlightThreadHttp {
     fn remove(&mut self, thread_id: &str) {
         self.all.remove(thread_id);
         self.direct.remove(thread_id);
+        self.idle_queue.retain(|id| id != thread_id);
+        if self.idle_active.as_deref() == Some(thread_id) {
+            self.idle_active = None;
+        }
     }
 
     fn clear(&mut self) {
         self.all.clear();
         self.direct.clear();
+        self.idle_queue.clear();
+        self.idle_active = None;
+    }
+}
+
+fn pump_idle_thread_prefetch(
+    session_gen: u64,
+    session: &Session,
+    in_flight: &mut InFlightThreadHttp,
+    internal_tx: &mpsc::Sender<WorkerInternal>,
+    wake_tx: &SocketWakeSender,
+) {
+    if in_flight.idle_active.is_some() {
+        return;
+    }
+    while let Some(tid) = in_flight.idle_queue.pop_front() {
+        if in_flight.contains_active(&tid) {
+            continue;
+        }
+        in_flight.idle_active = Some(tid.clone());
+        spawn_bounded_thread_http_fetch(
+            session_gen,
+            session,
+            tid,
+            in_flight,
+            false,
+            internal_tx,
+            wake_tx,
+        );
+        break;
     }
 }
 
@@ -1013,6 +1073,13 @@ pub(super) fn worker_loop(
                                 }
                             }
                         }
+                        pump_idle_thread_prefetch(
+                            session_gen,
+                            s,
+                            &mut in_flight_thread_http,
+                            &internal_tx,
+                            &wake_tx,
+                        );
                     }
                 }
             }
@@ -1524,40 +1591,27 @@ pub(super) fn worker_loop(
                     if let Some(s) = session.as_ref()
                         && !thread_ids.is_empty()
                     {
-                        let mut to_fetch = Vec::new();
+                        // Background HTTP-only `/bounded` fetches (never WS `subscribeThread`)
+                        // pumped one-at-a-time from the worker loop so direct hover/click
+                        // prefetches can promote queued threads immediately without waiting behind
+                        // slow earlier fetches and disconnect cancels remaining queued items.
+                        let mut accepted = 0usize;
                         for tid in thread_ids {
-                            if to_fetch.len() < 8 && in_flight_thread_http.insert_batch(tid.clone()) {
-                                to_fetch.push(tid);
-                            } else if !in_flight_thread_http.contains(&tid) {
+                            if accepted < 8 && in_flight_thread_http.enqueue_idle(tid.clone()) {
+                                accepted += 1;
+                            } else if !in_flight_thread_http.contains_active(&tid)
+                                && !in_flight_thread_http.contains_queued(&tid)
+                            {
                                 sink.emit(ClientEvent::ThreadPrefetchFailed(tid));
                             }
                         }
-                        if !to_fetch.is_empty() {
-                            let agent = s.agent.clone();
-                            let base_url = s.base_url.clone();
-                            let auth = s.auth.clone();
-                            let env_id = s.environment_id.clone();
-                            let itx = internal_tx.clone();
-                            let wake = wake_tx.clone();
-                            let gen_id = session_gen;
-                            thread::spawn(move || {
-                                // Background HTTP-only `/bounded` fetches (never WS `subscribeThread`)
-                                // so server viewer counts and provider sessions stay untouched.
-                                // All cache/UI writes happen back on the worker loop after verifying
-                                // `session_gen` so stale fetches never repopulate cleared state.
-                                for tid in to_fetch {
-                                    let result =
-                                        fetch_thread(&agent, &base_url, &auth, &tid).map(Box::new);
-                                    let _ = itx.send(WorkerInternal::ThreadHttpFinished {
-                                        session_gen: gen_id,
-                                        env_id: env_id.clone(),
-                                        thread_id: tid,
-                                        result,
-                                    });
-                                    wake.wake();
-                                }
-                            });
-                        }
+                        pump_idle_thread_prefetch(
+                            session_gen,
+                            s,
+                            &mut in_flight_thread_http,
+                            &internal_tx,
+                            &wake_tx,
+                        );
                     } else {
                         for tid in thread_ids {
                             sink.emit(ClientEvent::ThreadPrefetchFailed(tid));
@@ -1566,8 +1620,8 @@ pub(super) fn worker_loop(
                 }
                 ClientCommand::PrefetchThreadSnapshot(thread_id) => {
                     const MAX_IN_FLIGHT_HOVER_PREFETCHES: usize = 6;
-                    if in_flight_thread_http.contains(&thread_id) {
-                        // Already fetching this thread; let that completion notify the UI.
+                    if in_flight_thread_http.contains_active(&thread_id) {
+                        // Already actively fetching this thread; let that completion notify the UI.
                     } else if let Some(s) = session.as_ref()
                         && in_flight_thread_http.direct_len() < MAX_IN_FLIGHT_HOVER_PREFETCHES
                     {
@@ -1580,7 +1634,7 @@ pub(super) fn worker_loop(
                             &internal_tx,
                             &wake_tx,
                         );
-                    } else {
+                    } else if !in_flight_thread_http.contains_queued(&thread_id) {
                         sink.emit(ClientEvent::ThreadPrefetchFailed(thread_id));
                     }
                 }

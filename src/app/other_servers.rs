@@ -2108,7 +2108,11 @@ impl AppState {
                 return;
             }
             ClientEvent::ThreadPrefetchFailed(thread_id) => {
+                let was_in_flight = server.live.in_flight_idle_prefetches.remove(&thread_id);
                 self.fail_master_waiting_prefetch(id, &thread_id);
+                if was_in_flight {
+                    self.master_feed.bump();
+                }
                 return;
             }
             ClientEvent::IdleThreadSnapshotCached {
@@ -2116,11 +2120,15 @@ impl AppState {
                 thread_id,
                 page,
             } => {
+                let was_in_flight = server.live.in_flight_idle_prefetches.remove(&thread_id);
                 if !environment_id.is_empty()
                     && super::master_feed::norm_env_id(&environment_id)
                         != super::master_feed::norm_env_id(id)
                 {
                     self.finish_master_waiting_prefetch(id, &thread_id);
+                    if was_in_flight {
+                        self.master_feed.bump();
+                    }
                     return;
                 }
                 if let Some(scope) = server.live.draft_server_key.as_deref() {
@@ -2177,6 +2185,16 @@ impl AppState {
                     takeaway_page.shell_hint.as_deref(),
                 );
                 self.finish_master_waiting_prefetch(id, &thread_id);
+                let norm_id = super::master_feed::norm_env_id(id);
+                if was_in_flight
+                    || self
+                        .master_feed
+                        .sheet_stack
+                        .iter()
+                        .any(|layer| layer.matches_thread(&norm_id, &thread_id))
+                {
+                    self.master_feed.bump();
+                }
                 if let Some(scan_items) = hub_scan_items {
                     let _ = self.scan_thread_hub_events_in_slice(id, &thread_id, &scan_items, true);
                 }
@@ -2195,6 +2213,7 @@ impl AppState {
                 snapshot_sequence,
             } => {
                 server.live.loading_threads.remove(&thread_id);
+                server.live.in_flight_idle_prefetches.remove(&thread_id);
                 server.live.stale_timeline_threads.remove(&thread_id);
                 server
                     .live
@@ -3041,6 +3060,7 @@ impl AppState {
         }
         if clear_prefetches {
             if let Some(server) = self.other_servers.get_mut(id) {
+                server.live.in_flight_idle_prefetches.clear();
                 super::workspace_snapshots::cancel_in_flight_workspace_snapshots_map(
                     &mut server.live.workspace_snapshot_refreshes,
                 );
