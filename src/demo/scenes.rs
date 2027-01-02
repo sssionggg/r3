@@ -1005,7 +1005,91 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("usage-light", |s| preview_tab(s, false, WorkspaceTab::Usage)),
     ("usage-limits", |s| {
+        use crate::protocol::{
+            ServerProvider, ServerProviderUsageLimits, ServerProviderUsageWindow, epoch_secs_now,
+            iso8601_utc_from_epoch_secs,
+        };
+        use crate::storage::UsageLimitSample;
+
         setup_usage_scene(s);
+        let now = epoch_secs_now();
+        let reset_weekly = now + 97_200;
+        let reset_session = now + 15_540;
+        let dur_weekly = 10_080i64 * 60;
+        let start_weekly = reset_weekly - dur_weekly;
+        let elapsed_weekly = (now - start_weekly).max(60);
+        s.providers.push(ServerProvider {
+            instance_id: "antigravity-default".to_owned(),
+            driver: "antigravity".to_owned(),
+            display_name: Some("Antigravity".to_owned()),
+            status: Some("ready".to_owned()),
+            enabled: Some(true),
+            installed: Some(true),
+            usage_limits: Some(ServerProviderUsageLimits {
+                checked_at: iso8601_utc_from_epoch_secs(now),
+                windows: vec![
+                    ServerProviderUsageWindow {
+                        id: "gemini-5h".to_owned(),
+                        kind: "session".to_owned(),
+                        label: "Session".to_owned(),
+                        used_percent: 4.0,
+                        resets_at: Some(iso8601_utc_from_epoch_secs(reset_session)),
+                        overage_allowed: None,
+                        window_duration_mins: Some(300),
+                    },
+                    ServerProviderUsageWindow {
+                        id: "gemini-weekly".to_owned(),
+                        kind: "weekly".to_owned(),
+                        label: "Weekly".to_owned(),
+                        used_percent: 74.0,
+                        resets_at: Some(iso8601_utc_from_epoch_secs(reset_weekly)),
+                        overage_allowed: None,
+                        window_duration_mins: Some(10_080),
+                    },
+                    ServerProviderUsageWindow {
+                        id: "3p-5h".to_owned(),
+                        kind: "session".to_owned(),
+                        label: "Claude and GPT session".to_owned(),
+                        used_percent: 0.0,
+                        resets_at: None,
+                        overage_allowed: None,
+                        window_duration_mins: Some(300),
+                    },
+                    ServerProviderUsageWindow {
+                        id: "3p-weekly".to_owned(),
+                        kind: "weekly".to_owned(),
+                        label: "Claude and GPT weekly".to_owned(),
+                        used_percent: 0.0,
+                        resets_at: None,
+                        overage_allowed: None,
+                        window_duration_mins: Some(10_080),
+                    },
+                ],
+                zero_spend_cap: None,
+                unavailable: None,
+            }),
+            ..Default::default()
+        });
+        let pts = [
+            (0.00, 100.0f32),
+            (0.14, 91.0),
+            (0.28, 82.0),
+            (0.42, 72.0),
+            (0.56, 61.0),
+            (0.70, 50.0),
+            (0.84, 38.0),
+            (1.00, 26.0),
+        ];
+        s.persisted.usage_limit_history.insert(
+            "antigravity-default/gemini-weekly".to_owned(),
+            pts.iter()
+                .map(|&(frac, rem)| UsageLimitSample {
+                    at_secs: (start_weekly + (frac * elapsed_weekly as f64).round() as i64).min(now),
+                    remaining_pct: rem,
+                    resets_at_secs: Some(reset_weekly),
+                })
+                .collect(),
+        );
         s.set_usage_metric(UsageMetric::Limits);
     }),
     ("usage-bars", setup_usage_scene),

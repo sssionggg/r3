@@ -1463,3 +1463,177 @@ fn collapsed_sidebar_reveals_cleanly_via_toggle_shortcut_palette_search_and_rena
     assert!(rt.state.is_thread_list_visible());
     assert!(rt.state.search.focused);
 }
+
+#[test]
+fn usage_limits_burndown_defaults_antigravity_to_primary_weekly_7d() {
+    use crate::protocol::{
+        ServerProvider, ServerProviderUsageLimits, ServerProviderUsageWindow, epoch_secs_now,
+        iso8601_utc_from_epoch_secs,
+    };
+
+    let now = epoch_secs_now();
+    let mut state = connected();
+    state.providers = vec![ServerProvider {
+        instance_id: "antigravity-default".to_owned(),
+        driver: "antigravity".to_owned(),
+        display_name: Some("Antigravity".to_owned()),
+        status: Some("ready".to_owned()),
+        enabled: Some(true),
+        installed: Some(true),
+        usage_limits: Some(ServerProviderUsageLimits {
+            checked_at: iso8601_utc_from_epoch_secs(now),
+            windows: vec![
+                ServerProviderUsageWindow {
+                    id: "gemini-5h".to_owned(),
+                    kind: "session".to_owned(),
+                    label: "Session".to_owned(),
+                    used_percent: 4.0,
+                    resets_at: Some(iso8601_utc_from_epoch_secs(now + 15_540)),
+                    overage_allowed: None,
+                    window_duration_mins: Some(300),
+                },
+                ServerProviderUsageWindow {
+                    id: "gemini-weekly".to_owned(),
+                    kind: "weekly".to_owned(),
+                    label: "Weekly".to_owned(),
+                    used_percent: 74.0,
+                    resets_at: Some(iso8601_utc_from_epoch_secs(now + 97_200)),
+                    overage_allowed: None,
+                    window_duration_mins: Some(10_080),
+                },
+                ServerProviderUsageWindow {
+                    id: "3p-5h".to_owned(),
+                    kind: "session".to_owned(),
+                    label: "Claude and GPT session".to_owned(),
+                    used_percent: 0.0,
+                    resets_at: None,
+                    overage_allowed: None,
+                    window_duration_mins: Some(300),
+                },
+                ServerProviderUsageWindow {
+                    id: "3p-weekly".to_owned(),
+                    kind: "weekly".to_owned(),
+                    label: "Claude and GPT weekly".to_owned(),
+                    used_percent: 0.0,
+                    resets_at: None,
+                    overage_allowed: None,
+                    window_duration_mins: Some(10_080),
+                },
+            ],
+            zero_spend_cap: None,
+            unavailable: None,
+        }),
+        ..Default::default()
+    }]
+    .into();
+    state.switch_tab(WorkspaceTab::Usage);
+    state.set_usage_metric(crate::app::UsageMetric::Limits);
+    let mut rt = sized(state, 1360.0, 860.0);
+
+    // Defaults to the primary Antigravity 7d weekly window, not the third-party 7d weekly window.
+    assert!(shows(&rt, "limit-burndown-canvas/gemini-weekly"));
+    assert!(shows(&rt, "limit-sibling/antigravity-default/gemini-5h"));
+    assert!(shows(&rt, "limit-sibling/antigravity-default/3p-5h"));
+    assert!(shows(&rt, "limit-sibling/antigravity-default/3p-weekly"));
+    assert!(!shows(&rt, "limit-sibling/antigravity-default/gemini-weekly"));
+    assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+
+    // User can still switch to another window (e.g. 5h session or third-party weekly).
+    click(&mut rt, "limit-win-pick/antigravity-default/gemini-5h");
+    assert!(shows(&rt, "limit-burndown-canvas/gemini-5h"));
+    assert!(!shows(&rt, "limit-burndown-canvas/gemini-weekly"));
+}
+
+#[test]
+fn usage_limits_burndown_defaults_all_providers_to_weekly() {
+    use crate::protocol::{
+        ServerProvider, ServerProviderUsageLimits, ServerProviderUsageWindow, epoch_secs_now,
+        iso8601_utc_from_epoch_secs,
+    };
+
+    let now = epoch_secs_now();
+    let mk_win = |id: &str, kind: &str, label: &str, used: f64, reset_in: Option<i64>, mins: Option<u64>| {
+        ServerProviderUsageWindow {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            label: label.to_owned(),
+            used_percent: used,
+            resets_at: reset_in.map(|dt| iso8601_utc_from_epoch_secs(now + dt)),
+            overage_allowed: None,
+            window_duration_mins: mins,
+        }
+    };
+    let mk_prov = |instance_id: &str, driver: &str, display_name: &str, windows: Vec<ServerProviderUsageWindow>| {
+        ServerProvider {
+            instance_id: instance_id.to_owned(),
+            driver: driver.to_owned(),
+            display_name: Some(display_name.to_owned()),
+            status: Some("ready".to_owned()),
+            enabled: Some(true),
+            installed: Some(true),
+            usage_limits: Some(ServerProviderUsageLimits {
+                checked_at: iso8601_utc_from_epoch_secs(now),
+                windows,
+                zero_spend_cap: None,
+                unavailable: None,
+            }),
+            ..Default::default()
+        }
+    };
+
+    let mut state = connected();
+    state.providers = vec![
+        mk_prov(
+            "claude-code",
+            "claudeAgent",
+            "Claude Code",
+            vec![
+                mk_win("five_hour", "session", "Session", 38.0, Some(9_400), Some(300)),
+                mk_win("seven_day", "weekly", "Weekly", 54.0, Some(260_000), Some(10_080)),
+                mk_win("seven_day_sonnet", "weekly", "Sonnet", 12.0, Some(260_000), Some(10_080)),
+                mk_win("monthly_spend", "monthly", "Monthly spend", 10.0, Some(1_200_000), Some(43_200)),
+            ],
+        ),
+        mk_prov(
+            "codex",
+            "codex",
+            "Codex",
+            vec![
+                mk_win("primary", "session", "Session", 22.0, Some(12_800), Some(300)),
+                mk_win("secondary", "weekly", "Weekly", 31.0, Some(410_000), Some(10_080)),
+                mk_win("individual", "monthly", "Monthly credit limit", 5.0, Some(1_500_000), Some(43_200)),
+            ],
+        ),
+        mk_prov(
+            "opencode",
+            "opencode",
+            "OpenCode",
+            vec![
+                mk_win("go_rolling", "session", "Go session", 15.0, Some(10_000), Some(300)),
+                mk_win("go_weekly", "weekly", "Go weekly", 40.0, Some(300_000), Some(10_080)),
+                mk_win("go_monthly", "monthly", "Go monthly", 20.0, Some(1_500_000), Some(43_200)),
+            ],
+        ),
+        mk_prov(
+            "antigravity-default",
+            "antigravity",
+            "Antigravity",
+            vec![
+                mk_win("gemini-5h", "session", "Session", 4.0, Some(15_540), Some(300)),
+                mk_win("gemini-weekly", "weekly", "Weekly", 74.0, Some(97_200), Some(10_080)),
+                mk_win("3p-5h", "session", "Claude and GPT session", 0.0, None, Some(300)),
+                mk_win("3p-weekly", "weekly", "Claude and GPT weekly", 0.0, None, Some(10_080)),
+            ],
+        ),
+    ]
+    .into();
+    state.switch_tab(WorkspaceTab::Usage);
+    state.set_usage_metric(crate::app::UsageMetric::Limits);
+    let rt = sized(state, 1360.0, 1600.0);
+
+    assert!(shows(&rt, "limit-burndown-canvas/seven_day"));
+    assert!(shows(&rt, "limit-burndown-canvas/secondary"));
+    assert!(shows(&rt, "limit-burndown-canvas/go_weekly"));
+    assert!(shows(&rt, "limit-burndown-canvas/gemini-weekly"));
+    assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+}
