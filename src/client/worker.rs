@@ -1838,6 +1838,12 @@ pub(super) fn worker_loop(
                         _ => unreachable!(),
                     };
                     if let Some(s) = session.as_mut() {
+                        // Selecting a background-launched thread promotes it to the primary stream;
+                        // drop its implicit background side subscription so it doesn't receive
+                        // duplicate live deltas or keep streaming after switching away.
+                        if s.background_launch_side_threads.remove(&thread_id) {
+                            s.unsubscribe_side_thread(&thread_id);
+                        }
                         s.subscribed_thread_id = Some(thread_id.clone());
                         if let Some(seq) = after_sequence {
                             // Resume incrementally only when `AppState` explicitly holds a
@@ -2539,6 +2545,7 @@ pub(super) fn worker_loop(
                     after_sequence,
                 } => {
                     if let Some(s) = session.as_mut() {
+                        s.background_launch_side_threads.remove(&thread_id);
                         load_and_subscribe_thread_inner(
                             s,
                             &thread_id,
@@ -5701,16 +5708,13 @@ fn load_and_subscribe_thread_inner(
         Ok(detail) => {
             let seq = detail.snapshot_sequence;
             session.thread_sequences.insert(thread_id.to_owned(), seq);
-            sink.emit(ClientEvent::ThreadSequenceUpdated {
-                thread_id: thread_id.to_owned(),
-                sequence: seq,
-            });
             emit_thread_projection(
                 &session.environment_id,
                 thread_id,
                 &detail.projection,
                 detail.history_cursor,
                 detail.has_more_history,
+                Some(seq),
                 sink,
             );
             if session.ws.is_some() {

@@ -965,6 +965,7 @@ fn deleted_cancelled_and_rolled_back_messages_disappear_immediately() {
         run_ids,
         history_cursor: None,
         has_more_history: false,
+        snapshot_sequence: None,
     });
     // Add an optimistic local message and a committed second run, then delete/rollback both.
     state.timelines.entry("thr-del".to_owned()).or_default().push(
@@ -1327,6 +1328,7 @@ fn earlier_messages_pagination_prepends_deduped_items_and_anchors_scroll() {
         run_ids: HashMap::new(),
         history_cursor: Some("cursor-page-1".to_owned()),
         has_more_history: true,
+        snapshot_sequence: None,
     });
 
     let mut rt = mount_sized(state, 1440.0, 900.0);
@@ -2032,6 +2034,7 @@ fn toggling_right_panel_preserves_timeline_scroll_and_bounded_snapshot_preserves
         run_ids: HashMap::new(),
         history_cursor: Some("cur-1".to_owned()),
         has_more_history: true,
+        snapshot_sequence: None,
     });
     // Prepend an earlier page, then receive a refreshed bounded snapshot — earlier item must survive!
     state.apply_event(ClientEvent::ThreadHistoryPageLoaded {
@@ -2047,6 +2050,7 @@ fn toggling_right_panel_preserves_timeline_scroll_and_bounded_snapshot_preserves
         run_ids: HashMap::new(),
         history_cursor: Some("cur-1".to_owned()),
         has_more_history: true,
+        snapshot_sequence: None,
     });
     assert_eq!(
         state.active_timeline().first().map(TimelineItem::id),
@@ -2243,6 +2247,7 @@ fn per_thread_scroll_position_persists_across_repeated_switches_with_scroll_to_e
                     run_ids: HashMap::new(),
                     history_cursor: None,
                     has_more_history: false,
+                    snapshot_sequence: None,
                 });
                 s.apply_pending_layout_effects(tx);
             });
@@ -3623,6 +3628,7 @@ fn instant_draft_thread_pr_scroll_restore_composer_refocus_and_electron_settings
             run_ids: HashMap::new(),
             history_cursor: None,
             has_more_history: false,
+            snapshot_sequence: None,
         });
     });
     assert_eq!(
@@ -8840,6 +8846,7 @@ fn subagent_inline_rows_side_pane_hydration_and_live_updates() {
             run_ids: std::collections::HashMap::new(),
             history_cursor: None,
             has_more_history: false,
+            snapshot_sequence: None,
         });
     });
     rt.frame(2.0 / 60.0);

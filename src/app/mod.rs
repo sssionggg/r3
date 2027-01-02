@@ -1054,6 +1054,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// Threads launched silently in the background (e.g. `⌘+Click` on PR quick actions or fan-out),
     /// so `ClientEvent::ThreadLaunched` does not steal focus or navigate away.
     pub(crate) background_launched_threads: HashSet<String>,
+    /// Background-launched threads whose worker opened a temporary side subscription while running;
+    /// unsubscribed once the run completes or the thread is selected/evicted.
+    pub(crate) background_side_sub_threads: HashSet<String>,
     /// Threads optimistically marked `"starting"` immediately on send before the server broadcasts.
     pub optimistic_running_threads: HashMap<String, Instant>,
     /// Saved vertical scroll offsets for Pull Requests (`0`) and Issues (`1`) subtabs.
@@ -2036,6 +2039,23 @@ impl AppState {
         self.prune_timelines_to_cap(24);
     }
 
+    /// Whether a live side subscription for `thread_id` is still needed by a popout window,
+    /// visible Master surface, or right-panel Side Chat / Subagent tab.
+    pub(super) fn keeps_side_thread_subscription(&self, thread_id: &str) -> bool {
+        self.popout_threads.contains_key(thread_id)
+            || (self.is_master_surface_visible() && self.is_master_thread(thread_id))
+            || self.right_panel_by_thread.values().any(|st| {
+                st.surfaces.iter().any(|sf| {
+                    matches!(
+                        &sf.kind,
+                        RightPanelSurfaceKind::SideChat { thread_id: stid, .. }
+                            | RightPanelSurfaceKind::Subagent { thread_id: stid, .. }
+                            if stid == thread_id
+                    )
+                })
+            })
+    }
+
     pub(super) fn prune_timelines_to_cap(&mut self, max_hydrated: usize) {
         if self.timelines.len() <= max_hydrated {
             return;
@@ -2071,6 +2091,7 @@ impl AppState {
                 pinned.insert(t.id.clone());
             }
         }
+        let mut evicted: Vec<String> = Vec::new();
         let mut idx = 0;
         while self.timelines.len() > max_hydrated && idx < self.timeline_lru.len() {
             if pinned.contains(&self.timeline_lru[idx]) {
@@ -2084,8 +2105,17 @@ impl AppState {
                 self.timeline_run_ids.remove(&evict);
                 self.thread_history.remove(&evict);
                 self.thread_subagents.remove(&evict);
+                self.background_side_sub_threads.remove(&evict);
                 if !self.cached_thread_pages.contains_key(&evict) {
                     self.thread_sequences.remove(&evict);
+                }
+                evicted.push(evict);
+            }
+        }
+        if self.connection.is_live() {
+            for evict in evicted {
+                if !self.keeps_side_thread_subscription(&evict) {
+                    self.send_live(ClientCommand::UnsubscribeSideThread(evict));
                 }
             }
         }
@@ -2307,6 +2337,7 @@ impl AppState {
         self.cached_thread_pages.clear();
         self.cached_thread_page_order.clear();
         self.thread_sequences.clear();
+        self.background_side_sub_threads.clear();
         self.in_flight_idle_prefetches.clear();
         let reset_env = self.environment.environment_id.clone();
         self.clear_master_prefetches_for_env(&reset_env);
@@ -3571,23 +3602,14 @@ impl AppState {
                 self.popout_composers.remove(&tid);
             }
         }
-        let kept_in_right_panel = self.right_panel_by_thread.values().any(|st| {
-            st.surfaces.iter().any(|sf| {
-                matches!(
-                    &sf.kind,
-                    RightPanelSurfaceKind::SideChat { thread_id, .. }
-                        | RightPanelSurfaceKind::Subagent { thread_id, .. }
-                        if thread_id == &tid
-                )
-            })
-        });
         let kept_in_master = self.is_master_surface_visible() && self.is_master_thread(&tid);
         if self.is_master_thread(&tid) && !kept_in_master {
             self.master.input.focused = false;
             self.master.switch_menu_open = false;
             self.master.mention_open = false;
         }
-        if !kept_in_right_panel && !kept_in_master {
+        if !self.keeps_side_thread_subscription(&tid) {
+            self.background_side_sub_threads.remove(&tid);
             self.send_live(ClientCommand::UnsubscribeSideThread(tid));
         }
         tx.request_cold_trim();

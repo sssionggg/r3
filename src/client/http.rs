@@ -2450,6 +2450,7 @@ pub(super) fn commit_connected_session(
         side_thread_subs: HashMap::new(),
         watched_commands: HashMap::new(),
         desired_side_threads: HashSet::new(),
+        background_launch_side_threads: HashSet::new(),
         terminal_sub_id: None,
         terminal_target: None,
         last_terminal_attach: None,
@@ -2533,16 +2534,13 @@ pub(super) fn commit_connected_session(
     if let Some((tid, detail)) = preloaded_initial_thread {
         let seq = detail.snapshot_sequence;
         next_session.thread_sequences.insert(tid.clone(), seq);
-        sink.emit(ClientEvent::ThreadSequenceUpdated {
-            thread_id: tid.clone(),
-            sequence: seq,
-        });
         emit_thread_projection(
             &next_session.environment_id,
             &tid,
             &detail.projection,
             detail.history_cursor,
             detail.has_more_history,
+            Some(seq),
             sink,
         );
         if next_session.ws.is_some() {

@@ -2203,6 +2203,7 @@ impl AppState {
                 run_ids,
                 history_cursor,
                 has_more_history,
+                snapshot_sequence,
             } => {
                 server.live.loading_threads.remove(&thread_id);
                 server.live.stale_timeline_threads.remove(&thread_id);
@@ -2211,6 +2212,14 @@ impl AppState {
                     .timelines
                     .insert(thread_id.clone(), crate::tracked::TrackedVec::from(items));
                 server.live.timeline_run_ids.insert(thread_id.clone(), run_ids);
+                if let Some(seq) = snapshot_sequence {
+                    server
+                        .live
+                        .thread_sequences
+                        .entry(thread_id.clone())
+                        .and_modify(|cur| *cur = (*cur).max(seq))
+                        .or_insert(seq);
+                }
                 server.live.thread_history.insert(
                     thread_id.clone(),
                     ThreadHistoryState {
@@ -2486,7 +2495,14 @@ impl AppState {
                         .optimistic_running_threads
                         .insert(tid.clone(), Instant::now());
                 }
-                server.live.background_launched_threads.remove(&tid);
+                if server.live.background_launched_threads.remove(&tid)
+                    && home_master_tid.as_deref() != Some(tid.as_str())
+                    && let Some(bridge) = server.bridge.as_ref()
+                {
+                    // Pooled servers don't apply non-master live deltas, so drop the implicit
+                    // background side subscription instead of leaking it indefinitely.
+                    bridge.send(ClientCommand::UnsubscribeSideThread(tid));
+                }
                 return;
             }
             ClientEvent::ThreadLaunchFailed { thread_id, error } => {

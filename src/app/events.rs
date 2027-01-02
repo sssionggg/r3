@@ -434,6 +434,11 @@ impl AppState {
         };
         self.note_finished_run(&thread_id);
         self.mark_usage_bar_dirty();
+        if self.background_side_sub_threads.remove(&thread_id)
+            && !self.keeps_side_thread_subscription(&thread_id)
+        {
+            self.send_live(ClientCommand::UnsubscribeSideThread(thread_id.clone()));
+        }
         if on_screen {
             self.load_visible_workspace();
         }
@@ -1714,10 +1719,18 @@ impl AppState {
                 thread_id,
                 sequence,
             } => {
-                self.thread_sequences
-                    .entry(thread_id)
-                    .and_modify(|cur| *cur = (*cur).max(sequence))
-                    .or_insert(sequence);
+                // Only advance the incremental resume cursor when a hydrated timeline is present
+                // in memory to receive the accompanying live deltas. Advancing `thread_sequences`
+                // for an evicted or cached-only thread would cause the next open to skip `/bounded`
+                // (or replay from past the cached snapshot), missing messages or rendering blank.
+                if self.timelines.contains_key(&thread_id) {
+                    self.thread_sequences
+                        .entry(thread_id)
+                        .and_modify(|cur| *cur = (*cur).max(sequence))
+                        .or_insert(sequence);
+                } else if !self.cached_thread_pages.contains_key(&thread_id) {
+                    self.thread_sequences.remove(&thread_id);
+                }
             }
             ClientEvent::ThreadPrefetchFailed(thread_id) => {
                 self.in_flight_idle_prefetches.remove(&thread_id);
@@ -2180,6 +2193,7 @@ impl AppState {
                 self.active_run_ids.remove(&thread_id);
                 self.worktree_setups.remove(&thread_id);
                 self.thread_sequences.remove(&thread_id);
+                self.background_side_sub_threads.remove(&thread_id);
                 self.loading_threads.remove(&thread_id);
                 self.seen_thread_runs.remove(&thread_id);
                 self.run_stops.remove(&thread_id);
@@ -2230,6 +2244,11 @@ impl AppState {
                         .insert(tid.clone(), Instant::now());
                 }
                 if self.background_launched_threads.remove(&tid) {
+                    if !self.keeps_side_thread_subscription(&tid)
+                        && self.selected_thread.as_deref() != Some(tid.as_str())
+                    {
+                        self.background_side_sub_threads.insert(tid);
+                    }
                     return;
                 }
                 let already_selected = self.selected_thread.as_deref() == Some(tid.as_str());
@@ -2257,6 +2276,7 @@ impl AppState {
             ClientEvent::ThreadLaunchFailed { thread_id, error } => {
                 if let Some(tid) = thread_id {
                     self.background_launched_threads.remove(&tid);
+                    self.background_side_sub_threads.remove(&tid);
                     self.pending_worktree_base.remove(&tid);
                     self.optimistic_running_threads.remove(&tid);
                     if let Some(thr) = self.threads.iter_mut().find(|t| t.id == tid) {
@@ -2661,6 +2681,7 @@ impl AppState {
                 run_ids,
                 history_cursor,
                 has_more_history,
+                snapshot_sequence,
             } => {
                 self.loading_threads.remove(&thread_id);
                 let was_empty = self
@@ -2674,6 +2695,14 @@ impl AppState {
                     history_cursor,
                     has_more_history,
                 );
+                if let Some(seq) = snapshot_sequence
+                    && self.timelines.contains_key(&thread_id)
+                {
+                    self.thread_sequences
+                        .entry(thread_id.clone())
+                        .and_modify(|cur| *cur = (*cur).max(seq))
+                        .or_insert(seq);
+                }
                 if self.selected_thread.as_deref() == Some(thread_id.as_str()) {
                     if was_empty && has_items {
                         self.restore_thread_scroll(&thread_id);
@@ -2914,7 +2943,79 @@ impl AppState {
                 run_id,
             } => {
                 let mut item = *item;
-                let items = self.timelines.entry(thread_id.clone()).or_default();
+                let question = matches!(item, TimelineItem::UserInputRequest { .. });
+                let secret = matches!(item, TimelineItem::SecretRequest(_));
+                let user_msg = matches!(item, TimelineItem::UserMessage { .. });
+                let compaction = matches!(item, TimelineItem::Compaction { .. });
+                let edits_file = matches!(item, TimelineItem::FileChange(_));
+                let ended_command = matches!(
+                    &item,
+                    TimelineItem::CommandExecution(cmd) if !cmd.running
+                )
+                .then(|| item.id().to_owned());
+                let may_have_media = match &item {
+                    TimelineItem::HtmlArtifact { .. } => true,
+                    TimelineItem::ToolCall { viewed_image_path, .. } => viewed_image_path.is_some(),
+                    TimelineItem::UserMessage { text, attachments, .. } => {
+                        attachments.iter().any(|a| a.is_image()) || text.contains("![")
+                    }
+                    TimelineItem::AssistantMessage { text, .. } => text.contains("!["),
+                    _ => false,
+                };
+                let may_have_hub_event = matches!(
+                    &item,
+                    TimelineItem::AssistantMessage {
+                        streaming: false,
+                        text,
+                        ..
+                    } if crate::hub_events::mentions_hub_event(text)
+                );
+                let updates_takeaway = matches!(
+                    &item,
+                    TimelineItem::AssistantMessage { streaming: false, .. }
+                        | TimelineItem::ProposedPlan { streaming: false, .. }
+                );
+                // Never fabricate a partial timeline from an incremental live delta when the
+                // thread isn't hydrated in memory (e.g. a trailing empty checkpoint arriving over
+                // a background side stream right after eviction): doing so poisons `timelines` so
+                // reopening skips `/bounded` and can render a blank conversation.
+                if !self.timelines.contains_key(&thread_id) {
+                    if !self.cached_thread_pages.contains_key(&thread_id) {
+                        self.thread_sequences.remove(&thread_id);
+                    }
+                    if question || secret {
+                        self.prune_answer_drafts(&thread_id);
+                    }
+                    if let Some(item_id) = ended_command {
+                        self.command_ended(&item_id);
+                    }
+                    if updates_takeaway || may_have_hub_event {
+                        let env_id = self.environment.environment_id.clone();
+                        let single = std::slice::from_ref(&item);
+                        if updates_takeaway {
+                            self.record_thread_takeaway_from_items(&env_id, &thread_id, single, None);
+                        }
+                        if may_have_hub_event {
+                            let _ = self.scan_thread_hub_events_in_slice(&env_id, &thread_id, single, true);
+                        }
+                    }
+                    return;
+                }
+                if let Some(rid) = run_id {
+                    self.timeline_run_ids
+                        .entry(thread_id.clone())
+                        .or_default()
+                        .insert(item.id().to_owned(), rid);
+                }
+                if matches!(item, TimelineItem::Subagent(_))
+                    && let Some(subs) = self.thread_subagents.get(&thread_id)
+                {
+                    crate::protocol::reconcile_subagent_items(std::slice::from_mut(&mut item), subs);
+                }
+                let item_id_for_media = may_have_media.then(|| item.id().to_owned());
+                let Some(items) = self.timelines.get_mut(&thread_id) else {
+                    return;
+                };
                 if let TimelineItem::UserMessage {
                     id: incoming_id,
                     message_id,
@@ -2955,50 +3056,6 @@ impl AppState {
                         )
                     });
                 }
-                if let Some(rid) = run_id {
-                    self.timeline_run_ids
-                        .entry(thread_id.clone())
-                        .or_default()
-                        .insert(item.id().to_owned(), rid);
-                }
-                if matches!(item, TimelineItem::Subagent(_))
-                    && let Some(subs) = self.thread_subagents.get(&thread_id)
-                {
-                    crate::protocol::reconcile_subagent_items(std::slice::from_mut(&mut item), subs);
-                }
-                let question = matches!(item, TimelineItem::UserInputRequest { .. });
-                let secret = matches!(item, TimelineItem::SecretRequest(_));
-                let user_msg = matches!(item, TimelineItem::UserMessage { .. });
-                let compaction = matches!(item, TimelineItem::Compaction { .. });
-                let edits_file = matches!(item, TimelineItem::FileChange(_));
-                let ended_command = matches!(
-                    &item,
-                    TimelineItem::CommandExecution(cmd) if !cmd.running
-                )
-                .then(|| item.id().to_owned());
-                let may_have_media = match &item {
-                    TimelineItem::HtmlArtifact { .. } => true,
-                    TimelineItem::ToolCall { viewed_image_path, .. } => viewed_image_path.is_some(),
-                    TimelineItem::UserMessage { text, attachments, .. } => {
-                        attachments.iter().any(|a| a.is_image()) || text.contains("![")
-                    }
-                    TimelineItem::AssistantMessage { text, .. } => text.contains("!["),
-                    _ => false,
-                };
-                let may_have_hub_event = matches!(
-                    &item,
-                    TimelineItem::AssistantMessage {
-                        streaming: false,
-                        text,
-                        ..
-                    } if crate::hub_events::mentions_hub_event(text)
-                );
-                let updates_takeaway = matches!(
-                    &item,
-                    TimelineItem::AssistantMessage { streaming: false, .. }
-                        | TimelineItem::ProposedPlan { streaming: false, .. }
-                );
-                let item_id_for_media = may_have_media.then(|| item.id().to_owned());
                 upsert_by(items, item, |a, b| a.id() == b.id());
                 if question || user_msg {
                     crate::protocol::collapse_answered_question_echo_messages(items);
@@ -3180,10 +3237,11 @@ impl AppState {
                 done,
             } => {
                 let maybe_completed_image = done || (target == "message" && chunk.contains(')'));
-                let items = if let Some(existing) = self.timelines.get_mut(&thread_id) {
-                    existing
-                } else {
-                    self.timelines.entry(thread_id.clone()).or_default()
+                let Some(items) = self.timelines.get_mut(&thread_id) else {
+                    if !self.cached_thread_pages.contains_key(&thread_id) {
+                        self.thread_sequences.remove(&thread_id);
+                    }
+                    return;
                 };
                 let lookup_id = mirror_item_id.as_deref().unwrap_or(id.as_str());
                 let found_idx = items.iter().rposition(|it| {

@@ -623,6 +623,7 @@ fn automation_prompt_subscribes_for_task_title_and_reveals_for_find() {
             run_ids: HashMap::new(),
             history_cursor: None,
             has_more_history: false,
+            snapshot_sequence: None,
         },
     );
     assert!(

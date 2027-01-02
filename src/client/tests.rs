@@ -3829,3 +3829,353 @@ fn direct_preview_prefetch_is_not_starved_by_idle_batch_prewarm() {
     );
     drop(bridge);
 }
+
+#[test]
+fn background_launch_side_sub_closes_on_select_and_eviction_reloads_full_bounded_snapshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let side_sub_req_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let side_sub_req_ids_ws = Arc::clone(&side_sub_req_ids);
+    let interrupted_req_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let interrupted_req_ids_ws = Arc::clone(&interrupted_req_ids);
+    let bounded_hits_bg = Arc::new(AtomicUsize::new(0));
+    let bounded_hits_bg_http = Arc::clone(&bounded_hits_bg);
+    let subscribe_afters = Arc::new(Mutex::new(Vec::<(String, Option<u64>)>::new()));
+    let subscribe_afters_ws = Arc::clone(&subscribe_afters);
+
+    let (port, _handle) = spawn_mock_server(
+        32,
+        move |_, req, stream| {
+            let mut ws = req.accept_ws(stream);
+            while let Some(env) = ws.next_json() {
+                match env["_tag"].as_str() {
+                    Some("Interrupt") => {
+                        if let Some(rid) = env["requestId"].as_str() {
+                            interrupted_req_ids_ws.lock().unwrap().push(rid.to_owned());
+                        }
+                    }
+                    Some("Request") => {
+                        let id = env["id"].as_str().unwrap_or("").to_owned();
+                        let tag = env["tag"].as_str().unwrap_or("");
+                        match tag {
+                            "orchestration.subscribeShell" => {
+                                ws.chunk(&id, json!([{ "kind": "synchronized" }]));
+                            }
+                            "orchestration.launchThread" => {
+                                ws.exit_ok(
+                                    &id,
+                                    json!({
+                                        "threadId": "thr-bg",
+                                        "sequence": 10,
+                                        "projection": {
+                                            "messages": [],
+                                            "visibleTurnItems": [{
+                                                "sourceItemId": "u-bg-1",
+                                                "item": {
+                                                    "id": "u-bg-1",
+                                                    "type": "user_message",
+                                                    "status": "completed",
+                                                    "messageId": "m-bg-1",
+                                                    "text": "Inspect DoiT usage",
+                                                    "updatedAt": "2027-01-01T19:51:10Z"
+                                                }
+                                            }]
+                                        }
+                                    }),
+                                );
+                            }
+                            "orchestration.subscribeThread" => {
+                                let tid = env["payload"]["threadId"].as_str().unwrap_or("").to_owned();
+                                let after = env["payload"]["afterSequence"].as_u64();
+                                subscribe_afters_ws.lock().unwrap().push((tid.clone(), after));
+                                if tid == "thr-bg" && id.starts_with("sidethread-") {
+                                    side_sub_req_ids_ws.lock().unwrap().push(id.clone());
+                                    // Immediately emit a trailing empty checkpoint (seq 47) as if it
+                                    // raced on the side stream.
+                                    ws.chunk(
+                                        &id,
+                                        json!([{
+                                            "kind": "event",
+                                            "sequence": 47,
+                                            "event": {
+                                                "type": "turn-item.updated",
+                                                "payload": {
+                                                    "id": "chk-bg-1",
+                                                    "type": "checkpoint",
+                                                    "checkpointId": "cp-bg-1",
+                                                    "scopeId": "root",
+                                                    "turnCount": 1,
+                                                    "files": []
+                                                }
+                                            }
+                                        }]),
+                                    );
+                                } else {
+                                    ws.chunk(&id, json!([{ "kind": "synchronized" }]));
+                                }
+                            }
+                            _ => ws.exit_ok(&id, json!({})),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        },
+        move |_, req, stream| match req.path.as_str() {
+            "/.well-known/t3/environment" => respond_ok(
+                stream,
+                &mock_environment_json("env-bg", "Mock BG", "0.1.19", None),
+            ),
+            "/oauth/token" => respond_ok(
+                stream,
+                &mock_oauth_token_json(
+                    "tok-bg",
+                    "Bearer",
+                    3600,
+                    "orchestration:read orchestration:operate",
+                ),
+            ),
+            "/api/auth/session" => respond_ok(
+                stream,
+                &json!({
+                    "authenticated": true,
+                    "sessionId": "sess-bg",
+                    "sessionMethod": "bearer-token",
+                    "scopes": ["orchestration:read", "orchestration:operate"],
+                    "permissions": ["orchestration:read", "orchestration:operate"],
+                    "expiresAt": "2027-01-03T00:00:00Z"
+                }),
+            ),
+            "/api/auth/websocket-ticket/rpc" => respond_ok(
+                stream,
+                &json!({ "ticket": "ws-ticket-bg", "expiresAt": "2027-01-03T00:00:00Z" }),
+            ),
+            path if path.starts_with("/api/orchestration/shell") => respond_ok(
+                stream,
+                &json!({
+                    "snapshotSequence": 5,
+                    "projects": [mock_project_json("p-1", "r3", "/tmp/r3", "2027-01-01T00:00:00Z")],
+                    "threads": [
+                        mock_thread_json("thr-main", "p-1", "Main", "2027-01-01T00:00:00Z", "2027-01-01T19:50:00Z", json!({}))
+                    ],
+                    "archivedThreads": []
+                }),
+            ),
+            path if path.starts_with("/api/orchestration/threads/thr-main/bounded") => respond_ok(
+                stream,
+                &json!({
+                    "snapshotSequence": 5,
+                    "historyCursor": null,
+                    "hasMoreHistory": false,
+                    "projection": {
+                        "messages": [],
+                        "visibleTurnItems": [{
+                            "sourceItemId": "u-main-1",
+                            "item": {
+                                "id": "u-main-1",
+                                "type": "user_message",
+                                "status": "completed",
+                                "messageId": "m-main-1",
+                                "text": "Main thread",
+                                "updatedAt": "2027-01-01T19:50:00Z"
+                            }
+                        }]
+                    }
+                }),
+            ),
+            path if path.starts_with("/api/orchestration/threads/thr-bg/bounded") => {
+                bounded_hits_bg_http.fetch_add(1, Ordering::SeqCst);
+                respond_ok(
+                    stream,
+                    &json!({
+                        "snapshotSequence": 47,
+                        "historyCursor": null,
+                        "hasMoreHistory": false,
+                        "projection": {
+                            "messages": [],
+                            "visibleTurnItems": [
+                                {
+                                    "sourceItemId": "u-bg-1",
+                                    "item": {
+                                        "id": "u-bg-1",
+                                        "type": "user_message",
+                                        "status": "completed",
+                                        "messageId": "m-bg-1",
+                                        "text": "Inspect DoiT usage",
+                                        "updatedAt": "2027-01-01T19:51:10Z"
+                                    }
+                                },
+                                {
+                                    "sourceItemId": "a-bg-1",
+                                    "item": {
+                                        "id": "a-bg-1",
+                                        "type": "assistant_message",
+                                        "status": "completed",
+                                        "messageId": "ma-bg-1",
+                                        "text": "Full DoiT analysis",
+                                        "updatedAt": "2027-01-01T19:58:31Z"
+                                    }
+                                },
+                                {
+                                    "sourceItemId": "chk-bg-1",
+                                    "item": {
+                                        "id": "chk-bg-1",
+                                        "type": "checkpoint",
+                                        "checkpointId": "cp-bg-1",
+                                        "scopeId": "root",
+                                        "turnCount": 1,
+                                        "files": []
+                                    }
+                                }
+                            ]
+                        }
+                    }),
+                )
+            }
+            path => respond_json(stream, "404 Not Found", &json!({ "error": path })),
+        },
+    );
+
+    let bridge = connect_bridge(ConnectConfig {
+        base_url: format!("http://127.0.0.1:{port}"),
+        credential: "PAIR-BG".to_owned(),
+        auth_mode: AuthMode::PairingCode,
+        expected_environment_id: Some("env-bg".to_owned()),
+        require_https: false,
+    });
+
+    let mut app = crate::app::AppState::new(false);
+    let mut connected = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        connected = app.connection.is_live() && app.timelines.contains_key("thr-main");
+        connected
+    });
+    assert!(connected, "mock worker must connect and hydrate thr-main");
+
+    // 1. Background launch opens a `sidethread-*` subscription and atomically records seq 10.
+    app.threads.push(crate::protocol::ThreadShell {
+        id: "thr-bg".to_owned(),
+        project_id: "p-1".to_owned(),
+        title: "DoiT usage inspection".to_owned(),
+        status: "completed".to_owned(),
+        ..crate::protocol::ThreadShell::default()
+    });
+    app.background_launched_threads.insert("thr-bg".to_owned());
+    bridge.send(ClientCommand::LaunchThread(Box::new(LaunchThreadRequest {
+        thread_id: Some("thr-bg".to_owned()),
+        reuse_existing_thread: false,
+        project_id: "p-1".to_owned(),
+        title: "DoiT usage inspection".to_owned(),
+        generate_title: false,
+        model_selection: crate::protocol::ModelSelection::default(),
+        runtime_mode: "full-access".to_owned(),
+        interaction_mode: "default".to_owned(),
+        use_worktree: false,
+        worktree_base_ref: None,
+        group: None,
+        initial_prompt: Some("Inspect DoiT usage".to_owned()),
+        initial_message_id: Some("m-bg-1".to_owned()),
+        attachments: Vec::new(),
+        context_threads: Vec::new(),
+        link_pr: None,
+        background: true,
+    })));
+    let mut side_opened = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        side_opened = !side_sub_req_ids.lock().unwrap().is_empty()
+            && app.thread_sequences.get("thr-bg") == Some(&47)
+            && app.background_side_sub_threads.contains("thr-bg");
+        side_opened
+    });
+    assert!(side_opened, "background launch should open side sub and apply live event while hydrated");
+    let bg_side_req_id = side_sub_req_ids.lock().unwrap()[0].clone();
+
+    // 2. Selecting `thr-bg` promotes it to the primary thread stream and MUST interrupt the
+    //    duplicate background `sidethread-*` subscription on the server.
+    app.selected_thread = Some("thr-bg".to_owned());
+    bridge.send(ClientCommand::SelectThreadWithCursor {
+        thread_id: "thr-bg".to_owned(),
+        after_sequence: Some(47),
+    });
+    let mut interrupted = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        interrupted = interrupted_req_ids
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|rid| rid == &bg_side_req_id);
+        interrupted
+    });
+    assert!(
+        interrupted,
+        "selecting a background-launched thread must interrupt its duplicate side stream {bg_side_req_id}; interrupted={:?}",
+        interrupted_req_ids.lock().unwrap()
+    );
+
+    // 3. Switch back to `thr-main` and evict `thr-bg`. Even if a late empty checkpoint arrives
+    //    before eviction settles, reopening `thr-bg` must fetch `/bounded` and restore all 3 items.
+    app.selected_thread = Some("thr-main".to_owned());
+    let mut tx = rune::Tx::default();
+    let _ = app.handle_memory_warning(&mut tx);
+    assert!(!app.timelines.contains_key("thr-bg"));
+    assert!(!app.thread_sequences.contains_key("thr-bg"));
+
+    app.apply_event(ClientEvent::ThreadSequenceUpdated {
+        thread_id: "thr-bg".to_owned(),
+        sequence: 48,
+    });
+    app.apply_event(ClientEvent::ThreadItemUpserted {
+        thread_id: "thr-bg".to_owned(),
+        item: Box::new(crate::protocol::TimelineItem::Checkpoint {
+            id: "chk-bg-late".to_owned(),
+            checkpoint_id: "cp-bg-late".to_owned(),
+            scope_id: "root".to_owned(),
+            turn_count: 1,
+            files_count: 0,
+        }),
+        run_id: Some("run-1".to_owned()),
+    });
+    assert!(!app.timelines.contains_key("thr-bg"));
+    assert!(!app.thread_sequences.contains_key("thr-bg"));
+
+    let hits_before = bounded_hits_bg.load(Ordering::SeqCst);
+    app.selected_thread = Some("thr-bg".to_owned());
+    app.loading_threads.insert("thr-bg".to_owned());
+    bridge.send(ClientCommand::SelectThread("thr-bg".to_owned()));
+    let mut restored = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        restored = app.timelines.get("thr-bg").is_some_and(|tl| tl.len() == 3)
+            && !app.loading_threads.contains("thr-bg");
+        restored
+    });
+    assert!(
+        restored,
+        "reopening evicted thr-bg must restore full 3-item timeline via /bounded, got {:?}",
+        app.timelines.get("thr-bg")
+    );
+    assert!(bounded_hits_bg.load(Ordering::SeqCst) > hits_before);
+    let bg_afters: Vec<Option<u64>> = subscribe_afters
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(tid, _)| tid == "thr-bg")
+        .map(|(_, after)| *after)
+        .collect();
+    assert!(
+        !bg_afters.contains(&Some(48)),
+        "evicted thread must never subscribe with late poisoned cursor 48: {bg_afters:?}"
+    );
+    drop(bridge);
+}
