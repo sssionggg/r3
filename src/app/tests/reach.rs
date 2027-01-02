@@ -981,3 +981,118 @@ fn branch_filter_enter_honors_custom_unlisted_name_over_substring_match() {
         ClientCommand::SwitchVcsRef { ref_name, .. } if ref_name == "release/9"
     )));
 }
+
+#[test]
+fn cmd_z_undoes_settling_across_composer_drafts_sidebar_menus_and_offline() {
+    let (mut state, sent) = live();
+    state.threads.retain(|t| t.id == MAIN || t.id == OTHER);
+    // Keep a saved draft in OTHER so settling MAIN advances into a thread with a non-empty draft.
+    state.select_thread(OTHER.to_owned());
+    state.composer = rune::TextEdit::new("keep my saved draft");
+    state.select_thread(MAIN.to_owned());
+    let mut rt = runtime(state);
+    let cmd_key = |rt: &mut Runtime<AppState>, ch: char, shift: bool| {
+        rt.key(super::harness::key_ev(Key::Command(ch), true, shift, false));
+        settle(rt);
+    };
+    let is_settled = |rt: &Runtime<AppState>, id: &str| {
+        rt.state.thread_by_id(id).unwrap().is_settled()
+    };
+
+    // 1. Focus composer on MAIN and settle via ⇧⌘S -> advances to OTHER (which has a restored draft).
+    //    Pressing ⌘Z immediately must undo settling MAIN without touching OTHER's restored draft.
+    click(&mut rt, "composer-input");
+    commands(&sent);
+    cmd_key(&mut rt, 's', true);
+    assert!(is_settled(&rt, MAIN));
+    assert_eq!(rt.state.selected_thread.as_deref(), Some(OTHER));
+    assert!(rt.state.composer.focused);
+    assert_eq!(rt.state.composer.text, "keep my saved draft");
+    cmd_key(&mut rt, 'z', false);
+    assert!(!is_settled(&rt, MAIN), "⌘Z must undo settle even when next thread restored a draft");
+    assert_eq!(
+        rt.state.composer.text, "keep my saved draft",
+        "⌘Z must leave restored draft untouched"
+    );
+    assert!(commands(&sent).iter().any(|cmd| matches!(
+        cmd,
+        ClientCommand::ChangeThread { thread_id, change: ThreadChange::Unsettle, .. } if thread_id == MAIN
+    )));
+    // ⇧⌘Z redoes settling MAIN.
+    cmd_key(&mut rt, 'z', true);
+    assert!(is_settled(&rt, MAIN), "⇧⌘Z must redo settling MAIN");
+    cmd_key(&mut rt, 'z', false);
+    assert!(!is_settled(&rt, MAIN));
+
+    // 2. Actively type in OTHER's composer, then settle MAIN from the thread context menu:
+    //    settling blurs the composer so ⌘Z undoes settling MAIN and leaves the typed draft intact.
+    click(&mut rt, "composer-input");
+    type_text(&mut rt, " plus edit");
+    assert_eq!(rt.state.composer.text, "keep my saved draft plus edit");
+    rt.update(|s, tx| {
+        crate::ui::native_menus::open_thread_context_menu(s, MAIN.to_owned(), (120.0, 180.0), tx);
+    });
+    settle(&mut rt);
+    rt.resolve_popup(Some("settle")).unwrap();
+    settle(&mut rt);
+    assert!(is_settled(&rt, MAIN));
+    assert!(!rt.state.composer.focused);
+    cmd_key(&mut rt, 'z', false);
+    assert!(!is_settled(&rt, MAIN), "⌘Z must undo context-menu settle");
+    assert_eq!(rt.state.composer.text, "keep my saved draft plus edit");
+
+    // 3. Once the user edits text in the composer AFTER settling, ⌘Z belongs to the composer.
+    rt.update(|s, tx| {
+        crate::ui::native_menus::open_thread_context_menu(s, MAIN.to_owned(), (120.0, 180.0), tx);
+    });
+    settle(&mut rt);
+    rt.resolve_popup(Some("settle")).unwrap();
+    settle(&mut rt);
+    assert!(is_settled(&rt, MAIN));
+    click(&mut rt, "composer-input");
+    type_text(&mut rt, "!");
+    assert!(rt.state.composer.text.ends_with('!'));
+    cmd_key(&mut rt, 'z', false);
+    assert!(!rt.state.composer.text.ends_with('!'), "first ⌘Z undoes typed text");
+    cmd_key(&mut rt, 'z', false);
+    assert!(
+        is_settled(&rt, MAIN),
+        "spamming ⌘Z inside an edited composer must not undo settled thread"
+    );
+
+    // 4. Settling the only remaining active thread via ⇧⌘S while composer has typed edits
+    //    blurs the composer so ⌘Z immediately undoes the settle.
+    rt.update(|s, _| {
+        for t in &mut s.threads {
+            if t.id != OTHER {
+                t.settled_override = Some("settled".into());
+                t.settled_at = Some(AT.into());
+            }
+        }
+    });
+    settle(&mut rt);
+    click(&mut rt, "composer-input");
+    type_text(&mut rt, "?");
+    let before_text = rt.state.composer.text.clone();
+    cmd_key(&mut rt, 's', true);
+    assert!(is_settled(&rt, OTHER));
+    assert_eq!(rt.state.selected_thread.as_deref(), Some(OTHER));
+    assert!(!rt.state.composer.focused);
+    cmd_key(&mut rt, 'z', false);
+    assert!(!is_settled(&rt, OTHER), "⌘Z must undo settling the last active thread");
+    assert_eq!(rt.state.composer.text, before_text);
+
+    // 5. Offline queued settle still supports ⌘Z undo.
+    rt.update(|s, _| {
+        s.connection = ConnectionState::Offline {
+            label: "This computer".to_owned(),
+            detail: "offline".to_owned(),
+        };
+    });
+    settle(&mut rt);
+    cmd_key(&mut rt, 's', true);
+    assert!(is_settled(&rt, OTHER));
+    assert!(rt.state.can_undo_sidebar_group());
+    cmd_key(&mut rt, 'z', false);
+    assert!(!is_settled(&rt, OTHER), "⌘Z must undo an offline queued settle");
+}

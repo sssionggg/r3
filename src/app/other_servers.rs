@@ -3073,6 +3073,12 @@ impl AppState {
                     if let Some(bridge) = &server.bridge {
                         bridge.send(ClientCommand::RefreshShell);
                     }
+                    if matches!(change, ThreadChange::Settle | ThreadChange::Archive) {
+                        self.invalidate_park_undo_for_env_threads(
+                            Some(&super::master_feed::norm_env_id(id)),
+                            &[thread_id],
+                        );
+                    }
                     self.set_error_banner(format!("{name} on {label} couldn’t be {how}: {error}"));
                     return;
                 }
@@ -3673,15 +3679,61 @@ impl AppState {
         true
     }
 
-    /// Settles a thread of another server, or takes it back to the inbox.
-    pub fn settle_thread_elsewhere(&mut self, server_id: &str, thread_id: &str, settled: bool) {
+    pub(super) fn apply_snooze_elsewhere_silent(
+        &mut self,
+        server_id: &str,
+        thread_id: &str,
+        snoozed_until: String,
+    ) -> bool {
         let env = super::master_feed::norm_env_id(server_id);
         let Some(server) = self.other_servers.get_mut(&env).filter(|o| o.can_organize()) else {
-            return;
+            return false;
         };
+        let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        if thread.is_settled() || thread.is_archived() || Self::snooze_blocked_reason(thread).is_some()
+        {
+            return false;
+        }
+        let now = now_iso8601_utc();
+        let change = ThreadChange::Snooze {
+            until: snoozed_until,
+        };
+        thread.set_place(change.moved(&thread.place(), &now));
+        thread.snoozed_at = Some(now.into());
+        if let Some(bridge) = &server.bridge {
+            let command_id = Uuid::new_v4().to_string();
+            server
+                .sent
+                .insert(command_id.clone(), (thread_id.to_owned(), change.clone()));
+            bridge.send(ClientCommand::ChangeThread {
+                command_id,
+                thread_id: thread_id.to_owned(),
+                change,
+            });
+        }
+        self.master_feed.bump();
+        self.sync_dock_badge();
+        true
+    }
+
+    pub(super) fn apply_thread_settled_elsewhere(
+        &mut self,
+        server_id: &str,
+        thread_id: &str,
+        settled: bool,
+    ) -> Option<crate::app::SidebarParkMove> {
+        let env = super::master_feed::norm_env_id(server_id);
+        let server = self.other_servers.get_mut(&env).filter(|o| o.can_organize())?;
         let change = if settled { ThreadChange::Settle } else { ThreadChange::Unsettle };
-        let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else { return };
+        let thread = server.threads.iter_mut().find(|t| t.id == thread_id)?;
+        if thread.is_archived() || thread.is_settled() == settled {
+            return None;
+        }
+        let before = Self::parking_of(thread);
         thread.set_place(change.moved(&thread.place(), &now_iso8601_utc()));
+        let after = Self::parking_of(thread);
         if let Some(bridge) = &server.bridge {
             let command_id = Uuid::new_v4().to_string();
             server.sent.insert(command_id.clone(), (thread_id.to_owned(), change.clone()));
@@ -3693,6 +3745,24 @@ impl AppState {
         }
         self.master_feed.bump();
         self.sync_dock_badge();
+        Some(crate::app::SidebarParkMove {
+            server_id: Some(env),
+            thread_id: thread_id.to_owned(),
+            before,
+            after,
+        })
+    }
+
+    /// Settles a thread of another server, or takes it back to the inbox.
+    pub fn settle_thread_elsewhere(&mut self, server_id: &str, thread_id: &str, settled: bool) {
+        let Some(mv) = self.apply_thread_settled_elsewhere(server_id, thread_id, settled) else {
+            return;
+        };
+        if settled {
+            self.push_park_undo(vec![mv], "Thread settled".to_owned());
+        } else {
+            self.invalidate_park_undo_for_env_threads(mv.server_id.as_deref(), &[mv.thread_id]);
+        }
     }
 
     /// Marks a thread on another server as visited so peeking it from HQ immediately demotes it

@@ -15983,3 +15983,188 @@ fn hub_custom_event_pr_open_thread_opens_actual_thread_never_automation() {
         rt.state.master_feed.sheet_stack.last().map(|l| &l.kind)
     );
 }
+
+#[test]
+fn hub_cmd_z_undoes_settling_focused_remote_folded_and_sheet_threads() {
+    let (mut state, rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t_home_1 = test_thread("t-hub-1", "proj-t3code", "Ship Hub undo shortcut");
+    t_home_1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".into());
+    t_home_1.pull_requests = vec![crate::protocol::ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/api".to_owned(),
+        number: 77,
+        url: "https://github.com/acme/api/pull/77".to_owned(),
+        ..Default::default()
+    }];
+    let mut t_home_2 = test_thread("t-hub-2", "proj-t3code", "Follow-up Hub card");
+    t_home_2.latest_run_completed_at = Some("2026-12-30T04:55:00Z".into());
+    state.threads.push(t_home_1);
+    state.threads.push(t_home_2);
+    state.timelines.insert("t-hub-1".to_owned(), Vec::new());
+    state.timelines.insert("t-hub-2".to_owned(), Vec::new());
+
+    let (remote_bridge, rx_remote) = ServerBridge::recording();
+    let mut t_rem = test_thread("t-rem-1", "proj-remote", "Remote worker finish");
+    t_rem.latest_run_completed_at = Some("2026-12-30T04:58:00Z".into());
+    let mut remote = OtherServer::new("env-vps".to_owned(), "VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(remote_bridge);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "vps/app".to_owned(),
+        workspace_root: "/srv/app".to_owned(),
+        ..Default::default()
+    }];
+    remote.threads = vec![t_rem];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-vps".to_owned(),
+        label: "VPS".to_owned(),
+        base_url: "http://env-vps.example.test".to_owned(),
+        bearer_token: "token-vps".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, (id, env, tid)) in [
+        ("ev-h1", "env-home", "t-hub-1"),
+        ("ev-r1", "env-vps", "t-rem-1"),
+        ("ev-h2", "env-home", "t-hub-2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: id.to_owned(),
+            env_id: env.to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            repo: Some("acme/api".to_owned()),
+            pr: Some(77),
+            ..hub_event("fold:77", "CI passed on PR", CustomEventLevel::Unread)
+        }],
+        None,
+    );
+    let fold_id = event_id(&state, "fold:77");
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    rt.on_key = Some(crate::app::handle_key);
+    let cmd_z = |rt: &mut Runtime<AppState>, shift: bool| {
+        rt.key(super::harness::key_ev(rune::Key::Command('z'), true, shift, false));
+        settle_frames(rt, 3);
+    };
+
+    // 1. Base Hub stream: settle focused-server row with a folded custom event, then undo with ⌘Z
+    //    -> thread AND folded event come back.
+    rt.state
+        .set_master_hovered_row(Some(("env-home".to_owned(), "t-hub-1".to_owned())));
+    settle_frames(&mut rt, 2);
+    rt.click("master-row-settle/env-home/t-hub-1");
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-hub-1").unwrap().is_settled());
+    assert!(rt.state.custom_hub_event(&fold_id).unwrap().resolved);
+    let _ = rx_home.try_iter().collect::<Vec<_>>();
+
+    cmd_z(&mut rt, false);
+    assert!(
+        !rt.state.thread_by_id("t-hub-1").unwrap().is_settled(),
+        "⌘Z on Hub must unsettle the settled thread"
+    );
+    assert!(
+        !rt.state.custom_hub_event(&fold_id).unwrap().resolved,
+        "⌘Z on Hub must reopen folded custom events resolved with the thread"
+    );
+    assert!(rx_home.try_iter().any(|cmd| matches!(
+        cmd,
+        ClientCommand::ChangeThread { thread_id, change: crate::protocol::ThreadChange::Unsettle, .. }
+            if thread_id == "t-hub-1"
+    )));
+    // ⇧⌘Z redoes both the settle and the folded custom event resolution.
+    cmd_z(&mut rt, true);
+    assert!(rt.state.thread_by_id("t-hub-1").unwrap().is_settled());
+    assert!(rt.state.custom_hub_event(&fold_id).unwrap().resolved);
+    cmd_z(&mut rt, false);
+    assert!(!rt.state.thread_by_id("t-hub-1").unwrap().is_settled());
+
+    // 2. Hub Slide-Over Sheet: clicking Settle & Next advances to next card and focuses its
+    //    composer; pressing ⌘Z immediately must still undo settling the prior sheet's thread!
+    rt.click("master-row-peek/env-home/t-hub-1");
+    settle_frames(&mut rt, 3);
+    rt.click("master-sheet-settle-next");
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-hub-1").unwrap().is_settled());
+    assert!(
+        rt.state.composer.focused || rt.state.master_feed.is_sheet_reply_focused(),
+        "Settle & Next focuses the next sheet composer"
+    );
+    cmd_z(&mut rt, false);
+    assert!(
+        !rt.state.thread_by_id("t-hub-1").unwrap().is_settled(),
+        "⌘Z while next Hub Slide-Over Sheet composer is focused must undo settle"
+    );
+
+    // 3. Remote server thread on Hub: settle via hover pill, focus untouched Ask Hub input,
+    //    and press ⌘Z -> remote thread is unsettled on its server!
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 40);
+    let (rx, ry) = rt
+        .find("master-row-peek/env-vps/t-rem-1")
+        .expect("remote Hub row visible");
+    rt.pointer_move(rx, ry);
+    settle_frames(&mut rt, 4);
+    rt.click("master-row-settle/env-vps/t-rem-1");
+    settle_frames(&mut rt, 3);
+    assert!(
+        rt.state
+            .thread_in_env("env-vps", "t-rem-1")
+            .unwrap()
+            .is_settled()
+    );
+    assert!(
+        rt.state
+            .notice_banner
+            .as_deref()
+            .is_some_and(|m| m.contains("⌘Z"))
+    );
+    let _ = rx_remote.try_iter().collect::<Vec<_>>();
+    // Focus untouched Ask Hub input explicitly to verify `master_input_key_preview` forwards ⌘Z.
+    rt.update(|s, tx| {
+        s.master.input.focused = true;
+        tx.focus(crate::app::MASTER_INPUT_KEY, false);
+    });
+    settle_frames(&mut rt, 2);
+    cmd_z(&mut rt, false);
+    assert!(
+        !rt.state
+            .thread_in_env("env-vps", "t-rem-1")
+            .unwrap()
+            .is_settled(),
+        "⌘Z while untouched Ask Hub input is focused must unsettle the remote thread"
+    );
+    assert!(rx_remote.try_iter().any(|cmd| matches!(
+        cmd,
+        ClientCommand::ChangeThread { thread_id, change: crate::protocol::ThreadChange::Unsettle, .. }
+            if thread_id == "t-rem-1"
+    )));
+}

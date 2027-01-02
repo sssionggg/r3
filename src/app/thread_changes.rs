@@ -196,6 +196,9 @@ impl AppState {
         if let Err(error) = result
             && !done.change.is_about_reading()
         {
+            if matches!(done.change, ThreadChange::Settle | ThreadChange::Archive) {
+                self.invalidate_park_undo_for_env_threads(None, std::slice::from_ref(&done.thread_id));
+            }
             let name = self.quoted_title(&done.thread_id);
             let how = done.change.participle();
             self.set_error_banner(format!("{name} couldn’t be {how}: {error}"));

@@ -191,8 +191,11 @@ fn settle_button(it: &ThreadElsewhere<'_>, k: &Kit) -> El {
             .size(22.0, 20.0)
             .fill(k.c.layer_02)
             .hover_fill(k.c.layer_03)
-            .on_press(move |s: &mut AppState| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.settle_thread_elsewhere(&server, &thread, !settled);
+                if !settled {
+                    s.blur_for_sidebar_action(tx);
+                }
             }),
         format!("elsewhere-settle/{}/{}", it.server.id, it.thread.id),
         label,

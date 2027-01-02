@@ -1332,12 +1332,11 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 s.navigate_forward_in_window(tx);
                 return true;
             }
-            // If the composer is completely untouched (empty with no text undo/redo history,
-            // e.g. auto-focused when selecting a thread after a sidebar drag), let ⌘Z / ⇧⌘Z
-            // undo or redo sidebar thread group moves. Once the user edits text in the composer,
+            // If the composer has no text undo/redo history (e.g. freshly opened or auto-focused
+            // when settling/selecting a thread, even if restoring a saved draft), let ⌘Z / ⇧⌘Z
+            // undo or redo sidebar/settle actions. Once the user edits text in the composer,
             // ⌘Z / ⇧⌘Z strictly belongs to the composer even if undone back to empty.
-            if s.composer.text.is_empty()
-                && s.composer.history_len() == (0, 0)
+            if s.composer.history_len() == (0, 0)
                 && s.composer.preedit().is_none()
                 && s.handle_sidebar_group_undo_key(ev, tx)
             {
@@ -2600,6 +2599,13 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
             }
             if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
                 s.navigate_forward_in_window(tx);
+                return true;
+            }
+            if s.side_chat_composers
+                .get(&tid_key_prev)
+                .is_some_and(|ed| ed.history_len() == (0, 0) && ed.preedit().is_none())
+                && s.handle_sidebar_group_undo_key(ev, tx)
+            {
                 return true;
             }
             if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {

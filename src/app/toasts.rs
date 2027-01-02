@@ -682,6 +682,20 @@ impl AppState {
         }
     }
 
+    pub(super) fn dismiss_undo_sidebar_toast(&mut self, undo_id: u64) {
+        let before_items = self.toasts.items.len();
+        self.toasts
+            .items
+            .retain(|t| t.action != Some(ToastAction::UndoSidebar(undo_id)));
+        self.toasts
+            .history
+            .retain(|h| h.action != Some(ToastAction::UndoSidebar(undo_id)));
+        if self.toasts.items.len() != before_items {
+            self.sync_legacy_notice_fields();
+            self.schedule_next_toast_wake();
+        }
+    }
+
     fn dismiss_toast_without_pulse(&mut self, id: u64) {
         if id == 0 {
             self.clear_notice_banner();

@@ -1336,6 +1336,9 @@ pub struct SidebarParking {
 /// A thread that was settled, archived, or brought back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SidebarParkMove {
+    /// `None` for the currently focused server; `Some(env_id)` for a secondary server in
+    /// `other_servers`.
+    pub server_id: Option<String>,
     pub thread_id: String,
     pub before: SidebarParking,
     pub after: SidebarParking,
@@ -1347,6 +1350,7 @@ pub struct SidebarGroupUndoEntry {
     pub moves: Vec<SidebarGroupMove>,
     pub placement_moves: Vec<SidebarPlacementMove>,
     pub park_moves: Vec<SidebarParkMove>,
+    pub resolved_hub_events: Vec<String>,
     pub label: Option<String>,
 }
 
