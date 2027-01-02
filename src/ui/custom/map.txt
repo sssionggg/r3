@@ -287,6 +287,7 @@ rail-shell
                hub-source/*
                 hub-source-glyph/*
                 hub-github-open
+                 icon
                  label
            prs-issues-workspace
             pr-queue
@@ -311,6 +312,7 @@ rail-shell
             pr-page-detail
              pr-detail
               pr-page-open-host
+              pr-page-copy-link
               pr-page-open-agent
                label
               pr-view-refresh
@@ -757,6 +759,7 @@ rail-shell
                 rp-launch-details
                pr-detail
                 pr-page-open-host
+                pr-page-copy-link
                 pr-page-open-agent
                  label
                 pr-view-refresh

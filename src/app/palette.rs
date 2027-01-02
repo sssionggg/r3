@@ -225,6 +225,56 @@ impl AppState {
     }
 
     fn active_reference_copy(&self) -> Option<(String, &'static str)> {
+        if self.is_master_page_active()
+            && let Some(layer) = self.master_feed.sheet_stack.last()
+        {
+            return match &layer.kind {
+                MasterSheetKind::PullRequest {
+                    pr_key,
+                    repository,
+                    number,
+                    ..
+                } => {
+                    let url = self
+                        .active_pr_view
+                        .as_ref()
+                        .filter(|v| {
+                            v.key.eq_ignore_ascii_case(pr_key)
+                                || (v.number == *number
+                                    && v.repository.eq_ignore_ascii_case(repository))
+                        })
+                        .and_then(OpenPullRequestView::link_url)
+                        .or_else(|| {
+                            layer
+                                .pr
+                                .as_deref()
+                                .map(|p| p.url.trim())
+                                .filter(|u| !u.is_empty())
+                        });
+                    url.map(|u| (u.to_owned(), "Copied PR link"))
+                }
+                MasterSheetKind::CustomEvent { event_id } => self
+                    .custom_hub_event(event_id)
+                    .and_then(|ev| ev.url.as_deref())
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(|u| (u.to_owned(), "Copied event link")),
+                MasterSheetKind::Thread {
+                    env_id, thread_id, ..
+                } => {
+                    let thr = self.thread_in_env(env_id, thread_id)?;
+                    if let Some(pr) = thr
+                        .active_pull_requests()
+                        .into_iter()
+                        .find(|pr| !pr.url.trim().is_empty())
+                    {
+                        return Some((pr.url, "Copied PR link"));
+                    }
+                    (!thr.id.is_empty()).then(|| (thr.id.clone(), "Copied thread ID"))
+                }
+                MasterSheetKind::Recap => None,
+            };
+        }
         if self.active_tab == WorkspaceTab::PullRequests {
             if self.pr_issues_subtab == 1 {
                 if let Some(view) = &self.issue_view {
@@ -235,13 +285,13 @@ impl AppState {
                 }
                 return None;
             }
-            if self.pr_page_detail_open
+            if !self.pr_page_shows_only_list()
                 && let Some(view) = &self.active_pr_view
+                && (self.pr_page_key.as_deref() == Some(view.key.as_str())
+                    || self.pr_page_detail_open)
+                && let Some(url) = view.link_url()
             {
-                let url = view.url.trim();
-                if !url.is_empty() {
-                    return Some((url.to_owned(), "Copied PR link"));
-                }
+                return Some((url.to_owned(), "Copied PR link"));
             }
             return None;
         }
@@ -259,8 +309,8 @@ impl AppState {
                     let url = self
                         .active_pr_view
                         .as_ref()
-                        .filter(|v| v.number == pr.number && !v.url.trim().is_empty())
-                        .map(|v| v.url.trim())
+                        .filter(|v| v.number == pr.number)
+                        .and_then(OpenPullRequestView::link_url)
                         .unwrap_or_else(|| pr.url.trim());
                     if !url.is_empty() {
                         return Some((url.to_owned(), "Copied PR link"));
@@ -289,9 +339,30 @@ impl AppState {
     }
 
     fn active_pr_number_for_copy(&self) -> Option<u64> {
+        if self.is_master_page_active()
+            && let Some(layer) = self.master_feed.sheet_stack.last()
+        {
+            return match &layer.kind {
+                MasterSheetKind::PullRequest { number, .. } => Some(*number),
+                MasterSheetKind::Thread {
+                    env_id, thread_id, ..
+                } => self
+                    .thread_in_env(env_id, thread_id)
+                    .and_then(|thr| thr.active_pull_requests().first().map(|pr| pr.number)),
+                MasterSheetKind::CustomEvent { .. } | MasterSheetKind::Recap => None,
+            };
+        }
         if self.active_tab == WorkspaceTab::PullRequests {
-            return (self.pr_issues_subtab == 0 && self.pr_page_detail_open)
-                .then(|| self.active_pr_view.as_ref().map(|v| v.number))
+            return (self.pr_issues_subtab == 0 && !self.pr_page_shows_only_list())
+                .then(|| {
+                    self.active_pr_view
+                        .as_ref()
+                        .filter(|v| {
+                            self.pr_page_key.as_deref() == Some(v.key.as_str())
+                                || self.pr_page_detail_open
+                        })
+                        .map(|v| v.number)
+                })
                 .flatten();
         }
         if let Some(RightPanelSurfaceKind::PullRequest(pr)) = self.visible_right_panel_kind() {

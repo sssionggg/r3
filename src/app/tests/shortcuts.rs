@@ -541,3 +541,113 @@ fn terminal_shortcuts_match_electron() {
     command(&mut rt, 'w', false);
     assert_eq!(rt.state.terminal_host(), None);
 }
+
+#[test]
+fn pr_header_copy_link_button_and_hub_sheet_shortcuts() {
+    let mut rt = runtime(AppState::new_with_fixtures());
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    let sheet_pr = crate::protocol::ResolvedThreadPr {
+        project_id: rt.state.projects[0].id.clone(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/orders-core-rs".to_owned(),
+        number: 3,
+        url: "https://github.com/acme/orders-core-rs/pull/3".to_owned(),
+        state: Some("open".to_owned()),
+        title: Some("fix(pr): add copy link header button".to_owned()),
+        head_branch: Some("fix/copy-pr-link".to_owned()),
+        base_branch: Some("main".to_owned()),
+        ..Default::default()
+    };
+    let sheet_pr_key = sheet_pr.key();
+
+    // 1. Hub PR slide-over sheet renders the copy button right beside the host link, and clicking
+    //    it copies the PR URL and flips the button into its copied state.
+    rt.update(|s, _| {
+        s.switch_tab(WorkspaceTab::Master);
+        let env_id = s.environment.environment_id.clone();
+        s.push_master_sheet_pr(env_id, None, sheet_pr.clone());
+    });
+    settle(&mut rt);
+
+    let (link_x, _) = rt
+        .find("pr-page-open-host")
+        .expect("PR host link should render in Hub sheet");
+    let (copy_x, _) = rt
+        .find("pr-page-copy-link")
+        .expect("PR copy link button should render beside the host link");
+    assert!(
+        copy_x > link_x,
+        "copy button ({copy_x}) should sit immediately to the right of the host link ({link_x})"
+    );
+
+    click(&mut rt, "pr-page-copy-link");
+    assert_eq!(
+        clipboard.content().as_ref().map(|c| c.text()),
+        Some("https://github.com/acme/orders-core-rs/pull/3")
+    );
+    assert_eq!(
+        rt.state.copied_code_block.as_deref(),
+        Some(format!("pr-link:{sheet_pr_key}").as_str())
+    );
+
+    // 2. ⇧⌘C and ⇧⌘K in Hub PR sheet target the open sheet PR rather than the background thread.
+    clipboard.set_text("cleared");
+    command(&mut rt, 'c', true);
+    assert_eq!(
+        clipboard.content().as_ref().map(|c| c.text()),
+        Some("https://github.com/acme/orders-core-rs/pull/3")
+    );
+    command(&mut rt, 'k', true);
+    assert_eq!(clipboard.content().as_ref().map(|c| c.text()), Some("#3"));
+
+    // 3. Pull Requests page (wide two-pane mode) also exposes the copy button and ⇧⌘C / ⇧⌘K even
+    //    when pr_page_detail_open hasn't been toggled for narrow navigation.
+    clipboard.set_text("cleared");
+    rt.update(|s, _| {
+        s.close_all_master_sheets();
+        s.switch_tab(WorkspaceTab::PullRequests);
+        s.pr_page_detail_open = false;
+    });
+    settle(&mut rt);
+    let page_url = rt
+        .state
+        .active_pr_view
+        .as_ref()
+        .and_then(|v| v.link_url())
+        .expect("PR page should select a fixture PR with a URL")
+        .to_owned();
+    let page_number = rt.state.active_pr_view.as_ref().unwrap().number;
+
+    assert!(shows(&rt, "pr-page-copy-link"));
+    click(&mut rt, "pr-page-copy-link");
+    assert_eq!(
+        clipboard.content().as_ref().map(|c| c.text()),
+        Some(page_url.as_str())
+    );
+
+    clipboard.set_text("cleared");
+    command(&mut rt, 'c', true);
+    assert_eq!(
+        clipboard.content().as_ref().map(|c| c.text()),
+        Some(page_url.as_str())
+    );
+    command(&mut rt, 'k', true);
+    assert_eq!(
+        clipboard.content().as_ref().map(|c| c.text()),
+        Some(format!("#{page_number}").as_str())
+    );
+
+    // 4. Right-panel PR view hides the copy button if the PR has no URL.
+    rt.update(|s, _| {
+        s.switch_tab(WorkspaceTab::Chat);
+        let mut no_url_pr = sheet_pr.clone();
+        no_url_pr.number = 999;
+        no_url_pr.url.clear();
+        let tid = s.selected_thread.clone();
+        s.open_thread_pr(tid, no_url_pr);
+    });
+    settle(&mut rt);
+    assert!(!shows(&rt, "pr-page-copy-link"));
+}

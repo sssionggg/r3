@@ -472,6 +472,15 @@ impl OpenPullRequestView {
     /// How many comments show at first, and how many more each "Show more" adds.
     pub const COMMENTS_PAGE: usize = 40;
 
+    /// Canonical web URL for this pull request, preferring freshly loaded detail over the seed URL.
+    pub fn link_url(&self) -> Option<&str> {
+        self.detail
+            .as_ref()
+            .map(|d| d.url.trim())
+            .filter(|u| !u.is_empty())
+            .or_else(|| Some(self.url.trim()).filter(|u| !u.is_empty()))
+    }
+
     /// A view of a pull request that nothing has loaded yet.
     pub(super) fn new(
         project_id: String,
