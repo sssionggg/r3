@@ -1110,6 +1110,18 @@ pub(super) fn mount_settings(
                         ),
                         k,
                     ),
+                    settings_row(
+                        "Usage status bar",
+                        "Show the bottom usage and quota target bar. When off, a compact usage pill appears beside Usage in the top bar.",
+                        toggle(
+                            "toggle-usage-status-bar",
+                            "Usage status bar",
+                            s.persisted.show_usage_status_bar,
+                            AppState::toggle_usage_status_bar,
+                            k,
+                        ),
+                        k,
+                    ),
                 ],
                 k,
             );

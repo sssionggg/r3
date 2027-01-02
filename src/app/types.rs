@@ -1695,6 +1695,7 @@ pub enum PaletteAction {
     StartGithubSetup,
     ToggleSidebar,
     ToggleBoringSidebar,
+    ToggleUsageStatusBar,
     ToggleTerminal,
     NewTerminal,
     RunScript(String),
