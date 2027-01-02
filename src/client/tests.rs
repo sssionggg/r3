@@ -4211,3 +4211,173 @@ fn background_launch_side_sub_closes_on_select_and_eviction_reloads_full_bounded
     );
     drop(bridge);
 }
+
+#[test]
+fn hover_and_click_promote_thread_queued_behind_slow_idle_batch() {
+    let env_id = "env-prefetch-promote";
+    let env_json = Arc::new(mock_environment_json(env_id, "Slow Host", "0.3.0", None));
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = Arc::new(Mutex::new(gate_rx));
+    let batch_started = Arc::new(AtomicBool::new(false));
+    let hit_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind promote prefetch test server");
+    let port = listener.local_addr().unwrap().port();
+    let _server = {
+        let env_json = Arc::clone(&env_json);
+        let gate_rx = Arc::clone(&gate_rx);
+        let batch_started = Arc::clone(&batch_started);
+        let hit_counts = Arc::clone(&hit_counts);
+        thread::spawn(move || {
+            for _ in 0..32 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let env_json = Arc::clone(&env_json);
+                let gate_rx = Arc::clone(&gate_rx);
+                let batch_started = Arc::clone(&batch_started);
+                let hit_counts = Arc::clone(&hit_counts);
+                thread::spawn(move || {
+                    let Some(req) = MockHttpRequest::read(&mut stream) else {
+                        return;
+                    };
+                    if req.is_ws_upgrade() {
+                        let mut ws = req.accept_ws(stream);
+                        while let Some(msg) = ws.next_json() {
+                            let rid = msg["id"].as_str().unwrap_or("").to_owned();
+                            match msg["tag"].as_str().unwrap_or("") {
+                                "server.getConfig" => ws.try_exit_ok(&rid, json!({ "providers": [] })),
+                                "orchestration.subscribeShell"
+                                | "orchestration.subscribeThread" => {
+                                    ws.chunk(&rid, json!([]));
+                                }
+                                _ => ws.try_exit_ok(&rid, json!({})),
+                            }
+                        }
+                        return;
+                    }
+                    match req.path.as_str() {
+                        path if path.starts_with("/api/orchestration/shell") => respond_ok(
+                            &mut stream,
+                            &json!({
+                                "snapshotSequence": 1,
+                                "projects": [mock_project_json("p-1", "r3", "/repo/r3", "2026-12-31T00:00:00Z")],
+                                "threads": [],
+                                "archivedThreads": []
+                            }),
+                        ),
+                        path if path.starts_with("/api/orchestration/threads/")
+                            && path.contains("/bounded") =>
+                        {
+                            let tid = path
+                                .strip_prefix("/api/orchestration/threads/")
+                                .and_then(|rest| rest.split('/').next())
+                                .unwrap_or("unknown")
+                                .to_owned();
+                            *hit_counts.lock().unwrap().entry(tid.clone()).or_insert(0) += 1;
+                            if tid == "idle-0" {
+                                batch_started.store(true, Ordering::SeqCst);
+                                let _ = gate_rx
+                                    .lock()
+                                    .unwrap()
+                                    .recv_timeout(Duration::from_secs(5));
+                            }
+                            respond_ok(
+                                &mut stream,
+                                &json!({
+                                    "snapshotSequence": 9,
+                                    "historyCursor": null,
+                                    "hasMoreHistory": false,
+                                    "projection": {
+                                        "messages": [],
+                                        "visibleTurnItems": [{
+                                            "sourceItemId": format!("asst-{tid}"),
+                                            "item": {
+                                                "id": format!("asst-{tid}"),
+                                                "type": "assistant_message",
+                                                "status": "completed",
+                                                "messageId": format!("msg-{tid}"),
+                                                "text": format!("Body for {tid}"),
+                                                "updatedAt": "2026-12-31T01:00:00Z"
+                                            }
+                                        }]
+                                    }
+                                }),
+                            );
+                        }
+                        path => respond_standard_bootstrap(&mut stream, path, &env_json, "ticket-pro", 1),
+                    }
+                });
+            }
+        })
+    };
+
+    let bridge = ServerBridge::spawn();
+    bridge.send(ClientCommand::Connect(ConnectConfig {
+        base_url: format!("http://127.0.0.1:{port}"),
+        credential: "tok-pro".to_owned(),
+        auth_mode: AuthMode::BearerToken,
+        expected_environment_id: Some(env_id.to_owned()),
+        require_https: false,
+    }));
+
+    let mut connected = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            if matches!(ev, ClientEvent::ShellLoaded(_)) {
+                connected = true;
+            }
+        }
+        connected
+    });
+    assert!(connected);
+
+    // Queue a 5-thread serial prewarm batch while `idle-0` blocks on the slow host.
+    bridge.send(ClientCommand::PrefetchIdleThreadSnapshots(vec![
+        "idle-0".to_owned(),
+        "idle-1".to_owned(),
+        "idle-2".to_owned(),
+        "idle-3".to_owned(),
+        "idle-4".to_owned(),
+    ]));
+    let wait_start = Instant::now();
+    while !batch_started.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(batch_started.load(Ordering::SeqCst));
+
+    // Hover `idle-4` and click `idle-3` while `idle-0` is STILL blocked — both must bypass the
+    // serial queue immediately without waiting behind `idle-0..idle-2`!
+    bridge.send(ClientCommand::PrefetchThreadSnapshot("idle-4".to_owned()));
+    bridge.send(ClientCommand::SelectThread("idle-3".to_owned()));
+
+    let mut cached: HashSet<String> = HashSet::new();
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            if let ClientEvent::IdleThreadSnapshotCached { thread_id, .. } = ev {
+                cached.insert(thread_id);
+            }
+        }
+        cached.contains("idle-3") && cached.contains("idle-4")
+    });
+    assert!(
+        cached.contains("idle-3") && cached.contains("idle-4"),
+        "hover and click must promote queued idle-batch threads immediately: {cached:?}"
+    );
+
+    // Release `idle-0`; remaining queued items finish once without re-fetching promoted threads.
+    let _ = gate_tx.send(());
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            if let ClientEvent::IdleThreadSnapshotCached { thread_id, .. } = ev {
+                cached.insert(thread_id);
+            }
+        }
+        cached.len() == 5
+    });
+    assert_eq!(cached.len(), 5, "all 5 batch threads must finish cleanly: {cached:?}");
+    let counts = hit_counts.lock().unwrap();
+    assert_eq!(counts.get("idle-3"), Some(&1), "promoted idle-3 must not be fetched twice");
+    assert_eq!(counts.get("idle-4"), Some(&1), "promoted idle-4 must not be fetched twice");
+    drop(bridge);
+}

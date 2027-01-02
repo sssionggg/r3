@@ -4124,7 +4124,21 @@ impl AppState {
 
     pub fn set_master_hovered_row(&mut self, key: Option<(String, String)>) {
         if self.master_feed.hovered_row_key != key {
-            self.master_feed.hovered_row_key = key;
+            self.master_feed.hovered_row_key = key.clone();
+            match key {
+                Some((ref env, ref tid)) if env != CUSTOM_EVENT_ROW_ENV => {
+                    self.arm_thread_hover_prefetch(
+                        Some(env),
+                        tid,
+                        super::ThreadHoverPrefetchSource::MasterRow,
+                    );
+                }
+                _ => {
+                    self.clear_thread_hover_prefetch_for_source(
+                        super::ThreadHoverPrefetchSource::MasterRow,
+                    );
+                }
+            }
             self.master_feed.bump();
         }
     }
@@ -4165,6 +4179,9 @@ impl AppState {
         } else {
             self.master_feed.frozen_row_order.clear();
             self.master_feed.hovered_row_key = None;
+            self.clear_thread_hover_prefetch_for_source(
+                super::ThreadHoverPrefetchSource::MasterRow,
+            );
         }
         self.master_feed.bump();
     }
@@ -6164,8 +6181,17 @@ impl AppState {
                 last_turn: 0,
             });
         }
-        if !is_focused && self.timeline_slice_in_env(env, thread_id).is_empty() {
-            self.enqueue_master_waiting_prefetch(env, thread_id);
+        if !is_focused
+            && (self.timeline_slice_in_env(env, thread_id).is_empty()
+                || self
+                    .thread_in_env(env, thread_id)
+                    .is_some_and(|t| self.timeline_slice_is_stale_for_thread(env, t)))
+            && !self.is_thread_prefetch_in_flight_in_env(env, thread_id)
+        {
+            self.prefetch_thread_intent_in_env(env, thread_id);
+            if !self.is_thread_prefetch_in_flight_in_env(env, thread_id) {
+                self.enqueue_master_waiting_prefetch(env, thread_id);
+            }
         }
         if focus_composer {
             self.focus_active_master_composer();
@@ -6423,6 +6449,7 @@ impl AppState {
     /// Like [`Self::change_master_sheets`], for opening a sheet: puts away what hovers over Hub.
     fn open_master_sheet(&mut self, open: impl FnOnce(&mut Self)) {
         self.change_master_sheets(|s| {
+            s.clear_thread_hover_prefetch();
             s.master_feed.clear_needs_you_hover_freeze();
             s.master_feed.working_popover_open = false;
             open(s);
@@ -8724,7 +8751,18 @@ impl AppState {
                 }
             };
             let (env, tid, row_key) = targets[next_idx].clone();
-            this.master_feed.focused_row_key = Some((env, tid));
+            this.master_feed.focused_row_key = Some((env.clone(), tid.clone()));
+            if env != CUSTOM_EVENT_ROW_ENV {
+                this.arm_thread_hover_prefetch(
+                    Some(&env),
+                    &tid,
+                    super::ThreadHoverPrefetchSource::MasterFocus,
+                );
+            } else {
+                this.clear_thread_hover_prefetch_for_source(
+                    super::ThreadHoverPrefetchSource::MasterFocus,
+                );
+            }
             this.master_feed.bump();
             this.pending_scroll_into_view.push(row_key);
             this.apply_pending_layout_effects(tx);

@@ -102,6 +102,7 @@ pub struct EnvironmentSessionData {
     pub timeline_run_ids: HashMap<String, HashMap<String, String>>,
     pub thread_subagents: HashMap<String, Vec<ProjectedSubagent>>,
     pub loading_threads: HashSet<String>,
+    pub in_flight_idle_prefetches: HashSet<String>,
     pub cached_thread_pages: HashMap<String, Arc<CachedThreadPage>>,
     pub cached_thread_page_order: VecDeque<String>,
     pub thread_sequences: HashMap<String, u64>,
@@ -301,6 +302,7 @@ impl Default for EnvironmentSessionData {
             timeline_run_ids: HashMap::new(),
             thread_subagents: HashMap::new(),
             loading_threads: HashSet::new(),
+            in_flight_idle_prefetches: HashSet::new(),
             cached_thread_pages: HashMap::new(),
             cached_thread_page_order: VecDeque::new(),
             thread_sequences: HashMap::new(),
@@ -1008,6 +1010,7 @@ impl AppState {
         live.timeline_run_ids = std::mem::take(&mut self.timeline_run_ids);
         live.thread_subagents = std::mem::take(&mut self.thread_subagents);
         live.loading_threads = std::mem::take(&mut self.loading_threads);
+        live.in_flight_idle_prefetches = std::mem::take(&mut self.in_flight_idle_prefetches);
         live.cached_thread_pages = std::mem::take(&mut self.cached_thread_pages);
         live.cached_thread_page_order = std::mem::take(&mut self.cached_thread_page_order);
         live.thread_sequences = std::mem::take(&mut self.thread_sequences);
@@ -1270,6 +1273,11 @@ impl AppState {
         self.timeline_run_ids = live.timeline_run_ids;
         self.thread_subagents = live.thread_subagents;
         self.loading_threads = live.loading_threads;
+        self.in_flight_idle_prefetches = live.in_flight_idle_prefetches;
+        self.thread_hover_prefetch_pending = None;
+        self.thread_hover_prefetch_env = None;
+        self.thread_hover_prefetch_source = super::ThreadHoverPrefetchSource::Sidebar;
+        self.thread_hover_prefetch_at = None;
         self.cached_thread_pages = live.cached_thread_pages;
         self.cached_thread_page_order = live.cached_thread_page_order;
         self.thread_sequences = live.thread_sequences;

@@ -6444,6 +6444,87 @@ fn thread_hover_intent_prefetch_debounces_and_hydrates_in_flight_click() {
 }
 
 #[test]
+fn elsewhere_sidebar_row_hover_preloads_and_focuses_without_loading_screen() {
+    let (mut state, _rx_home) = harness::live();
+    state.environment.environment_id = "env-home".to_owned();
+
+    let (bridge_remote, rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-vps".to_owned(), "Remote VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.live.connection = ConnectionState::Connected {
+        base_url: "https://vps.example.com".to_owned(),
+        ws_live: true,
+    };
+    remote.bridge = Some(bridge_remote);
+    remote.threads = vec![test_thread("thr-vps-1", "proj-vps", "Slow VPS task")];
+    state.other_servers.list_mut().push(remote);
+
+    let mut rt = mount(state);
+
+    // Brief hover (< 150ms) cancels cleanly without firing remote prefetch.
+    rt.update(|s, tx| {
+        s.on_row_elsewhere_hover("env-vps", "thr-vps-1", true);
+        s.poll_thread_hover_prefetch(1.0, tx);
+        s.poll_thread_hover_prefetch(1.08, tx);
+        s.on_row_elsewhere_hover("env-vps", "thr-vps-1", false);
+        s.poll_thread_hover_prefetch(1.25, tx);
+    });
+    assert!(rx_remote.try_recv().is_err());
+
+    // Dwelling >= 150ms dispatches PrefetchThreadSnapshot to the remote live server.
+    rt.update(|s, tx| {
+        s.on_row_elsewhere_hover("env-vps", "thr-vps-1", true);
+        s.poll_thread_hover_prefetch(2.0, tx);
+        s.poll_thread_hover_prefetch(2.16, tx);
+    });
+    assert!(
+        matches!(
+            rx_remote.try_recv(),
+            Ok(ClientCommand::PrefetchThreadSnapshot(ref id)) if id == "thr-vps-1"
+        ),
+        "150ms hover on a live remote sidebar row must preload over its pooled bridge"
+    );
+
+    let page = std::sync::Arc::new(crate::protocol::CachedThreadPage {
+        snapshot_sequence: 33,
+        items: vec![TimelineItem::AssistantMessage {
+            id: "a-vps-1".to_owned(),
+            message_id: "m-vps-1".to_owned(),
+            text: "Preloaded before focus swap".to_owned(),
+            streaming: false,
+            timestamp: "2026-12-20T01:00:00Z".to_owned(),
+            meta: None,
+        }],
+        ..crate::protocol::CachedThreadPage::default()
+    });
+    rt.update(|s, _| {
+        s.hear_other_server(
+            "env-vps",
+            ClientEvent::IdleThreadSnapshotCached {
+                environment_id: "env-vps".to_owned(),
+                thread_id: "thr-vps-1".to_owned(),
+                page,
+            },
+        );
+        s.open_thread_elsewhere("env-vps", "thr-vps-1");
+    });
+
+    assert_eq!(rt.state.environment.environment_id, "env-vps");
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-vps-1"));
+    assert!(
+        !rt.state.loading_threads.contains("thr-vps-1"),
+        "focusing a hover-preloaded remote thread must open without a loading screen"
+    );
+    assert!(
+        rt.state
+            .timelines
+            .get("thr-vps-1")
+            .is_some_and(|items| items.len() == 1),
+        "cached remote page must hydrate immediately on focus"
+    );
+}
+
+#[test]
 fn settled_shelf_stays_bounded_above_bottom_and_never_crushes_active_list() {
     let mut state = AppState::new_with_fixtures();
     for i in 0..110 {

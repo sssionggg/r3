@@ -961,26 +961,20 @@ pub(super) fn lab_thread_card(
                                 Color::TRANSPARENT
                             })
                             .on_hover_change(move |s: &mut AppState, is_hovered, _| {
-                                if is_hovered && s.should_prefetch_thread(&sc_hover) {
+                                if is_hovered {
                                     s.sidebar_hovered_thread = Some(sc_hover.clone());
-                                    if s.thread_hover_prefetch_pending.as_deref()
-                                        != Some(sc_hover.as_str())
-                                    {
-                                        s.thread_hover_prefetch_pending = Some(sc_hover.clone());
-                                        s.thread_hover_prefetch_at = None;
-                                    }
-                                } else if !is_hovered {
+                                    s.arm_thread_hover_prefetch(
+                                        None,
+                                        &sc_hover,
+                                        crate::app::ThreadHoverPrefetchSource::Sidebar,
+                                    );
+                                } else {
                                     if s.sidebar_hovered_thread.as_deref()
                                         == Some(sc_hover.as_str())
                                     {
                                         s.sidebar_hovered_thread = None;
                                     }
-                                    if s.thread_hover_prefetch_pending.as_deref()
-                                        == Some(sc_hover.as_str())
-                                    {
-                                        s.thread_hover_prefetch_pending = None;
-                                        s.thread_hover_prefetch_at = None;
-                                    }
+                                    s.disarm_thread_hover_prefetch(None, &sc_hover);
                                 }
                             })
                             .on_pressing_change(move |s: &mut AppState, pressing: bool, _| {

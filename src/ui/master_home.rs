@@ -59,6 +59,62 @@ use crate::ui::timeline;
 const STREAM_MAX_W: f32 = 840.0;
 const ROW_DOT_GUTTER_W: f32 = 6.0;
 const ROW_LEAD_GUTTER_W: f32 = 22.0;
+
+/// Arms 150ms hover-intent preloading and immediate pointer-down preloading for any Hub control
+/// that opens `(env_id, thread_id)`.
+fn with_master_thread_prefetch(el: El, env_id: String, thread_id: String) -> El {
+    let h_env = env_id.clone();
+    let h_tid = thread_id.clone();
+    let p_env = env_id;
+    let p_tid = thread_id;
+    el.chain_on_hover_change_handler(rune::BoolHandler::new(
+        move |s: &mut AppState, over: bool, _| {
+            if over {
+                s.arm_thread_hover_prefetch(
+                    Some(&h_env),
+                    &h_tid,
+                    crate::app::ThreadHoverPrefetchSource::MasterControl,
+                );
+            } else {
+                s.disarm_thread_hover_prefetch(Some(&h_env), &h_tid);
+            }
+        },
+    ))
+    .chain_on_pressing_change_handler(rune::BoolHandler::new(
+        move |s: &mut AppState, pressing: bool, _| {
+            if pressing {
+                s.prefetch_thread_intent_in_env(&p_env, &p_tid);
+            }
+        },
+    ))
+}
+
+/// Preloads `(env_id, thread_id)` once a tooltip-wrapped control finishes its 160ms hover delay
+/// or immediately on pointer-down (avoiding stacking a second 150ms hover timer on top of
+/// `icon_tooltip`'s built-in 160ms hover delay).
+fn with_tooltip_thread_prefetch(el: El, target: Option<(String, String)>) -> El {
+    let Some((env_id, thread_id)) = target else {
+        return el;
+    };
+    let h_env = env_id.clone();
+    let h_tid = thread_id.clone();
+    let p_env = env_id;
+    let p_tid = thread_id;
+    el.chain_on_hover_change_handler(rune::BoolHandler::new(
+        move |s: &mut AppState, over: bool, _| {
+            if over {
+                s.prefetch_thread_intent_in_env(&h_env, &h_tid);
+            }
+        },
+    ))
+    .chain_on_pressing_change_handler(rune::BoolHandler::new(
+        move |s: &mut AppState, pressing: bool, _| {
+            if pressing {
+                s.prefetch_thread_intent_in_env(&p_env, &p_tid);
+            }
+        },
+    ))
+}
 const ROW_LEAD_GAP: f32 = 6.0;
 const ROW_TEXT_INDENT: f32 = ROW_DOT_GUTTER_W + ROW_LEAD_GAP + ROW_LEAD_GUTTER_W + ROW_LEAD_GAP;
 /// Compact one-line Hub read row height (`py(5.0) * 2 + line1(22.0)`).
@@ -1076,7 +1132,7 @@ fn master_header_bar(
             } else {
                 c.text_accent
             };
-            bar = bar.child(
+            bar = bar.child(with_master_thread_prefetch(
                 row()
                     .key(format!("master-live-chip/{}/{}", item.env_id, item.thread_id))
                     .role("button")
@@ -1132,7 +1188,9 @@ fn master_header_bar(
                             .color(c.text_faint)
                             .nowrap(),
                     ),
-            );
+                item.env_id.clone(),
+                item.thread_id.clone(),
+            ));
         }
     }
 
@@ -1212,7 +1270,7 @@ fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
             let open_tid = tid.clone();
             let stop_env = env_id.clone();
             let stop_tid = tid.clone();
-            rows_col = rows_col.child(
+            rows_col = rows_col.child(with_master_thread_prefetch(
                 row()
                     .key(format!("master-working-row/{env_id}/{tid}"))
                     .w_full()
@@ -1253,7 +1311,9 @@ fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
                         })
                         .build(k),
                     ),
-            );
+                env_id.clone(),
+                tid.clone(),
+            ));
         }
         if count > 6 {
             rows_col = rows_col.max_h(260.0).scroll(ScrollSpec::default());
@@ -1826,7 +1886,7 @@ fn render_batch_card(
         let p_member_key = format!("master-batch-member/{band_id}/{env_id}/{tid}");
         let ctx_env = env_id.to_owned();
         let ctx_tid = tid.clone();
-        member_rows = member_rows.child(
+        member_rows = member_rows.child(with_master_thread_prefetch(
             row()
                 .key(p_member_key.clone())
                 .role("button")
@@ -1880,7 +1940,9 @@ fn render_batch_card(
                         .color(dot_col)
                         .nowrap(),
                 ),
-        );
+            env_id.to_owned(),
+            tid.clone(),
+        ));
     }
 
     let ask_env = env_id.to_owned();
@@ -2388,12 +2450,17 @@ fn render_receipt_drawer(
             let p_env = item.env_id.clone();
             let p_tid = item.thread_id.clone();
             let p_key = format!("master-receipt-peek/{band_id}/{}", item.entry_id);
-            left_hit = pressable(left_hit, peeked, format!("Peek {title}"))
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.master_peek_thread(p_env.clone(), p_tid.clone());
-                    s.pending_scroll_into_view.push(p_key.clone());
-                    s.focus_active_master_composer_in_window(tx);
-                });
+            left_hit = with_master_thread_prefetch(
+                pressable(left_hit, peeked, format!("Peek {title}")).on_press(
+                    move |s: &mut AppState, tx: &mut Tx| {
+                        s.master_peek_thread(p_env.clone(), p_tid.clone());
+                        s.pending_scroll_into_view.push(p_key.clone());
+                        s.focus_active_master_composer_in_window(tx);
+                    },
+                ),
+                item.env_id.clone(),
+                item.thread_id.clone(),
+            );
         } else if let Some((repo, num)) = &item.merged_pr {
             let o_env = item.env_id.clone();
             let o_repo = repo.clone();
@@ -2792,7 +2859,7 @@ fn render_thread_row(
             Some(HqDecideReason::Failed) => {
                 let p_env = env_id.clone();
                 let p_tid = thread_id.clone();
-                Some(
+                Some(with_master_thread_prefetch(
                     small_button(
                         format!("master-row-cta/{env_id}/{thread_id}"),
                         "Inspect",
@@ -2803,7 +2870,9 @@ fn render_thread_row(
                         s.focus_active_master_composer_in_window(tx);
                     })
                     .build(k),
-                )
+                    env_id.clone(),
+                    thread_id.clone(),
+                ))
             }
             _ => None,
         }
@@ -3020,6 +3089,8 @@ fn render_thread_row(
 
     let p_env_row = env_id.clone();
     let p_tid_row = thread_id.clone();
+    let press_env_row = env_id.clone();
+    let press_tid_row = thread_id.clone();
     let h_env = env_id.clone();
     let h_tid = thread_id.clone();
     let ctx_env = env_id.clone();
@@ -3031,6 +3102,11 @@ fn render_thread_row(
         .label(format!("Peek {title}"))
         .on_hover_change(move |s: &mut AppState, over, _| {
             s.hover_master_row(&h_env, &h_tid, over);
+        })
+        .on_pressing_change(move |s: &mut AppState, pressing: bool, _| {
+            if pressing {
+                s.prefetch_thread_intent_in_env(&press_env_row, &press_tid_row);
+            }
         })
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.master_peek_thread(p_env_row.clone(), p_tid_row.clone());
@@ -3368,7 +3444,9 @@ fn render_custom_event_row(
             ))
         } else if let Some((t_env, t_tid, _)) = live_source_thread.clone() {
             let read_id = ev_id.clone();
-            Some(
+            let pref_env = t_env.clone();
+            let pref_tid = t_tid.clone();
+            Some(with_master_thread_prefetch(
                 small_button(
                     format!("master-custom-cta/{ev_id}"),
                     "Peek",
@@ -3380,7 +3458,9 @@ fn render_custom_event_row(
                     s.focus_active_master_composer_in_window(tx);
                 })
                 .build(k),
-            )
+                pref_env,
+                pref_tid,
+            ))
         } else {
             None
         }
@@ -3506,12 +3586,18 @@ fn render_custom_event_row(
             && let Some((t_env, t_tid, _)) = live_source_thread.clone()
         {
             let read_id = ev_id.clone();
-            dock = dock.child(parts.dock_pill("thread", "Thread", "Thread", true).on_press(
-                move |s: &mut AppState, tx: &mut Tx| {
-                    s.mark_custom_hub_event_read(&read_id);
-                    s.master_peek_thread(t_env.clone(), t_tid.clone());
-                    s.focus_active_master_composer_in_window(tx);
-                },
+            let pref_env = t_env.clone();
+            let pref_tid = t_tid.clone();
+            dock = dock.child(with_master_thread_prefetch(
+                parts.dock_pill("thread", "Thread", "Thread", true).on_press(
+                    move |s: &mut AppState, tx: &mut Tx| {
+                        s.mark_custom_hub_event_read(&read_id);
+                        s.master_peek_thread(t_env.clone(), t_tid.clone());
+                        s.focus_active_master_composer_in_window(tx);
+                    },
+                ),
+                pref_env,
+                pref_tid,
             ));
         }
         if !very_narrow
@@ -4619,6 +4705,9 @@ fn render_needs_you_card(
         }
     }
 
+    if !in_sheet && item.kind != AttentionKind::Workflow && !item.thread_id.is_empty() {
+        card = with_master_thread_prefetch(card, env_id, item.thread_id.clone());
+    }
     card
 }
 
@@ -5415,6 +5504,18 @@ fn render_top_sheet_contents(
                 .iter()
                 .position(|(e, t, _)| e == &cur_env && t == thread_id);
             let show_steppers = depth == 1 && targets.len() >= 2 && cur_idx.is_some();
+            let prev_target = cur_idx
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| targets.get(i))
+                .filter(|(e, _, _)| e != CUSTOM_EVENT_ROW_ENV)
+                .map(|(e, t, _)| (e.clone(), t.clone()));
+            let next_target = cur_idx
+                .and_then(|i| targets.get(i + 1))
+                .filter(|(e, _, _)| e != CUSTOM_EVENT_ROW_ENV)
+                .map(|(e, t, _)| (e.clone(), t.clone()));
+            let settle_next_target = (depth == 1)
+                .then(|| next_target.clone().or_else(|| prev_target.clone()))
+                .flatten();
             let has_prev = cur_idx.is_some_and(|i| i > 0);
             let has_next = cur_idx.is_some_and(|i| i + 1 < targets.len());
 
@@ -5479,9 +5580,9 @@ fn render_top_sheet_contents(
             }
 
             if show_steppers {
-                for (label, key, tip, shortcut, delta, enabled) in [
-                    ("‹", "master-sheet-prev", "Previous card", "K", -1, has_prev),
-                    ("›", "master-sheet-next", "Next card", "J", 1, has_next),
+                for (label, key, tip, shortcut, delta, enabled, target) in [
+                    ("‹", "master-sheet-prev", "Previous card", "K", -1, has_prev, prev_target),
+                    ("›", "master-sheet-next", "Next card", "J", 1, has_next, next_target),
                 ] {
                     let step = Button::new(label)
                         .control_size(ControlSize::Small)
@@ -5493,7 +5594,7 @@ fn render_top_sheet_contents(
                             }
                         });
                     tools.push(icon_tooltip(
-                        step.build(k),
+                        with_tooltip_thread_prefetch(step.build(k), target),
                         key,
                         tip,
                         Some(shortcut),
@@ -5586,7 +5687,7 @@ fn render_top_sheet_contents(
                         s.focus_active_master_composer_in_window(tx);
                     });
                 tools.push(icon_tooltip(
-                    settle_btn.build(k),
+                    with_tooltip_thread_prefetch(settle_btn.build(k), settle_next_target),
                     "master-sheet-settle-next",
                     tip,
                     Some("⇧⌘S"),
@@ -5694,10 +5795,7 @@ fn render_top_sheet_contents(
             } else {
                 let items = s.timeline_slice_in_env(env_id, thread_id);
                 let body = if items.is_empty() {
-                    let loading = s
-                        .master_feed
-                        .prefetch_in_flight
-                        .contains(&(cur_env.clone(), thread_id.clone()));
+                    let loading = s.is_thread_prefetch_in_flight_in_env(&cur_env, thread_id);
                     centered_status(
                         loading.then(|| loading_spinner(13.0, c.text_muted)),
                         if loading {
@@ -6370,14 +6468,18 @@ fn custom_event_sheet(
     if let Some(tid) = ev.thread_id.clone()
         && s.thread_in_env(&env, &tid).is_some()
     {
-        actions = actions.child(
+        let pref_env = env.clone();
+        let pref_tid = tid.clone();
+        actions = actions.child(with_master_thread_prefetch(
             action("hub-event-thread", "Open its thread", ButtonVariant::Ghost)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.master_peek_thread(env.clone(), tid.clone());
                     s.focus_active_master_composer_in_window(tx);
                 })
                 .build(k),
-        );
+            pref_env,
+            pref_tid,
+        ));
     }
 
     let id = ev.id.clone();

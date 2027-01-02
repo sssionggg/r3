@@ -206,6 +206,17 @@ pub(crate) fn default_image_limits() -> rune::ImageLimits {
         .with_stream_animations_over(4 * 1024 * 1024)
 }
 
+/// Which UI surface armed the 150ms hover-intent thread prefetch timer, so unmounted elements or
+/// tab switches cancel pending timers safely without leaking stale prefetches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ThreadHoverPrefetchSource {
+    #[default]
+    Sidebar,
+    MasterRow,
+    MasterFocus,
+    MasterControl,
+}
+
 /// Defines `AppState` alongside `AppState::empty(...)` so `Default` fields don't need to be
 /// repeated in `AppState::new`, while non-zero defaults live right beside their field declarations.
 macro_rules! define_app_state {
@@ -833,6 +844,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub in_flight_idle_prefetches: HashSet<String>,
     /// Hover-intent prefetch target waiting on the 150ms dwell timer (mirrors Electron `useThreadIntentPrefetch`).
     pub thread_hover_prefetch_pending: Option<String>,
+    /// Environment ID owning `thread_hover_prefetch_pending` (`None` means the focused environment).
+    pub thread_hover_prefetch_env: Option<String>,
+    /// Which UI surface armed `thread_hover_prefetch_pending` so unmounted hover targets cancel safely.
+    pub(crate) thread_hover_prefetch_source: ThreadHoverPrefetchSource,
     /// Wall-clock `t` deadline when `thread_hover_prefetch_pending` triggers HTTP prefetch.
     pub thread_hover_prefetch_at: Option<f64>,
     /// Environment ID for which startup top-inbox pre-warming has already been queued.
@@ -2441,6 +2456,8 @@ impl AppState {
         let reset_env = self.environment.environment_id.clone();
         self.clear_master_prefetches_for_env(&reset_env);
         self.thread_hover_prefetch_pending = None;
+        self.thread_hover_prefetch_env = None;
+        self.thread_hover_prefetch_source = ThreadHoverPrefetchSource::Sidebar;
         self.thread_hover_prefetch_at = None;
         self.initial_inbox_prewarmed_env = None;
         self.reset_runtime_requests();
