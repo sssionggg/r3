@@ -16,7 +16,7 @@ use crate::ui::pr_detail_view::{
 };
 use crate::ui::prs_issues_view::{
     PrFacts, PrGroup, PrLane, PrSectionKind, classify_pr_lane_in_env, done_env_prs,
-    open_env_pr_sections, page_head, pr_done_shown, pr_row_key, remembered_scroll,
+    open_env_pr_sections, page_head, pr_done_shown, pr_row_key, remembered_scroll, titled_lines,
 };
 use crate::ui::sidebar::{format_elapsed_since, project_monogram_badge};
 use crate::ui::theme::{
@@ -169,35 +169,7 @@ fn queue_row(
                 }
             })
             .child(row().pt(1.0).child(project_monogram_badge(&project, 16.0, k)))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(pr.title.clone())
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .font(k.ty.ui_medium)
-                                    .color(if selected { c.text_strong } else { c.text_base })
-                                    .truncate(),
-                            )
-                            .child(
-                                text(rel.clone())
-                                    .font(k.ty.small)
-                                    .color(c.text_faint)
-                                    .shrink_by(0.0),
-                            ),
-                    )
-                    .child(sub),
-            )
+            .child(titled_lines(&pr.title, &rel, selected, sub, k))
     })
 }
 
@@ -413,7 +385,7 @@ impl PrThreadLookup {
     ) -> Option<&'a ThreadShell> {
         if !s.is_focused_env(Some(env_id)) {
             return s
-                .remembered_thread_for_pr_in_env(Some(env_id), pr)
+                .pr_action_thread_for_pr_in_env(Some(env_id), pr)
                 .or_else(|| s.threads_linked_to_pr_in_env(Some(env_id), pr).into_iter().next());
         }
         let repo_lower = pr.repository.to_ascii_lowercase();

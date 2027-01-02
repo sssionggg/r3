@@ -279,6 +279,19 @@ fn credential_fields(s: &AppState, ssh: bool, k: &Kit) -> El {
 pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
     let c = &k.c;
     let mut col_body = col().w_full().gap(12.0);
+    let submit_button = |label: &'static str, busy_label: &'static str, key: &'static str| {
+        Button::new(if s.cloud_busy { busy_label } else { label })
+            .variant(ButtonVariant::Contrast)
+            .disabled(s.cloud_busy)
+            .key(key)
+    };
+    let leave_button = |label: &'static str, key: &'static str| {
+        Button::new(label)
+            .variant(ButtonVariant::Outline)
+            .on_press(AppState::cloud_cancel_auth)
+            .build(k)
+            .key(key)
+    };
 
     if let Some(acct) = s.cloud_account() {
         let email_label = if acct.email.is_empty() {
@@ -814,10 +827,7 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                         false,
                         |s: &mut AppState| &mut s.cloud_code_input,
                         AppState::cloud_submit_first_factor,
-                        Button::new(if s.cloud_busy { "Verifying…" } else { "Verify" })
-                            .variant(ButtonVariant::Contrast)
-                            .disabled(s.cloud_busy)
-                            .key("cloud-otp-submit"),
+                        submit_button("Verify", "Verifying…", "cloud-otp-submit"),
                         k,
                     )
                     .child(
@@ -828,13 +838,7 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                             .build(k)
                             .key("cloud-otp-resend"),
                     )
-                    .child(
-                        Button::new("Back")
-                            .variant(ButtonVariant::Outline)
-                            .on_press(AppState::cloud_cancel_auth)
-                            .build(k)
-                            .key("cloud-otp-back"),
-                    ),
+                    .child(leave_button("Back", "cloud-otp-back")),
                 );
         }
         ClerkAuthStep::AwaitingPassword { email, .. } => {
@@ -853,19 +857,10 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                         true,
                         |s: &mut AppState| &mut s.cloud_password_input,
                         AppState::cloud_submit_first_factor,
-                        Button::new(if s.cloud_busy { "Signing in…" } else { "Sign in" })
-                            .variant(ButtonVariant::Contrast)
-                            .disabled(s.cloud_busy)
-                            .key("cloud-pw-submit"),
+                        submit_button("Sign in", "Signing in…", "cloud-pw-submit"),
                         k,
                     )
-                    .child(
-                        Button::new("Back")
-                            .variant(ButtonVariant::Outline)
-                            .on_press(AppState::cloud_cancel_auth)
-                            .build(k)
-                            .key("cloud-pw-back"),
-                    ),
+                    .child(leave_button("Back", "cloud-pw-back")),
                 );
         }
         ClerkAuthStep::AwaitingSecondFactor {
@@ -890,19 +885,10 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                         false,
                         |s: &mut AppState| &mut s.cloud_code_input,
                         AppState::cloud_submit_second_factor,
-                        Button::new(if s.cloud_busy { "Verifying…" } else { "Verify" })
-                            .variant(ButtonVariant::Contrast)
-                            .disabled(s.cloud_busy)
-                            .key("cloud-2fa-submit"),
+                        submit_button("Verify", "Verifying…", "cloud-2fa-submit"),
                         k,
                     )
-                    .child(
-                        Button::new("Cancel")
-                            .variant(ButtonVariant::Outline)
-                            .on_press(AppState::cloud_cancel_auth)
-                            .build(k)
-                            .key("cloud-2fa-cancel"),
-                    ),
+                    .child(leave_button("Cancel", "cloud-2fa-cancel")),
                 );
         }
     }

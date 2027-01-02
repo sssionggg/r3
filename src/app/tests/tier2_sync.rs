@@ -474,16 +474,10 @@ fn tier2_pr_review_completeness_viewed_comment_guide_and_artifacts_headlessly() 
         number: 42,
         url: "https://github.com/acme/r3/pull/42".to_owned(),
         state: Some("open".to_owned()),
-        is_draft: false,
         title: Some("Tier 2 PR".to_owned()),
         head_branch: Some("feat/tier2".to_owned()),
         base_branch: Some("main".to_owned()),
-        checks_state: None,
-        review_decision: None,
-        mergeability: None,
-        rebase_required: None,
-        additions: None,
-        deletions: None,
+        ..Default::default()
     };
     let pr_key = pr.key();
     state.open_thread_pr(None, pr);
@@ -1036,16 +1030,10 @@ fn tier2_pr_review_guide_polls_running_state_head_generation_drops_stale_and_vie
         number: 42,
         url: "https://github.com/acme/r3/pull/42".to_owned(),
         state: Some("open".to_owned()),
-        is_draft: false,
         title: Some("Fix race".to_owned()),
         head_branch: Some("feat/fix".to_owned()),
         base_branch: Some("main".to_owned()),
-        checks_state: None,
-        review_decision: None,
-        mergeability: None,
-        rebase_required: None,
-        additions: None,
-        deletions: None,
+        ..Default::default()
     };
     let key = pr.key();
     state.open_thread_pr(None, pr);

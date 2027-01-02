@@ -301,6 +301,22 @@ fn card_list_section(
     )
 }
 
+/// The branch the card shows for a thread, and whether setting up its worktree failed.
+fn branch_status(s: &AppState, thr: &ThreadShell, preparing_wt: bool) -> (String, bool) {
+    if preparing_wt {
+        let failed = s.active_worktree_setup().is_some_and(|snap| snap.phase == "failed");
+        return (s.preparing_worktree_branch_label(), failed);
+    }
+    let branch = s
+        .vcs_status
+        .as_ref()
+        .and_then(|status| status.ref_name.as_deref())
+        .or(thr.branch.as_deref())
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or("No branch");
+    (branch.to_owned(), false)
+}
+
 /// Electron-style floating top-right Thread Workspace & Git card:
 /// Environment host + worktree folder, Open in Editor dropdown, Thread Actions (Settle/Snooze/Pin/Fork/Archive),
 /// Branch switcher, Commit/push/PR menu, and Changes `+N -M` link to Diff view.
@@ -315,22 +331,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
         return Some(build_thread_workspace_card(s, thr, preparing_wt, true, true, k));
     }
     let primary_editor = s.primary_editor_id();
-    let wt_setup_failed = preparing_wt
-        && s.active_worktree_setup()
-            .is_some_and(|snap| snap.phase == "failed");
-    let branch_label_owned = if preparing_wt {
-        Some(s.preparing_worktree_branch_label())
-    } else {
-        None
-    };
-    let branch_raw = branch_label_owned.as_deref().unwrap_or_else(|| {
-        s.vcs_status
-            .as_ref()
-            .and_then(|status| status.ref_name.as_deref())
-            .or(thr.branch.as_deref())
-            .filter(|b| !b.trim().is_empty())
-            .unwrap_or("No branch")
-    });
+    let (branch_raw, wt_setup_failed) = branch_status(s, thr, preparing_wt);
     let (changes_base_label, ins, del) = s.resolved_vcs_changes();
     let linked_prs: Vec<ResolvedThreadPr> = thr
         .active_pull_requests()
@@ -454,23 +455,8 @@ fn build_thread_workspace_card(
     let primary_editor = s.primary_editor_id();
     let editor_label = editor_display_label(&primary_editor).to_owned();
 
-    let wt_setup_failed = preparing_wt
-        && s.active_worktree_setup()
-            .is_some_and(|snap| snap.phase == "failed");
-    let branch_label_owned = if preparing_wt {
-        Some(s.preparing_worktree_branch_label())
-    } else {
-        None
-    };
-    let branch_raw = branch_label_owned.as_deref().unwrap_or_else(|| {
-        s.vcs_status
-            .as_ref()
-            .and_then(|status| status.ref_name.as_deref())
-            .or(thr.branch.as_deref())
-            .filter(|b| !b.trim().is_empty())
-            .unwrap_or("No branch")
-    });
-    let branch_display = middle_truncate(branch_raw, 28);
+    let (branch_raw, wt_setup_failed) = branch_status(s, thr, preparing_wt);
+    let branch_display = middle_truncate(&branch_raw, 28);
 
     let (changes_base_label, ins, del) = s.resolved_vcs_changes();
 

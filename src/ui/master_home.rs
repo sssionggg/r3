@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+
 use std::rc::Rc;
 
 use rune::{
@@ -43,14 +44,14 @@ use crate::protocol::{
 use crate::ui::composer::flush_textarea_kit;
 use crate::ui::custom;
 use crate::ui::master_thread::{
-    MasterPopoverLane, attach_master_stage_popovers, master_composer_area,
+    MasterPopoverLane, attach_master_stage_popovers, master_composer_area, starter_chip,
 };
 use crate::ui::theme::{
     Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_ALERT, ICON_CHECK, ICON_CHECK_CIRCLE,
     ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_MAIL,
     ICON_MAIL_OPEN, ICON_PLUS, ICON_PR, ICON_SHIELD, ICON_SPARK, SCROLL_FADE, TabStop as _,
     centered_status, elevate_overlay, h_hairline, icon_tile, icon_tooltip, is_dark,
-    loading_spinner, pressable, provider_badge_mark, scroll_pane, selection_fill, small_button,
+    loading_spinner, provider_badge_mark, scroll_pane, selection_fill, small_button,
     status_dot, v_hairline,
 };
 use crate::ui::timeline;
@@ -499,6 +500,211 @@ fn row_unread_dot(key: String, color: Option<Color>) -> El {
         .center()
         .shrink_by(0.0)
         .children(color.map(|col| el().size(6.0, 6.0).radius(3.0).fill(col)))
+}
+
+/// The parts that the rows of threads and of custom events in the stream have in common: two lines,
+/// or one for what was read, and buttons that show up on hover.
+struct HubRowParts<'a> {
+    /// What the keys of the parts start with.
+    kind: &'static str,
+    /// What the keys of the parts end with.
+    id: String,
+    is_read: bool,
+    peeked: bool,
+    narrow: bool,
+    very_narrow: bool,
+    compact: bool,
+    k: &'a Kit,
+}
+
+impl HubRowParts<'_> {
+    fn key(&self, part: &str) -> String {
+        format!("{}-{part}/{}", self.kind, self.id)
+    }
+
+    /// The start of the first line.
+    fn lead(&self, dot_color: Option<Color>, glyph: El) -> El {
+        row()
+            .key(self.key("peek"))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(22.0)
+            .gap(ROW_LEAD_GAP)
+            .center_y()
+            .clip_x()
+            .child(row_unread_dot(self.key("dot"), dot_color))
+            .child(glyph)
+    }
+
+    fn title(&self, title: &str) -> El {
+        let (c, ty) = (&self.k.c, &self.k.ty);
+        let stands_out = self.peeked || !self.is_read;
+        text(title.to_owned())
+            .key(self.key("title"))
+            .shrink()
+            .min_w(0.0)
+            .font(if stands_out { ty.ui_medium } else { ty.ui })
+            .color(if stands_out { c.text_strong } else { c.text_muted })
+            .truncate()
+    }
+
+    /// The end of the first line.
+    fn meta(&self) -> El {
+        row().key(self.key("meta")).h(22.0).gap(6.0).center_y().shrink_by(0.0)
+    }
+
+    fn repo(&self, name: String) -> El {
+        let max_w = if self.very_narrow {
+            72.0
+        } else if self.narrow {
+            104.0
+        } else {
+            140.0
+        };
+        text(name).max_w(max_w).font(self.k.ty.small).color(self.k.c.text_faint).truncate()
+    }
+
+    /// What the buttons go in.
+    fn dock(&self) -> El {
+        row()
+            .key(self.key("dock"))
+            .h(20.0)
+            .gap(if self.very_narrow || self.compact { 4.0 } else { 5.0 })
+            .center_y()
+            .shrink_by(0.0)
+    }
+
+    fn dock_button(&self, part: &str, a11y: impl Into<String>) -> El {
+        row()
+            .key(self.key(part))
+            .role("button")
+            .tab_stop(self.k)
+            .label(a11y)
+            .radius(4.5)
+            .center()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .hover_fill(self.k.c.layer_03)
+    }
+
+    fn dock_pill(
+        &self,
+        part: &str,
+        label: &'static str,
+        a11y: &'static str,
+        accent: bool,
+    ) -> El {
+        let c = &self.k.c;
+        self.dock_button(part, a11y)
+            .h(20.0)
+            .px(6.0)
+            .fill(if accent { c.layer_02 } else { Color::TRANSPARENT })
+            .border(1.0, if accent { c.border_weak } else { Color::TRANSPARENT })
+            .child(
+                text(label)
+                    .font(self.k.ty.small_medium)
+                    .color(if accent { c.text_base } else { c.text_muted })
+                    .nowrap(),
+            )
+    }
+
+    /// The button for being done with the row, which is only a check mark where there is little room.
+    fn done_pill(&self, part: &str, a11y: &'static str, label: &'static str) -> El {
+        if self.very_narrow || self.compact {
+            self.dock_button(part, a11y)
+                .size(20.0, 20.0)
+                .child(icon(&ICON_CHECK, 10.5).color(self.k.c.text_muted))
+        } else {
+            self.dock_pill(part, label, label, false)
+        }
+    }
+
+    fn hide_pill(&self, a11y: String) -> El {
+        self.dock_button("hide", a11y)
+            .size(20.0, 20.0)
+            .child(icon(&ICON_CLOSE, 9.5).color(self.k.c.text_faint))
+    }
+
+    fn detail_color(&self) -> Color {
+        let c = &self.k.c;
+        match (self.is_read, self.peeked) {
+            (false, _) => c.text_muted,
+            (true, true) => c.text_muted.alpha(0.78),
+            (true, false) => c.text_faint,
+        }
+    }
+
+    /// Both lines. The buttons are in the second one, or before `age` in a row without it, so that
+    /// nothing moves when they show up.
+    fn lines(
+        &self,
+        left: El,
+        right: El,
+        age: String,
+        detail: El,
+        dock: Option<El>,
+        cta: Option<El>,
+    ) -> (El, Option<El>) {
+        let (c, ty) = (&self.k.c, &self.k.ty);
+        let (line1_dock, line2_dock) = if self.compact { (dock, None) } else { (None, dock) };
+        let right = right
+            .children(line1_dock)
+            .child(text(age).font(ty.small.mono()).color(c.text_faint).nowrap());
+        let line = |part| row().key(self.key(part)).w_full().h(22.0).gap(8.0).center_y().clip_x();
+        let line1 = line("l1").child(left).child(right);
+        let line2 = (!self.compact).then(|| {
+            line("l2")
+                .pl(ROW_TEXT_INDENT)
+                .child(
+                    row()
+                        .key(self.key("takeaway"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h(22.0)
+                        .center_y()
+                        .child(
+                            detail.grow(1.0).shrink().min_w(0.0).font(ty.text_xsmall).truncate(),
+                        ),
+                )
+                .children(line2_dock)
+                .children(cta)
+        });
+        (line1, line2)
+    }
+
+    /// What opens the row on a press. `is_marked` is for a row with the keyboard focus or a menu.
+    fn hit(&self, fill: Color, is_marked: bool) -> El {
+        let (k, c) = (self.k, &self.k.c);
+        col()
+            .key(self.key("hit"))
+            .role("button")
+            .a11y_selected(self.peeked)
+            .w_full()
+            .pl(6.0)
+            .pr(8.0)
+            .py(5.0)
+            .gap(if self.compact { 0.0 } else { 2.0 })
+            .radius(k.radius.sm)
+            .clip_rounded(k.radius.sm)
+            .cursor(Cursor::Pointer)
+            .fill(fill)
+            .hover_fill(if self.peeked {
+                selection_fill(k)
+            } else if is_marked {
+                c.layer_02
+            } else {
+                c.layer_01
+            })
+    }
+
+    fn finish(&self, hit: El, is_last_in_group: bool) -> El {
+        col()
+            .w_full()
+            .child(hit)
+            .children((!is_last_in_group).then(|| h_hairline(self.k).key(self.key("div"))))
+    }
 }
 
 /// The mark in front of a row. A round one is one of the user's agents, a square one is a custom
@@ -2016,6 +2222,45 @@ fn render_receipt_drawer(
         .fill(c.layer_01.alpha(0.5))
         .border(1.0, c.border_weak);
 
+    // What a receipt is about, which can be pressed if it is still there.
+    let receipt_hit = |item: &HqReceiptItem, peeked: bool, glyph: El, label: String, age: String| {
+        row()
+            .key(format!("master-receipt-peek/{band_id}/{}", item.entry_id))
+            .a11y_selected(peeked)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .min_h(24.0)
+            .px(6.0)
+            .py(3.0)
+            .gap(8.0)
+            .radius(5.0)
+            .center_y()
+            .fill(if peeked { selection_fill(k) } else { Color::TRANSPARENT })
+            .child(glyph)
+            .child(
+                text(label)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(if peeked { c.text_base } else { c.text_muted })
+                    .truncate(),
+            )
+            .child(text(age).font(k.ty.small.mono()).color(c.text_faint).nowrap())
+    };
+    let pressable = |hit: El, peeked: bool, label: String| {
+        hit.role("button")
+            .tab_stop(k)
+            .label(label)
+            .cursor(Cursor::Pointer)
+            .hover_fill(if peeked { selection_fill(k) } else { c.layer_02 })
+    };
+    let action = |item: &HqReceiptItem, what: &str, label: &'static str| {
+        let key = format!("master-receipt-{what}/{band_id}/{}", item.entry_id);
+        small_button(key, label, ButtonVariant::Ghost)
+    };
+
     for item in receipts {
         let age = format_age_bucket(item.happened_ms, now_sec);
         if let Some(ref cev) = item.custom_event {
@@ -2037,51 +2282,16 @@ fn render_receipt_drawer(
                 cev.repo.as_deref(),
                 cev.pr,
             );
-            let mut left_hit = row()
-                .key(format!("master-receipt-peek/{band_id}/{}", item.entry_id))
-                .a11y_selected(peeked)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .min_h(24.0)
-                .px(6.0)
-                .py(3.0)
-                .gap(8.0)
-                .radius(5.0)
-                .center_y()
-                .fill(if peeked {
-                    selection_fill(k)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .child(row_glyph(
-                    format!("master-receipt-glyph/{band_id}/{}", item.entry_id),
-                    false,
-                    true,
-                    None,
-                    source_mark(&cev.source, true, c.text_faint, k),
-                    k,
-                ))
-                .child(
-                    text(label)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small)
-                        .color(if peeked { c.text_base } else { c.text_muted })
-                        .truncate(),
-                )
-                .child(text(age).font(k.ty.small.mono()).color(c.text_faint).nowrap());
-            left_hit = left_hit
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Open {}", cev.title))
-                .cursor(Cursor::Pointer)
-                .hover_fill(if peeked {
-                    selection_fill(k)
-                } else {
-                    c.layer_02
-                })
+            let glyph = row_glyph(
+                format!("master-receipt-glyph/{band_id}/{}", item.entry_id),
+                false,
+                true,
+                None,
+                source_mark(&cev.source, true, c.text_faint, k),
+                k,
+            );
+            let hit = receipt_hit(item, peeked, glyph, label, age);
+            let left_hit = pressable(hit, peeked, format!("Open {}", cev.title))
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.activate_custom_hub_event(&act_id, tx);
                 });
@@ -2097,22 +2307,18 @@ fn render_receipt_drawer(
                 let o_tid = cev.thread_id.clone();
                 let o_ev_id = cev.id.clone();
                 line = line.child(
-                    small_button(
-                        format!("master-receipt-open/{band_id}/{}", item.entry_id),
-                        "Open PR",
-                        ButtonVariant::Ghost,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_pr_from_master_event(
-                            &o_env,
-                            &repo,
-                            num,
-                            o_tid.as_deref(),
-                            &o_ev_id,
-                            tx,
-                        );
-                    })
-                    .build(k),
+                    action(item, "open", "Open PR")
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.open_pr_from_master_event(
+                                &o_env,
+                                &repo,
+                                num,
+                                o_tid.as_deref(),
+                                &o_ev_id,
+                                tx,
+                            );
+                        })
+                        .build(k),
                 );
             } else if let Some(url) = &cev.url {
                 line = line.child(custom_link_button(
@@ -2127,13 +2333,9 @@ fn render_receipt_drawer(
             if cev.can_reopen {
                 let r_id = cev.id.clone();
                 line = line.child(
-                    small_button(
-                        format!("master-receipt-undo/{band_id}/{}", item.entry_id),
-                        "Undo",
-                        ButtonVariant::Ghost,
-                    )
-                    .on_press(move |s: &mut AppState| s.reopen_custom_hub_event(&r_id))
-                    .build(k),
+                    action(item, "undo", "Undo")
+                        .on_press(move |s: &mut AppState| s.reopen_custom_hub_event(&r_id))
+                        .build(k),
                 );
             }
             drawer = drawer.child(line);
@@ -2179,56 +2381,14 @@ fn render_receipt_drawer(
                 })
             });
 
-        let mut left_hit = row()
-            .key(format!("master-receipt-peek/{band_id}/{}", item.entry_id))
-            .a11y_selected(peeked)
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .min_h(24.0)
-            .px(6.0)
-            .py(3.0)
-            .gap(8.0)
-            .radius(5.0)
-            .center_y()
-            .fill(if peeked {
-                selection_fill(k)
-            } else {
-                Color::TRANSPARENT
-            })
-            .child(
-                icon(&ICON_CHECK, 10.5).color(if is_merged {
-                    c.success.fg
-                } else {
-                    c.text_faint
-                }),
-            )
-            .child(
-                text(label)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .font(k.ty.small)
-                    .color(if peeked { c.text_base } else { c.text_muted })
-                    .truncate(),
-            )
-            .child(text(age).font(k.ty.small.mono()).color(c.text_faint).nowrap());
-
-        let hover_bg = if peeked {
-            selection_fill(k)
-        } else {
-            c.layer_02
-        };
+        let glyph =
+            icon(&ICON_CHECK, 10.5).color(if is_merged { c.success.fg } else { c.text_faint });
+        let mut left_hit = receipt_hit(item, peeked, glyph, label, age);
         if linked_thread {
             let p_env = item.env_id.clone();
             let p_tid = item.thread_id.clone();
             let p_key = format!("master-receipt-peek/{band_id}/{}", item.entry_id);
-            left_hit = left_hit
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Peek {title}"))
-                .cursor(Cursor::Pointer)
-                .hover_fill(hover_bg)
+            left_hit = pressable(left_hit, peeked, format!("Peek {title}"))
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.master_peek_thread(p_env.clone(), p_tid.clone());
                     s.pending_scroll_into_view.push(p_key.clone());
@@ -2238,23 +2398,13 @@ fn render_receipt_drawer(
             let o_env = item.env_id.clone();
             let o_repo = repo.clone();
             let o_num = *num;
-            left_hit = left_hit
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Open PR #{num}"))
-                .cursor(Cursor::Pointer)
-                .hover_fill(hover_bg)
+            left_hit = pressable(left_hit, peeked, format!("Open PR #{num}"))
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.open_pr_from_master(&o_env, &o_repo, o_num, None, tx);
                 });
         }
 
-        let mut line = row()
-            .w_full()
-            .gap(4.0)
-            .center_y()
-            .clip_x()
-            .child(left_hit);
+        let mut line = row().w_full().gap(4.0).center_y().clip_x().child(left_hit);
 
         if let Some((repo, num)) = &item.merged_pr {
             let o_env = item.env_id.clone();
@@ -2262,27 +2412,19 @@ fn render_receipt_drawer(
             let o_num = *num;
             let o_tid = linked_thread.then(|| item.thread_id.clone());
             line = line.child(
-                small_button(
-                    format!("master-receipt-open/{band_id}/{}", item.entry_id),
-                    "Open PR",
-                    ButtonVariant::Ghost,
-                )
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_pr_from_master(&o_env, &o_repo, o_num, o_tid.as_deref(), tx);
-                })
-                .build(k),
+                action(item, "open", "Open PR")
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_pr_from_master(&o_env, &o_repo, o_num, o_tid.as_deref(), tx);
+                    })
+                    .build(k),
             );
         } else if thr.is_some_and(ThreadShell::is_settled) {
             let u_env = item.env_id.clone();
             let u_tid = item.thread_id.clone();
             line = line.child(
-                small_button(
-                    format!("master-receipt-undo/{band_id}/{}", item.entry_id),
-                    "Undo",
-                    ButtonVariant::Ghost,
-                )
-                .on_press(move |s: &mut AppState| s.unsettle_from_master(&u_env, &u_tid))
-                .build(k),
+                action(item, "undo", "Undo")
+                    .on_press(move |s: &mut AppState| s.unsettle_from_master(&u_env, &u_tid))
+                    .build(k),
             );
         }
 
@@ -2331,123 +2473,80 @@ fn render_repo_subheader(band_id: &str, repo: &str, count: usize, k: &Kit) -> El
 /// - Multi-PR pills open an anchored PR picker popover listing every PR in that pill.
 fn render_row_pr_facts(row_data: &HqThreadRow, thread_title: &str, compact: bool, k: &Kit) -> Vec<El> {
     let c = &k.c;
-    let mut pills = Vec::new();
-    let alerts: Vec<&HqPrFact> = row_data
-        .prs
-        .iter()
-        .filter(|p| {
-            matches!(
-                p.state,
-                HqPrState::ChecksFailed | HqPrState::Conflicting | HqPrState::ChangesRequested
-            )
-        })
-        .collect();
-    let blocked: Vec<&HqPrFact> = row_data
-        .prs
-        .iter()
-        .filter(|p| matches!(p.state, HqPrState::Blocked | HqPrState::Behind))
-        .collect();
-    let ready: Vec<&HqPrFact> = row_data
-        .prs
-        .iter()
-        .filter(|p| p.state == HqPrState::ReadyToMerge)
-        .collect();
-    let open: Vec<&HqPrFact> = row_data
-        .prs
-        .iter()
-        .filter(|p| p.state == HqPrState::Open)
-        .collect();
+    let in_state = |is_in: fn(HqPrState) -> bool| -> Vec<&HqPrFact> {
+        row_data.prs.iter().filter(|p| is_in(p.state)).collect()
+    };
+    let alerts = in_state(|state| {
+        matches!(
+            state,
+            HqPrState::ChecksFailed | HqPrState::Conflicting | HqPrState::ChangesRequested
+        )
+    });
+    let blocked = in_state(|state| matches!(state, HqPrState::Blocked | HqPrState::Behind));
+    let ready = in_state(|state| state == HqPrState::ReadyToMerge);
+    let open = in_state(|state| state == HqPrState::Open);
+
+    let row_id = format!("{}/{}", row_data.env_id, row_data.thread_id);
+    // Opens the first of `prs`, or lets the user pick one if there are several.
+    let pill = |key: String, a11y: String, label: String, tone: PillTone, prs: &[&HqPrFact]| {
+        let (env_id, thread_id) = (row_data.env_id.clone(), row_data.thread_id.clone());
+        let (repository, number) = (prs[0].repository.clone(), prs[0].number);
+        let picker = (prs.len() >= 2).then(|| HqPrPickerState {
+            anchor_key: key.clone(),
+            env_id: env_id.clone(),
+            thread_id: thread_id.clone(),
+            title: thread_title.to_owned(),
+            prs: prs.iter().map(|p| (*p).clone()).collect(),
+        });
+        row()
+            .key(key)
+            .role("button")
+            .tab_stop(k)
+            .label(a11y)
+            .h(18.0)
+            .px(6.0)
+            .radius(4.5)
+            .center()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .fill(tone.fill)
+            .border(1.0, tone.border)
+            .hover_fill(tone.hover)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| match &picker {
+                Some(picker) => s.master_feed.toggle_pr_picker(picker.clone()),
+                None => s.open_pr_from_master(&env_id, &repository, number, Some(&thread_id), tx),
+            })
+            .child(text(label).font(k.ty.small.mono()).color(tone.words).nowrap())
+    };
+    let tinted = |color: Color, fill: f32| PillTone {
+        words: color,
+        fill: color.alpha(fill),
+        border: color.alpha(0.24),
+        hover: color.alpha(0.24),
+    };
 
     let alert_limit = if compact { 1 } else { 2 };
-    for pr in alerts.iter().take(alert_limit) {
-        let (lbl, fg, bg) = match pr.state {
-            HqPrState::ChecksFailed => (
-                format!("#{} CI failed", pr.number),
-                c.danger.fg,
-                c.danger.fg.alpha(0.14),
-            ),
-            HqPrState::Conflicting => (
-                format!("#{} conflicts", pr.number),
-                c.danger.fg,
-                c.danger.fg.alpha(0.14),
-            ),
-            _ => (
-                format!("#{} changes", pr.number),
-                c.warning.fg,
-                c.warning.fg.alpha(0.15),
-            ),
-        };
-        let o_env = row_data.env_id.clone();
-        let o_repo = pr.repository.clone();
-        let o_num = pr.number;
-        let o_tid = row_data.thread_id.clone();
-        pills.push(
-            row()
-                .key(format!(
-                    "master-row-pr/{}/{}/{}",
-                    row_data.env_id, row_data.thread_id, pr.number
-                ))
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Open PR #{}", pr.number))
-                .h(18.0)
-                .px(6.0)
-                .radius(4.5)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(bg)
-                .border(1.0, fg.alpha(0.24))
-                .hover_fill(fg.alpha(0.25))
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
-                })
-                .child(text(lbl).font(k.ty.small.mono()).color(fg).nowrap()),
-        );
-    }
-
-    let blocked_limit = if compact {
-        usize::from(alerts.is_empty())
-    } else if alerts.is_empty() {
-        2
-    } else {
-        1
+    let blocked_limit = match (compact, alerts.is_empty()) {
+        (false, true) => 2,
+        (true, false) => 0,
+        _ => 1,
     };
-    for pr in blocked.iter().take(blocked_limit) {
-        let lbl = match pr.state {
-            HqPrState::Blocked => format!("#{} blocked", pr.number),
-            _ => format!("#{} behind", pr.number),
-        };
-        let fg = c.warning.fg;
-        let bg = c.warning.fg.alpha(0.14);
-        let o_env = row_data.env_id.clone();
-        let o_repo = pr.repository.clone();
-        let o_num = pr.number;
-        let o_tid = row_data.thread_id.clone();
-        pills.push(
-            row()
-                .key(format!(
-                    "master-row-pr/{}/{}/{}",
-                    row_data.env_id, row_data.thread_id, pr.number
-                ))
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Open PR #{}", pr.number))
-                .h(18.0)
-                .px(6.0)
-                .radius(4.5)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(bg)
-                .border(1.0, fg.alpha(0.24))
-                .hover_fill(fg.alpha(0.24))
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
-                })
-                .child(text(lbl).font(k.ty.small.mono()).color(fg).nowrap()),
-        );
-    }
+    let mut pills: Vec<El> = alerts
+        .iter()
+        .take(alert_limit)
+        .chain(blocked.iter().take(blocked_limit))
+        .map(|pr| {
+            let (why, tone) = match pr.state {
+                HqPrState::ChecksFailed => ("CI failed", tinted(c.danger.fg, 0.14)),
+                HqPrState::Conflicting => ("conflicts", tinted(c.danger.fg, 0.14)),
+                HqPrState::Blocked => ("blocked", tinted(c.warning.fg, 0.14)),
+                HqPrState::Behind => ("behind", tinted(c.warning.fg, 0.14)),
+                _ => ("changes", tinted(c.warning.fg, 0.15)),
+            };
+            let key = format!("master-row-pr/{row_id}/{}", pr.number);
+            pill(key, format!("Open PR #{}", pr.number), format!("#{} {why}", pr.number), tone, &[pr])
+        })
+        .collect();
 
     if !ready.is_empty() && (!compact || (alerts.is_empty() && blocked.is_empty())) {
         let mut nums: Vec<u64> = ready.iter().map(|p| p.number).collect();
@@ -2455,120 +2554,49 @@ fn render_row_pr_facts(row_data: &HqThreadRow, thread_title: &str, compact: bool
         nums.dedup();
         let is_consecutive = nums.len() >= 3 && nums.windows(2).all(|w| w[1] == w[0] + 1);
         let multi = ready.len() >= 2;
-        let base_lbl = if (compact && multi) || (nums.len() > 3 && !is_consecutive) {
+        let mut label = if (compact && multi) || (nums.len() > 3 && !is_consecutive) {
             format!("{} PRs ready", nums.len())
         } else {
             format!("{} ready", format_pr_numbers(&nums))
         };
-        let lbl = if multi {
-            format!("{base_lbl} ▾")
+        let a11y = if multi {
+            label.push_str(" ▾");
+            format!("Choose among {} ready pull requests", ready.len())
         } else {
-            base_lbl
+            format!("Open ready PR #{}", ready[0].number)
         };
-        let pill_key = format!(
-            "master-row-pr-ready/{}/{}",
-            row_data.env_id, row_data.thread_id
-        );
-        let first = ready[0];
-        let o_env = row_data.env_id.clone();
-        let o_repo = first.repository.clone();
-        let o_num = first.number;
-        let o_tid = row_data.thread_id.clone();
-        let picker_prs: Vec<HqPrFact> = ready.iter().map(|p| (*p).clone()).collect();
-        let picker_anchor = pill_key.clone();
-        let picker_title = thread_title.to_owned();
-        pills.push(
-            row()
-                .key(pill_key)
-                .role("button")
-                .tab_stop(k)
-                .label(if multi {
-                    format!("Choose among {} ready pull requests", ready.len())
-                } else {
-                    format!("Open ready PR #{}", first.number)
-                })
-                .h(18.0)
-                .px(6.0)
-                .radius(4.5)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(c.success.fg.alpha(0.13))
-                .border(1.0, c.success.fg.alpha(0.24))
-                .hover_fill(c.success.fg.alpha(0.24))
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    if multi {
-                        s.master_feed.toggle_pr_picker(HqPrPickerState {
-                            anchor_key: picker_anchor.clone(),
-                            env_id: o_env.clone(),
-                            thread_id: o_tid.clone(),
-                            title: picker_title.clone(),
-                            prs: picker_prs.clone(),
-                        });
-                    } else {
-                        s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
-                    }
-                })
-                .child(text(lbl).font(k.ty.small.mono()).color(c.success.fg).nowrap()),
-        );
+        let key = format!("master-row-pr-ready/{row_id}");
+        pills.push(pill(key, a11y, label, tinted(c.success.fg, 0.13), &ready));
     }
 
     if !open.is_empty() && alerts.is_empty() && blocked.is_empty() && ready.is_empty() {
-        let first = open[0];
-        let multi = open.len() >= 2;
-        let lbl = if multi {
-            format!("#{} +{} ▾", first.number, open.len() - 1)
+        let first = open[0].number;
+        let (label, a11y) = if open.len() >= 2 {
+            (
+                format!("#{first} +{} ▾", open.len() - 1),
+                format!("Choose among {} open pull requests", open.len()),
+            )
         } else {
-            format!("#{}", first.number)
+            (format!("#{first}"), format!("Open PR #{first}"))
         };
-        let pill_key = format!(
-            "master-row-pr/{}/{}/{}",
-            row_data.env_id, row_data.thread_id, first.number
-        );
-        let o_env = row_data.env_id.clone();
-        let o_repo = first.repository.clone();
-        let o_num = first.number;
-        let o_tid = row_data.thread_id.clone();
-        let picker_prs: Vec<HqPrFact> = open.iter().map(|p| (*p).clone()).collect();
-        let picker_anchor = pill_key.clone();
-        let picker_title = thread_title.to_owned();
-        pills.push(
-            row()
-                .key(pill_key)
-                .role("button")
-                .tab_stop(k)
-                .label(if multi {
-                    format!("Choose among {} open pull requests", open.len())
-                } else {
-                    format!("Open PR #{}", first.number)
-                })
-                .h(18.0)
-                .px(6.0)
-                .radius(4.5)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(c.layer_02)
-                .border(1.0, c.border_weak)
-                .hover_fill(c.layer_03)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    if multi {
-                        s.master_feed.toggle_pr_picker(HqPrPickerState {
-                            anchor_key: picker_anchor.clone(),
-                            env_id: o_env.clone(),
-                            thread_id: o_tid.clone(),
-                            title: picker_title.clone(),
-                            prs: picker_prs.clone(),
-                        });
-                    } else {
-                        s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
-                    }
-                })
-                .child(text(lbl).font(k.ty.small.mono()).color(c.text_muted).nowrap()),
-        );
+        let tone = PillTone {
+            words: c.text_muted,
+            fill: c.layer_02,
+            border: c.border_weak,
+            hover: c.layer_03,
+        };
+        pills.push(pill(format!("master-row-pr/{row_id}/{first}"), a11y, label, tone, &open));
     }
 
     pills
+}
+
+/// The colors of a pill that can be pressed.
+struct PillTone {
+    words: Color,
+    fill: Color,
+    border: Color,
+    hover: Color,
 }
 
 /// Renders one unified two-line hairline thread row (`56px` across `Decide`, `Unread`, and
@@ -2781,39 +2809,19 @@ fn render_thread_row(
         }
     };
 
+    let parts = HubRowParts {
+        kind: "master-row",
+        id: format!("{env_id}/{thread_id}"),
+        is_read,
+        peeked,
+        narrow,
+        very_narrow,
+        compact,
+        k,
+    };
     // Line 1 left: unread dot gutter + 22×22 glyph + 13px title (unobstructed by preview or dock).
-    let line1_left = row()
-        .key(format!("master-row-peek/{env_id}/{thread_id}"))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h(22.0)
-        .gap(ROW_LEAD_GAP)
-        .center_y()
-        .clip_x()
-        .child(row_unread_dot(
-            format!("master-row-dot/{env_id}/{thread_id}"),
-            dot_color,
-        ))
-        .child(lead_indicator)
-        .child(
-            text(title.clone())
-                .key(format!("master-row-title/{env_id}/{thread_id}"))
-                .shrink()
-                .min_w(0.0)
-                .font(if !is_read || peeked {
-                    k.ty.ui_medium
-                } else {
-                    k.ty.ui
-                })
-                .color(if peeked || !is_read {
-                    c.text_strong
-                } else {
-                    c.text_muted
-                })
-                .truncate(),
-        )
-        .child(el().grow(1.0));
+    let line1_left =
+        parts.lead(dot_color, lead_indicator).child(parts.title(&title)).child(el().grow(1.0));
 
     // Line 1 right metadata (right-anchored on every row so Read <-> Unread and hover never shift
     // repo, remote badge, status pills, PR pills, or age).
@@ -2866,31 +2874,13 @@ fn render_thread_row(
         && !(very_narrow && (status_chip.is_some() || !pr_pills.is_empty()));
     let crowded_for_repo = narrow
         && (status_chip.is_some() || !pr_pills.is_empty() || env_label.is_some() || show_woke);
-    let repo_max_w = if very_narrow {
-        72.0
-    } else if narrow {
-        104.0
-    } else {
-        140.0
-    };
     let line1_hover_dock = compact && show_actions;
-    let mut line1_right = row()
-        .key(format!("master-row-meta/{env_id}/{thread_id}"))
-        .h(22.0)
-        .gap(6.0)
-        .center_y()
-        .shrink_by(0.0);
+    let mut line1_right = parts.meta();
     if !crowded_for_repo
         && !line1_hover_dock
         && let Some(repo_name) = repo
     {
-        line1_right = line1_right.child(
-            text(repo_name)
-                .max_w(repo_max_w)
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .truncate(),
-        );
+        line1_right = line1_right.child(parts.repo(repo_name));
     }
     if let Some(elbl) = env_label
         && !line1_hover_dock
@@ -2929,28 +2919,6 @@ fn render_thread_row(
     // Hover/focus action dock: sits on Line 2 for two-line rows (never shifting Line 1), or
     // cleanly inside Line 1 right before `age` on compact 1-line read rows (zero height shift).
     let hover_dock = show_actions.then(|| {
-        let dock_pill = |key: String, lbl: &'static str, a11y: &'static str, accent: bool| {
-            row()
-                .key(key)
-                .role("button")
-                .tab_stop(k)
-                .label(a11y)
-                .h(20.0)
-                .px(6.0)
-                .radius(4.5)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(if accent { c.layer_02 } else { Color::TRANSPARENT })
-                .border(1.0, if accent { c.border_weak } else { Color::TRANSPARENT })
-                .hover_fill(c.layer_03)
-                .child(
-                    text(lbl)
-                        .font(k.ty.small_medium)
-                        .color(if accent { c.text_base } else { c.text_muted })
-                        .nowrap(),
-                )
-        };
         let r_env = env_id.clone();
         let r_tid = thread_id.clone();
         let s_env = env_id.clone();
@@ -3018,130 +2986,32 @@ fn render_thread_row(
             }
             btn
         });
-        let settle_pill = if very_narrow || compact {
-            row()
-                .key(format!("master-row-settle/{env_id}/{thread_id}"))
-                .role("button")
-                .tab_stop(k)
-                .label("Settle")
-                .size(20.0, 20.0)
-                .radius(4.5)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_03)
-                .on_press(move |s: &mut AppState| s.settle_with_folded_events(&s_env, &s_tid))
-                .child(icon(&ICON_CHECK, 10.5).color(c.text_muted))
-        } else {
-            dock_pill(
-                format!("master-row-settle/{env_id}/{thread_id}"),
-                "✓ Settle",
-                "✓ Settle",
-                false,
-            )
-            .on_press(move |s: &mut AppState| s.settle_with_folded_events(&s_env, &s_tid))
-        };
         let h_ids = row_data.entry_ids.clone();
-        row()
-            .key(format!("master-row-dock/{env_id}/{thread_id}"))
-            .h(20.0)
-            .gap(if very_narrow || compact { 4.0 } else { 5.0 })
-            .center_y()
-            .shrink_by(0.0)
-            .child(
-                dock_pill(
-                    format!("master-row-reply/{env_id}/{thread_id}"),
-                    "Reply",
-                    "Reply",
-                    true,
-                )
-                .on_press(move |s: &mut AppState| {
-                    s.enter_master_reply_mode(r_env.clone(), r_tid.clone());
-                }),
-            )
+        parts
+            .dock()
+            .child(parts.dock_pill("reply", "Reply", "Reply", true).on_press(
+                move |s: &mut AppState| s.enter_master_reply_mode(r_env.clone(), r_tid.clone()),
+            ))
             .children(snooze_pill)
-            .child(settle_pill)
+            .child(parts.done_pill("settle", "Settle", "✓ Settle").on_press(
+                move |s: &mut AppState| s.settle_with_folded_events(&s_env, &s_tid),
+            ))
             .child(
-                row()
-                    .key(format!("master-row-hide/{env_id}/{thread_id}"))
-                    .role("button")
-                    .tab_stop(k)
-                    .label(format!("Hide {title} from Hub"))
-                    .size(20.0, 20.0)
-                    .radius(4.5)
-                    .center()
-                    .shrink_by(0.0)
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(c.layer_03)
-                    .on_press(move |s: &mut AppState| s.dismiss_master_entries(&h_ids))
-                    .child(icon(&ICON_CLOSE, 9.5).color(c.text_faint)),
+                parts
+                    .hide_pill(format!("Hide {title} from Hub"))
+                    .on_press(move |s: &mut AppState| s.dismiss_master_entries(&h_ids)),
             )
     });
 
-    let (line1_dock, line2_dock) = if compact {
-        (hover_dock, None)
-    } else {
-        (None, hover_dock)
-    };
-    line1_right = line1_right.children(line1_dock).child(
-        text(age)
-            .font(k.ty.small.mono())
-            .color(c.text_faint)
-            .nowrap(),
-    );
-
-    let line1 = row()
-        .key(format!("master-row-l1/{env_id}/{thread_id}"))
-        .w_full()
-        .h(22.0)
-        .gap(8.0)
-        .center_y()
-        .clip_x()
-        .child(line1_left)
-        .child(line1_right);
     let preview_color = if loading_preview {
         c.text_faint
     } else if row_data.is_running && !is_decide {
         c.text_accent.alpha(0.85)
-    } else if is_read {
-        if peeked {
-            c.text_muted.alpha(0.78)
-        } else {
-            c.text_faint
-        }
     } else {
-        c.text_muted
+        parts.detail_color()
     };
-    let line2 = (!compact).then(|| {
-        row()
-            .key(format!("master-row-l2/{env_id}/{thread_id}"))
-            .w_full()
-            .h(22.0)
-            .pl(ROW_TEXT_INDENT)
-            .gap(8.0)
-            .center_y()
-            .clip_x()
-            .child(
-                row()
-                    .key(format!("master-row-takeaway/{env_id}/{thread_id}"))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .h(22.0)
-                    .center_y()
-                    .child(
-                        text(display_takeaway)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .font(k.ty.text_xsmall)
-                            .color(preview_color)
-                            .truncate(),
-                    ),
-            )
-            .children(line2_dock)
-            .children(cta)
-    });
+    let detail = text(display_takeaway).color(preview_color);
+    let (line1, line2) = parts.lines(line1_left, line1_right, age, detail, hover_dock, cta);
     let folds = if show_folds {
         render_folded_events(s, row_data, k)
     } else {
@@ -3155,38 +3025,12 @@ fn render_thread_row(
     let ctx_env = env_id.clone();
     let ctx_tid = thread_id.clone();
     let ctx_entries = row_data.entry_ids.clone();
-    let inner = col()
-        .key(format!("master-row-hit/{env_id}/{thread_id}"))
-        .role("button")
-        .a11y_selected(peeked)
+    let is_marked = focused || snooze_open || context_open;
+    let inner = parts
+        .hit(row_fill, is_marked)
         .label(format!("Peek {title}"))
-        .w_full()
-        .pl(6.0)
-        .pr(8.0)
-        .py(5.0)
-        .gap(if compact { 0.0 } else { 2.0 })
-        .radius(k.radius.sm)
-        .clip_rounded(k.radius.sm)
-        .cursor(Cursor::Pointer)
-        .fill(row_fill)
-        .hover_fill(if peeked {
-            selection_fill(k)
-        } else if focused || snooze_open || context_open {
-            c.layer_02
-        } else {
-            c.layer_01
-        })
         .on_hover_change(move |s: &mut AppState, over, _| {
-            if over {
-                s.set_master_hovered_row(Some((h_env.clone(), h_tid.clone())));
-            } else if s
-                .master_feed
-                .hovered_row_key
-                .as_ref()
-                .is_some_and(|(ce, ct)| ce == &h_env && ct == &h_tid)
-            {
-                s.set_master_hovered_row(None);
-            }
+            s.hover_master_row(&h_env, &h_tid, over);
         })
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.master_peek_thread(p_env_row.clone(), p_tid_row.clone());
@@ -3206,12 +3050,7 @@ fn render_thread_row(
         .children(line2)
         .children(folds);
 
-    col()
-        .w_full()
-        .child(inner)
-        .children((!is_last_in_group).then(|| {
-            h_hairline(k).key(format!("master-row-div/{env_id}/{thread_id}"))
-        }))
+    parts.finish(inner, is_last_in_group)
 }
 
 /// How many lines `render_folded_events` puts on a row.
@@ -3549,18 +3388,17 @@ fn render_custom_event_row(
         None
     };
 
-    let mut line1_left = row()
-        .key(format!("master-custom-peek/{ev_id}"))
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h(22.0)
-        .gap(ROW_LEAD_GAP)
-        .center_y()
-        .clip_x()
-        .child(row_unread_dot(format!("master-custom-dot/{ev_id}"), dot_color))
-        .child(lead_indicator);
-
+    let parts = HubRowParts {
+        kind: "master-custom",
+        id: ev_id.clone(),
+        is_read,
+        peeked,
+        narrow,
+        very_narrow,
+        compact,
+        k,
+    };
+    let mut line1_left = parts.lead(dot_color, lead_indicator);
     if !row_data.source.is_empty() && !very_narrow {
         line1_left = line1_left.child(
             text(source_label(&row_data.source))
@@ -3574,54 +3412,18 @@ fn render_custom_event_row(
                 .truncate(),
         );
     }
-    line1_left = line1_left
-        .child(
-            text(row_data.title.clone())
-                .key(format!("master-custom-title/{ev_id}"))
-                .shrink()
-                .min_w(0.0)
-                .font(if !is_read || peeked {
-                    k.ty.ui_medium
-                } else {
-                    k.ty.ui
-                })
-                .color(if peeked || !is_read {
-                    c.text_strong
-                } else {
-                    c.text_muted
-                })
-                .truncate(),
-        )
-        .child(el().grow(1.0));
+    line1_left = line1_left.child(parts.title(&row_data.title)).child(el().grow(1.0));
 
     let has_pr = row_data.has_pr_target();
     let show_badge = row_data.badge.is_some() && !(very_narrow && has_pr);
     let crowded_for_repo = narrow && (show_badge || has_pr || env_label.is_some());
-    let repo_max_w = if very_narrow {
-        72.0
-    } else if narrow {
-        104.0
-    } else {
-        140.0
-    };
     let line1_hover_dock = compact && show_actions;
-    let mut line1_right = row()
-        .key(format!("master-custom-meta/{ev_id}"))
-        .h(22.0)
-        .gap(6.0)
-        .center_y()
-        .shrink_by(0.0);
+    let mut line1_right = parts.meta();
     if !crowded_for_repo
         && !line1_hover_dock
         && let Some(repo_name) = repo_display
     {
-        line1_right = line1_right.child(
-            text(repo_name)
-                .max_w(repo_max_w)
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .truncate(),
-        );
+        line1_right = line1_right.child(parts.repo(repo_name));
     }
     if let Some(elbl) = env_label
         && !line1_hover_dock
@@ -3687,49 +3489,15 @@ fn render_custom_event_row(
 
     let compact_custom_dock = feed_w < CUSTOM_DOCK_COMPACT_W || compact;
     let hover_dock = show_actions.then(|| {
-        let dock_pill = |key: String, lbl: &'static str, a11y: &'static str, accent: bool| {
-            row()
-                .key(key)
-                .role("button")
-                .tab_stop(k)
-                .label(a11y)
-                .h(20.0)
-                .px(6.0)
-                .radius(4.5)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(if accent { c.layer_02 } else { Color::TRANSPARENT })
-                .border(1.0, if accent { c.border_weak } else { Color::TRANSPARENT })
-                .hover_fill(c.layer_03)
-                .child(
-                    text(lbl)
-                        .font(k.ty.small_medium)
-                        .color(if accent { c.text_base } else { c.text_muted })
-                        .nowrap(),
-                )
-        };
-        let mut dock = row()
-            .key(format!("master-custom-dock/{ev_id}"))
-            .h(20.0)
-            .gap(if very_narrow || compact { 4.0 } else { 5.0 })
-            .center_y()
-            .shrink_by(0.0);
-
+        let mut dock = parts.dock();
         if !compact_custom_dock {
             let i_id = ev_id.clone();
-            dock = dock.child(
-                dock_pill(
-                    format!("master-custom-inspect/{ev_id}"),
-                    "Inspect",
-                    "Inspect",
-                    true,
-                )
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            dock = dock.child(parts.dock_pill("inspect", "Inspect", "Inspect", true).on_press(
+                move |s: &mut AppState, tx: &mut Tx| {
                     s.master_peek_custom_event(&i_id);
                     s.focus_active_master_composer_in_window(tx);
-                }),
-            );
+                },
+            ));
         }
 
         let has_live_thread = live_source_thread.is_some();
@@ -3738,19 +3506,13 @@ fn render_custom_event_row(
             && let Some((t_env, t_tid, _)) = live_source_thread.clone()
         {
             let read_id = ev_id.clone();
-            dock = dock.child(
-                dock_pill(
-                    format!("master-custom-thread/{ev_id}"),
-                    "Thread",
-                    "Thread",
-                    true,
-                )
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            dock = dock.child(parts.dock_pill("thread", "Thread", "Thread", true).on_press(
+                move |s: &mut AppState, tx: &mut Tx| {
                     s.mark_custom_hub_event_read(&read_id);
                     s.master_peek_thread(t_env.clone(), t_tid.clone());
                     s.focus_active_master_composer_in_window(tx);
-                }),
-            );
+                },
+            ));
         }
         if !very_narrow
             && !compact
@@ -3758,174 +3520,44 @@ fn render_custom_event_row(
             && (!compact_custom_dock || !has_live_thread)
         {
             let u_id = ev_id.clone();
-            let key = format!("master-custom-open/{ev_id}");
-            let button = dock_pill(key.clone(), "Open", "Open", true)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_custom_hub_event_url(&u_id, tx));
+            let key = parts.key("open");
+            let button = parts.dock_pill("open", "Open", "Open", true).on_press(
+                move |s: &mut AppState, tx: &mut Tx| s.open_custom_hub_event_url(&u_id, tx),
+            );
             dock = dock.child(custom_link_tooltip(button, key, url));
         }
         let w_id = ev_id.clone();
         let a_id = ev_id.clone();
         let res_id = ev_id.clone();
         let dis_id = ev_id.clone();
-        let resolve_pill = if very_narrow || compact {
-            row()
-                .key(format!("master-custom-resolve/{ev_id}"))
-                .role("button")
-                .tab_stop(k)
-                .label("Resolve")
-                .size(20.0, 20.0)
-                .radius(4.5)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_03)
-                .on_press(move |s: &mut AppState| s.resolve_custom_hub_event(&res_id))
-                .child(icon(&ICON_CHECK, 10.5).color(c.text_muted))
-        } else {
-            dock_pill(
-                format!("master-custom-resolve/{ev_id}"),
-                "✓ Resolve",
-                "✓ Resolve",
-                false,
-            )
-            .on_press(move |s: &mut AppState| s.resolve_custom_hub_event(&res_id))
-        };
-        dock.child(
-            dock_pill(format!("master-custom-work/{ev_id}"), "Work", "Work", true).on_press(
-                move |s: &mut AppState, tx: &mut Tx| {
-                    s.launch_work_from_custom_hub_event(&w_id, tx);
-                },
-            ),
-        )
+        let ask_label = if very_narrow || compact { "Ask" } else { "Ask Hub" };
+        dock.child(parts.dock_pill("work", "Work", "Work", true).on_press(
+            move |s: &mut AppState, tx: &mut Tx| s.launch_work_from_custom_hub_event(&w_id, tx),
+        ))
+        .child(parts.dock_pill("ask", ask_label, "Ask Hub", true).on_press(
+            move |s: &mut AppState, tx: &mut Tx| s.ask_master_about_custom_hub_event(&a_id, tx),
+        ))
+        .child(parts.done_pill("resolve", "Resolve", "✓ Resolve").on_press(
+            move |s: &mut AppState| s.resolve_custom_hub_event(&res_id),
+        ))
         .child(
-            dock_pill(
-                format!("master-custom-ask/{ev_id}"),
-                if very_narrow || compact {
-                    "Ask"
-                } else {
-                    "Ask Hub"
-                },
-                "Ask Hub",
-                true,
-            )
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                s.ask_master_about_custom_hub_event(&a_id, tx);
-            }),
-        )
-        .child(resolve_pill)
-        .child(
-            row()
-                .key(format!("master-custom-hide/{ev_id}"))
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Dismiss {}", row_data.title))
-                .size(20.0, 20.0)
-                .radius(4.5)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_03)
-                .on_press(move |s: &mut AppState| s.dismiss_custom_hub_event(&dis_id))
-                .child(icon(&ICON_CLOSE, 9.5).color(c.text_faint)),
+            parts
+                .hide_pill(format!("Dismiss {}", row_data.title))
+                .on_press(move |s: &mut AppState| s.dismiss_custom_hub_event(&dis_id)),
         )
     });
 
-    let (line1_dock, line2_dock) = if compact {
-        (hover_dock, None)
-    } else {
-        (None, hover_dock)
-    };
-    line1_right = line1_right.children(line1_dock).child(
-        text(age)
-            .font(k.ty.small.mono())
-            .color(c.text_faint)
-            .nowrap(),
-    );
-
-    let line1 = row()
-        .key(format!("master-custom-l1/{ev_id}"))
-        .w_full()
-        .h(22.0)
-        .gap(8.0)
-        .center_y()
-        .clip_x()
-        .child(line1_left)
-        .child(line1_right);
-    let detail_color = if is_read {
-        if peeked {
-            c.text_muted.alpha(0.78)
-        } else {
-            c.text_faint
-        }
-    } else {
-        c.text_muted
-    };
-    let line2 = (!compact).then(|| {
-        row()
-            .key(format!("master-custom-l2/{ev_id}"))
-            .w_full()
-            .h(22.0)
-            .pl(ROW_TEXT_INDENT)
-            .gap(8.0)
-            .center_y()
-            .clip_x()
-            .child(
-                row()
-                    .key(format!("master-custom-takeaway/{ev_id}"))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .h(22.0)
-                    .center_y()
-                    .child(
-                        text(detail)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .font(k.ty.text_xsmall)
-                            .color(detail_color)
-                            .truncate(),
-                    ),
-            )
-            .children(line2_dock)
-            .children(cta)
-    });
+    let detail = text(detail).color(parts.detail_color());
+    let (line1, line2) = parts.lines(line1_left, line1_right, age, detail, hover_dock, cta);
 
     let act_row = ev_id.clone();
     let h_id = ev_id.clone();
     let ctx_id = ev_id.clone();
-    let inner = col()
-        .key(format!("master-custom-hit/{ev_id}"))
-        .role("button")
-        .a11y_selected(peeked)
+    let inner = parts
+        .hit(row_fill, focused || context_open)
         .label(format!("Open {}", row_data.title))
-        .w_full()
-        .pl(6.0)
-        .pr(8.0)
-        .py(5.0)
-        .gap(if compact { 0.0 } else { 2.0 })
-        .radius(k.radius.sm)
-        .clip_rounded(k.radius.sm)
-        .cursor(Cursor::Pointer)
-        .fill(row_fill)
-        .hover_fill(if peeked {
-            selection_fill(k)
-        } else if focused || context_open {
-            c.layer_02
-        } else {
-            c.layer_01
-        })
         .on_hover_change(move |s: &mut AppState, over, _| {
-            if over {
-                s.set_master_hovered_row(Some((CUSTOM_EVENT_ROW_ENV.to_owned(), h_id.clone())));
-            } else if s
-                .master_feed
-                .hovered_row_key
-                .as_ref()
-                .is_some_and(|(ce, ct)| ce == CUSTOM_EVENT_ROW_ENV && ct == &h_id)
-            {
-                s.set_master_hovered_row(None);
-            }
+            s.hover_master_row(CUSTOM_EVENT_ROW_ENV, &h_id, over);
         })
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.activate_custom_hub_event(&act_row, tx);
@@ -3941,17 +3573,12 @@ fn render_custom_event_row(
         .child(line1)
         .children(line2);
 
-    col()
-        .w_full()
-        .child(inner)
-        .children((!is_last_in_group).then(|| {
-            h_hairline(k).key(format!("master-custom-div/{ev_id}"))
-        }))
+    parts.finish(inner, is_last_in_group)
 }
 
 fn render_starter_empty(k: &Kit) -> El {
     let c = &k.c;
-    let prompts: [(&str, &str, bool); 3] = [
+    let prompts: [(&'static str, &'static str, bool); 3] = [
         (
             "Rank active threads by impact",
             "Rank my active threads by impact and highlight anything waiting on me.",
@@ -3995,41 +3622,10 @@ fn render_starter_empty(k: &Kit) -> El {
                 .wrap(),
         );
 
-    for (idx, (label, prompt, auto)) in prompts.iter().enumerate() {
-        let prompt_str = (*prompt).to_owned();
-        let auto = *auto;
-        let chip = pressable(
-            row()
-                .key(format!("master-home-starter/{idx}"))
-                .role("button")
-                .label(*label)
-                .w_full()
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .radius(k.radius.md)
-                .center_y()
-                .fill(c.bg_base)
-                .border(1.0, c.border_weak)
-                .child(icon(&ICON_SPARK, 12.0).color(c.text_accent))
-                .child(
-                    text(*label)
-                        .font(k.ty.small_medium)
-                        .color(c.text_base)
-                        .truncate(),
-                ),
-            false,
-            k,
-        )
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            if auto {
-                s.submit_master_prompt(&prompt_str, tx);
-            } else {
-                s.prefill_master_prompt(&prompt_str, false, tx);
-            }
-            s.apply_pending_layout_effects(tx);
-        });
-        box_col = box_col.child(chip);
+    for (idx, (label, prompt, auto_send)) in prompts.into_iter().enumerate() {
+        let key = format!("master-home-starter/{idx}");
+        box_col = box_col
+            .child(starter_chip(key, label, prompt, auto_send, false, k).fill(c.bg_base));
     }
     box_col
 }
@@ -4598,6 +4194,26 @@ fn render_needs_you_card(
         .border(1.0, c.border_weak)
         .child(header);
 
+    // `slot` is the place of the button in the card, which its key is named after.
+    let peek_button = |slot: &str, label: &'static str, variant: ButtonVariant| {
+        let (p_env, p_tid) = (env_id.clone(), item.thread_id.clone());
+        small_button(format!("{pfx}-{slot}/{stable_key}"), label, variant)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.master_peek_thread(p_env.clone(), p_tid.clone());
+                s.focus_active_master_composer_in_window(tx);
+            })
+            .build(k)
+    };
+    let open_button = |slot: &str, label: &'static str, variant: ButtonVariant| {
+        let jump = item.clone();
+        small_button(format!("{pfx}-{slot}/{stable_key}"), label, variant)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_attention_item(&jump, tx))
+            .build(k)
+    };
+    let view_thread = || {
+        (!in_sheet).then(|| peek_button("peek", "View thread", ButtonVariant::Ghost))
+    };
+
     match item.kind {
         AttentionKind::Approval => {
             let req_item = s.pending_request_in_env(&env_id, &runtime_key);
@@ -4669,6 +4285,24 @@ fn render_needs_you_card(
                     // every decision button key so a rerender mid-click can NEVER bind pointer-up
                     // to a replacement prompt or widened grant.
                     let review_rev = approval_revision_hash(req);
+                    let decide_button = |label: String, decision: &'static str| {
+                        let reviewed = req.prompt.clone();
+                        let (d_env, d_key) = (env_id.clone(), runtime_key.clone());
+                        Button::new(label)
+                            .control_size(ControlSize::Small)
+                            .variant(if decision == "accept" {
+                                ButtonVariant::Contrast
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .disabled(!can_respond || (missing && decision.starts_with("accept")))
+                            .on_press(move |s: &mut AppState| {
+                                let key = d_key.clone();
+                                decide_as_reviewed(s, &d_env, key, decision, &reviewed, review_rev);
+                            })
+                            .build(k)
+                            .key(format!("{pfx}-decide/{stable_key}/{decision}/{review_rev:x}"))
+                    };
 
                     if item.sending {
                         card = card.child(
@@ -4697,31 +4331,7 @@ fn render_needs_you_card(
                                 .map(|o| o.label.as_str())
                                 .filter(|l| !l.trim().is_empty())
                                 .unwrap_or(fallback);
-                            let reviewed = req.prompt.clone();
-                            let d_env = env_id.clone();
-                            let d_key = runtime_key.clone();
-                            let btn = Button::new(sanitize_for_security_display(label).0)
-                                .control_size(ControlSize::Small)
-                                .variant(if decision == "accept" {
-                                    ButtonVariant::Contrast
-                                } else {
-                                    ButtonVariant::Outline
-                                })
-                                .disabled(!can_respond || (missing && decision.starts_with("accept")))
-                                .on_press(move |s: &mut AppState| {
-                                    decide_as_reviewed(
-                                        s,
-                                        &d_env,
-                                        d_key.clone(),
-                                        decision,
-                                        &reviewed,
-                                        review_rev,
-                                    );
-                                })
-                                .build(k)
-                                .key(format!(
-                                    "{pfx}-decide/{stable_key}/{decision}/{review_rev:x}"
-                                ));
+                            let btn = decide_button(sanitize_for_security_display(label).0, decision);
                             let mut choice_row =
                                 row().w_full().gap(6.0).center_y().flex_wrap().child(btn);
                             if let Some(warning) = option.and_then(|o| o.warning.as_deref()) {
@@ -4748,57 +4358,18 @@ fn render_needs_you_card(
                             if !s.can_offer_approval_in_env(&env_id, full_item, decision) {
                                 continue;
                             }
-                            let reviewed = req.prompt.clone();
-                            let d_env = env_id.clone();
-                            let d_key = runtime_key.clone();
-                            btns = btns.child(
-                                Button::new(label)
-                                    .control_size(ControlSize::Small)
-                                    .variant(if decision == "accept" {
-                                        ButtonVariant::Contrast
-                                    } else {
-                                        ButtonVariant::Outline
-                                    })
-                                    .disabled(!can_respond || (missing && decision.starts_with("accept")))
-                                    .on_press(move |s: &mut AppState| {
-                                        decide_as_reviewed(
-                                            s,
-                                            &d_env,
-                                            d_key.clone(),
-                                            decision,
-                                            &reviewed,
-                                            review_rev,
-                                        );
-                                    })
-                                    .build(k)
-                                    .key(format!(
-                                        "{pfx}-decide/{stable_key}/{decision}/{review_rev:x}"
-                                    )),
-                            );
+                            btns = btns.child(decide_button(label.to_owned(), decision));
                         }
                         card = card.child(btns);
                     }
                     let toggle_key = stable_key.clone();
-                    let p_env = env_id.clone();
-                    let p_tid = item.thread_id.clone();
                     card = card.child(
                         row()
                             .w_full()
                             .gap(6.0)
                             .center_y()
                             .child(el().grow(1.0))
-                            .children((!in_sheet).then(|| {
-                                small_button(
-                                    format!("{pfx}-peek/{stable_key}"),
-                                    "View thread",
-                                    ButtonVariant::Ghost,
-                                )
-                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                    s.master_peek_thread(p_env.clone(), p_tid.clone());
-                                    s.focus_active_master_composer_in_window(tx);
-                                })
-                                .build(k)
-                            }))
+                            .children(view_thread())
                             .child(
                                 small_button(
                                     format!("{pfx}-collapse/{stable_key}"),
@@ -4814,8 +4385,6 @@ fn render_needs_you_card(
                     );
                 } else {
                     let toggle_key = stable_key.clone();
-                    let p_env = env_id.clone();
-                    let p_tid = item.thread_id.clone();
                     card = card
                         .child(
                             text(single_line_title(&prompt))
@@ -4841,22 +4410,10 @@ fn render_needs_you_card(
                                     })
                                     .build(k),
                                 )
-                                .children((!in_sheet).then(|| {
-                                    small_button(
-                                        format!("{pfx}-peek/{stable_key}"),
-                                        "View thread",
-                                        ButtonVariant::Ghost,
-                                    )
-                                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                        s.master_peek_thread(p_env.clone(), p_tid.clone());
-                                        s.focus_active_master_composer_in_window(tx);
-                                    })
-                                    .build(k)
-                                })),
+                                .children(view_thread()),
                         );
                 }
             } else {
-                let jump = item.clone();
                 card = card
                     .child(
                         text(sanitize_for_security_display(&item.summary).0)
@@ -4864,22 +4421,28 @@ fn render_needs_you_card(
                             .color(c.text_muted)
                             .wrap_anywhere(),
                     )
-                    .child(
-                        small_button(
-                            format!("{pfx}-open/{stable_key}"),
-                            "Open thread",
-                            ButtonVariant::Outline,
-                        )
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.open_attention_item(&jump, tx);
-                        })
-                        .build(k),
-                    );
+                    .child(open_button("open", "Open thread", ButtonVariant::Outline));
             }
         }
         AttentionKind::Question => {
             let slide_open_question =
                 !in_sheet && !is_remote && s.thread_by_id(&item.thread_id).is_some();
+            let answer_button = |variant: ButtonVariant| {
+                let (env_id, jump, key) = (env_id.clone(), item.clone(), runtime_key.clone());
+                small_button(format!("{pfx}-open/{stable_key}"), "Open to answer", variant)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        if !is_remote {
+                            s.runtime_requests.collapsed_questions.remove(&key);
+                        }
+                        if slide_open_question {
+                            s.master_peek_thread(env_id.clone(), key.thread_id.clone());
+                            s.focus_active_master_composer_in_window(tx);
+                        } else {
+                            s.open_attention_item(&jump, tx);
+                        }
+                    })
+                    .build(k)
+            };
             if let Some(TimelineItem::UserInputRequest { questions, .. }) =
                 s.pending_request_in_env(&env_id, &runtime_key)
                 && let Some(q) = questions.first()
@@ -4918,49 +4481,18 @@ fn render_needs_you_card(
                         ));
                     }
                     card = card.child(opts);
-
-                    let jump = item.clone();
-                    let p_env = env_id.clone();
-                    let p_tid = item.thread_id.clone();
                     card = card.child(
                         row()
                             .w_full()
                             .gap(6.0)
                             .center_y()
                             .flex_wrap()
-                            .children((!in_sheet).then(|| {
-                                small_button(
-                                    format!("{pfx}-peek/{stable_key}"),
-                                    "View thread",
-                                    ButtonVariant::Ghost,
-                                )
-                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                    s.master_peek_thread(p_env.clone(), p_tid.clone());
-                                    s.focus_active_master_composer_in_window(tx);
-                                })
-                                .build(k)
-                            }))
-                            .child(
-                                small_button(
-                                    format!("{pfx}-open/{stable_key}"),
-                                    "Open",
-                                    ButtonVariant::Ghost,
-                                )
-                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                    s.open_attention_item(&jump, tx);
-                                })
-                                .build(k),
-                            ),
+                            .children(view_thread())
+                            .child(open_button("open", "Open", ButtonVariant::Ghost)),
                     );
                 } else {
                     // Multi-question, multi-select, >4 options, or custom-text forms route to the
                     // full form inside the owning thread so hidden required questions are never skipped.
-                    let jump = item.clone();
-                    let p_env = env_id.clone();
-                    let p_tid = item.thread_id.clone();
-                    let primary_env = p_env.clone();
-                    let primary_tid = p_tid.clone();
-                    let primary_key = runtime_key.clone();
                     let note = if questions.len() > 1 {
                         format!("{} questions — open thread to complete.", questions.len())
                     } else {
@@ -4973,52 +4505,11 @@ fn render_needs_you_card(
                                 .w_full()
                                 .gap(6.0)
                                 .center_y()
-                                .child(
-                                    small_button(
-                                        format!("{pfx}-open/{stable_key}"),
-                                        "Open to answer",
-                                        ButtonVariant::Contrast,
-                                    )
-                                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                        if slide_open_question {
-                                            s.runtime_requests
-                                                .collapsed_questions
-                                                .remove(&primary_key);
-                                            s.master_peek_thread(
-                                                primary_env.clone(),
-                                                primary_tid.clone(),
-                                            );
-                                            s.focus_active_master_composer_in_window(tx);
-                                        } else {
-                                            if !is_remote {
-                                                s.runtime_requests
-                                                    .collapsed_questions
-                                                    .remove(&primary_key);
-                                            }
-                                            s.open_attention_item(&jump, tx);
-                                        }
-                                    })
-                                    .build(k),
-                                )
-                                .children((!in_sheet && !slide_open_question).then(|| {
-                                    small_button(
-                                        format!("{pfx}-peek/{stable_key}"),
-                                        "View thread",
-                                        ButtonVariant::Ghost,
-                                    )
-                                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                        s.master_peek_thread(p_env.clone(), p_tid.clone());
-                                        s.focus_active_master_composer_in_window(tx);
-                                    })
-                                    .build(k)
-                                })),
+                                .child(answer_button(ButtonVariant::Contrast))
+                                .children(view_thread().filter(|_| !slide_open_question)),
                         );
                 }
             } else {
-                let jump = item.clone();
-                let primary_env = env_id.clone();
-                let primary_tid = item.thread_id.clone();
-                let primary_key = runtime_key.clone();
                 card = card
                     .child(
                         text(item.summary.clone())
@@ -5026,30 +4517,7 @@ fn render_needs_you_card(
                             .color(c.text_muted)
                             .wrap_anywhere(),
                     )
-                    .child(
-                        small_button(
-                            format!("{pfx}-open/{stable_key}"),
-                            "Open to answer",
-                            ButtonVariant::Outline,
-                        )
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            if slide_open_question {
-                                s.runtime_requests
-                                    .collapsed_questions
-                                    .remove(&primary_key);
-                                s.master_peek_thread(primary_env.clone(), primary_tid.clone());
-                                s.focus_active_master_composer_in_window(tx);
-                            } else {
-                                if !is_remote {
-                                    s.runtime_requests
-                                        .collapsed_questions
-                                        .remove(&primary_key);
-                                }
-                                s.open_attention_item(&jump, tx);
-                            }
-                        })
-                        .build(k),
-                    );
+                    .child(answer_button(ButtonVariant::Outline));
             }
         }
         AttentionKind::PlanReady => {
@@ -5057,7 +4525,6 @@ fn render_needs_you_card(
             let impl_tid = item.thread_id.clone();
             let p_env = env_id.clone();
             let p_tid = item.thread_id.clone();
-            let jump = item.clone();
             card = card
                 .child(
                     text(item.summary.clone())
@@ -5093,17 +4560,7 @@ fn render_needs_you_card(
                             })
                             .build(k)
                         }))
-                        .child(
-                            small_button(
-                                format!("{pfx}-open/{stable_key}"),
-                                "Open",
-                                ButtonVariant::Ghost,
-                            )
-                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                s.open_attention_item(&jump, tx);
-                            })
-                            .build(k),
-                        ),
+                        .child(open_button("open", "Open", ButtonVariant::Ghost)),
                 );
         }
         _ => {
@@ -5111,19 +4568,25 @@ fn render_needs_you_card(
                 .master_feed
                 .prefetch_in_flight
                 .contains(&(env_id.clone(), item.thread_id.clone()));
-            let jump = item.clone();
-            let p_env = env_id.clone();
-            let p_tid = item.thread_id.clone();
             let slide_open_secret = item.kind == AttentionKind::Secret && !in_sheet && !is_remote;
             let open_label = match item.kind {
                 AttentionKind::Secret => "Provide secret…",
                 AttentionKind::Workflow => "Open automations",
                 _ => "Open thread",
             };
-            let primary_env = p_env.clone();
-            let primary_tid = p_tid.clone();
-            let primary_jump = jump.clone();
-            let secondary_jump = jump.clone();
+            // A secret is given in the thread's sheet, and opening the thread comes second.
+            let (primary, secondary) = if slide_open_secret {
+                (
+                    peek_button("open", open_label, ButtonVariant::Outline),
+                    open_button("peek", "Open ↗", ButtonVariant::Ghost),
+                )
+            } else {
+                (
+                    open_button("open", open_label, ButtonVariant::Outline),
+                    peek_button("peek", "View thread", ButtonVariant::Ghost),
+                )
+            };
+            let has_secondary = !in_sheet && item.kind != AttentionKind::Workflow;
             card = card
                 .child(
                     row()
@@ -5150,42 +4613,8 @@ fn render_needs_you_card(
                         .w_full()
                         .gap(6.0)
                         .center_y()
-                        .child(
-                            small_button(
-                                format!("{pfx}-open/{stable_key}"),
-                                open_label,
-                                ButtonVariant::Outline,
-                            )
-                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                if slide_open_secret {
-                                    s.master_peek_thread(primary_env.clone(), primary_tid.clone());
-                                    s.focus_active_master_composer_in_window(tx);
-                                } else {
-                                    s.open_attention_item(&primary_jump, tx);
-                                }
-                            })
-                            .build(k),
-                        )
-                        .children((!in_sheet && item.kind != AttentionKind::Workflow).then(|| {
-                            small_button(
-                                format!("{pfx}-peek/{stable_key}"),
-                                if slide_open_secret {
-                                    "Open ↗"
-                                } else {
-                                    "View thread"
-                                },
-                                ButtonVariant::Ghost,
-                            )
-                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                if slide_open_secret {
-                                    s.open_attention_item(&secondary_jump, tx);
-                                } else {
-                                    s.master_peek_thread(p_env.clone(), p_tid.clone());
-                                    s.focus_active_master_composer_in_window(tx);
-                                }
-                            })
-                            .build(k)
-                        })),
+                        .child(primary)
+                        .children(has_secondary.then_some(secondary)),
                 );
         }
     }
@@ -5714,6 +5143,97 @@ fn render_master_sheet_overlay(
     out
 }
 
+/// The bar on top of a sheet: the way back, what it shows (`lead` and `title`), its `tools`, and
+/// the button that closes it.
+fn sheet_header(back_label: String, lead: Vec<El>, title: String, tools: Vec<El>, k: &Kit) -> El {
+    let c = &k.c;
+    let leave = |s: &mut AppState, tx: &mut Tx| {
+        s.pop_master_sheet();
+        s.focus_active_master_composer_in_window(tx);
+    };
+    row()
+        .w_full()
+        .h(44.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(c.layer_01)
+        .child(
+            small_button("master-sheet-back", back_label, ButtonVariant::Ghost)
+                .on_press(leave)
+                .build(k),
+        )
+        .children(lead)
+        .child(
+            text(title)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.ui_medium)
+                .color(c.text_strong)
+                .truncate(),
+        )
+        .children(tools)
+        .child(icon_tooltip(
+            small_button("", "✕", ButtonVariant::Ghost).on_press(leave).build(k),
+            "master-sheet-close",
+            "Close sheet",
+            Some("Esc"),
+            Placement::Bottom,
+        ))
+}
+
+/// A sheet with its bar. What it shows goes below.
+fn sheet_frame(key: impl Into<String>, header: El, k: &Kit) -> El {
+    col()
+        .key(key.into())
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .transition(Transition::none())
+        .mount_whole()
+        .child(header)
+        .child(h_hairline(k).key("master-sheet-header-div"))
+}
+
+/// A button in a sheet's bar, which is lit while what it shows or opens `is_on`.
+fn sheet_tool(label: &'static str, is_on: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let (fill, border, hover) = if is_on {
+        (c.bg_accent.alpha(0.16), c.bg_accent.alpha(0.45), c.bg_accent.alpha(0.22))
+    } else {
+        (c.layer_02, c.border_weak, c.layer_03)
+    };
+    row()
+        .role("button")
+        .tab_stop(k)
+        .label(label)
+        .h(24.0)
+        .radius(6.0)
+        .center_y()
+        .shrink_by(0.0)
+        .cursor(Cursor::Pointer)
+        .fill(fill)
+        .border(1.0, border)
+        .hover_fill(hover)
+}
+
+fn sheet_tool_with_words(
+    label: &'static str,
+    glyph: El,
+    words: &'static str,
+    is_on: bool,
+    k: &Kit,
+) -> El {
+    let ink = if is_on { k.c.text_accent } else { k.c.text_base };
+    sheet_tool(label, is_on, k)
+        .px(8.0)
+        .gap(5.0)
+        .child(glyph)
+        .child(text(words).font(k.ty.small_medium).color(ink).nowrap())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_top_sheet_contents(
     s: &AppState,
@@ -5741,53 +5261,9 @@ fn render_top_sheet_contents(
             } else {
                 crate::app::RecapKind::Daily
             };
-            let header = row()
-                .w_full()
-                .h(44.0)
-                .px(12.0)
-                .gap(8.0)
-                .center_y()
-                .shrink_by(0.0)
-                .fill(c.layer_01)
-                .child(
-                    small_button("master-sheet-back", back_label, ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.pop_master_sheet();
-                            s.focus_active_master_composer_in_window(tx);
-                        })
-                        .build(k),
-                )
-                .child(icon(&ICON_SPARK, 13.0).color(c.text_accent))
-                .child(
-                    text(headline.clone())
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.ui_medium)
-                        .color(c.text_strong)
-                        .truncate(),
-                )
-                .child(icon_tooltip(
-                    small_button("", "✕", ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.pop_master_sheet();
-                            s.focus_active_master_composer_in_window(tx);
-                        })
-                        .build(k),
-                    "master-sheet-close",
-                    "Close sheet",
-                    Some("Esc"),
-                    Placement::Bottom,
-                ));
-            col()
-                .key("master-sheet-recap")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .transition(Transition::none())
-                .mount_whole()
-                .child(header)
-                .child(h_hairline(k).key("master-sheet-header-div"))
+            let lead = vec![icon(&ICON_SPARK, 13.0).color(c.text_accent)];
+            let header = sheet_header(back_label, lead, headline.clone(), Vec::new(), k);
+            sheet_frame("master-sheet-recap", header, k)
                 .child(
                     col()
                         .w_full()
@@ -5836,17 +5312,7 @@ fn render_top_sheet_contents(
                     repository: repository.clone(),
                     number: *number,
                     url: format!("https://github.com/{repository}/pull/{number}"),
-                    state: None,
-                    is_draft: false,
-                    title: None,
-                    head_branch: None,
-                    base_branch: None,
-                    checks_state: None,
-                    review_decision: None,
-                    mergeability: None,
-                    rebase_required: None,
-                    additions: None,
-                    deletions: None,
+                    ..Default::default()
                 }
             });
             let (pr_icon, pr_color, _) =
@@ -5870,61 +5336,25 @@ fn render_top_sheet_contents(
                 .unwrap_or_else(|| repository.clone());
             let open_env = cur_env.clone();
             let open_pr = resolved_pr.clone();
-            let header = row()
-                .w_full()
-                .h(44.0)
-                .px(12.0)
-                .gap(8.0)
-                .center_y()
-                .shrink_by(0.0)
-                .fill(c.layer_01)
-                .child(
-                    small_button("master-sheet-back", back_label, ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.pop_master_sheet();
-                            s.focus_active_master_composer_in_window(tx);
-                        })
-                        .build(k),
-                )
-                .child(icon(pr_icon, 13.5).color(pr_color).shrink_by(0.0))
-                .child(
-                    text(format!("#{number}"))
-                        .font(k.ty.small_medium.mono())
-                        .color(pr_color)
-                        .nowrap(),
-                )
-                .child(
-                    text(active_title)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.ui_medium)
-                        .color(c.text_strong)
-                        .truncate(),
-                )
-                .child(icon_tooltip(
-                    small_button("", "↗", ButtonVariant::Ghost)
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.open_full_pr_from_master(&open_env, open_pr.clone(), tx);
-                        })
-                        .build(k),
-                    "master-sheet-open",
-                    "Open full pull request",
-                    None,
-                    Placement::Bottom,
-                ))
-                .child(icon_tooltip(
-                    small_button("", "✕", ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.pop_master_sheet();
-                            s.focus_active_master_composer_in_window(tx);
-                        })
-                        .build(k),
-                    "master-sheet-close",
-                    "Close sheet",
-                    Some("Esc"),
-                    Placement::Bottom,
-                ));
+            let lead = vec![
+                icon(pr_icon, 13.5).color(pr_color).shrink_by(0.0),
+                text(format!("#{number}"))
+                    .font(k.ty.small_medium.mono())
+                    .color(pr_color)
+                    .nowrap(),
+            ];
+            let open_button = icon_tooltip(
+                small_button("", "↗", ButtonVariant::Ghost)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_full_pr_from_master(&open_env, open_pr.clone(), tx);
+                    })
+                    .build(k),
+                "master-sheet-open",
+                "Open full pull request",
+                None,
+                Placement::Bottom,
+            );
+            let header = sheet_header(back_label, lead, active_title, vec![open_button], k);
             let body = s
                 .active_pr_view
                 .as_ref()
@@ -5946,15 +5376,7 @@ fn render_top_sheet_contents(
                         k,
                     )
                 });
-            col()
-                .key(format!("master-sheet-pr/{env_id}/{pr_key}"))
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .transition(Transition::none())
-                .mount_whole()
-                .child(header)
-                .child(h_hairline(k).key("master-sheet-header-div"))
+            sheet_frame(format!("master-sheet-pr/{env_id}/{pr_key}"), header, k)
                 .child(col().w_full().grow(1.0).min_h(0.0).child(body))
         }
         MasterSheetKind::Thread {
@@ -5996,165 +5418,51 @@ fn render_top_sheet_contents(
             let has_prev = cur_idx.is_some_and(|i| i > 0);
             let has_next = cur_idx.is_some_and(|i| i + 1 < targets.len());
 
-            let t_env = env_id.clone();
-            let t_tid = thread_id.clone();
-            let d_env = env_id.clone();
-            let d_tid = thread_id.clone();
-            let a_env = env_id.clone();
-            let a_tid = thread_id.clone();
-            let a_title = title.clone();
-
-            let mut header = row()
-                .w_full()
-                .h(44.0)
-                .px(12.0)
-                .gap(6.0)
-                .center_y()
-                .shrink_by(0.0)
-                .fill(c.layer_01)
-                .child(
-                    small_button("master-sheet-back", back_label, ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.pop_master_sheet();
-                            s.focus_active_master_composer_in_window(tx);
-                        })
-                        .build(k),
-                )
-                .child(status_dot(dot_col))
-                .child(
-                    text(title.clone())
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.ui_medium)
-                        .color(c.text_strong)
-                        .truncate(),
-                );
-
-            if let Some(p) = proj {
-                header = header.child(chip_pill(p, c.text_muted, c.layer_02, k));
-            }
-            if is_remote {
-                header = header.child(chip_pill(
-                    env_label,
-                    c.text_accent,
-                    c.bg_accent.alpha(0.14),
-                    k,
-                ));
-            }
-            if depth >= 2 {
-                header = header.child(chip_pill(
-                    format!("Layer {depth}"),
-                    c.text_accent,
-                    c.bg_accent.alpha(0.14),
-                    k,
-                ));
-            }
+            let mut tools: Vec<El> = Vec::new();
+            let accent_pill = |label: String| {
+                chip_pill(label, c.text_accent, c.bg_accent.alpha(0.14), k)
+            };
+            tools.extend(proj.map(|p| chip_pill(p, c.text_muted, c.layer_02, k)));
+            tools.extend(is_remote.then(|| accent_pill(env_label)));
+            tools.extend((depth >= 2).then(|| accent_pill(format!("Layer {depth}"))));
 
             let diff_stats = (!is_remote)
                 .then(|| s.thread_diff_stats_in_env(env_id, thread_id))
                 .flatten();
             if !is_remote && (is_diff || diff_stats.is_some()) {
-                let mut diff_btn = row()
+                let (t_env, t_tid) = (env_id.clone(), thread_id.clone());
+                let words = |label: String, color: Color| {
+                    text(label).font(k.ty.small_medium).color(color).nowrap()
+                };
+                let label = if is_diff { "Return to thread chat" } else { "View thread diff" };
+                let mut diff_btn = sheet_tool(label, is_diff, k)
                     .key("master-sheet-diff-toggle")
-                    .role("button")
-                    .tab_stop(k)
-                    .label(if is_diff {
-                        "Return to thread chat"
-                    } else {
-                        "View thread diff"
-                    })
-                    .h(24.0)
                     .px(8.0)
                     .gap(4.0)
-                    .radius(6.0)
-                    .center_y()
-                    .shrink_by(0.0)
-                    .cursor(Cursor::Pointer)
-                    .fill(if is_diff {
-                        c.bg_accent.alpha(0.16)
-                    } else {
-                        c.layer_02
-                    })
-                    .border(
-                        1.0,
-                        if is_diff {
-                            c.bg_accent.alpha(0.45)
-                        } else {
-                            c.border_weak
-                        },
-                    )
-                    .hover_fill(if is_diff {
-                        c.bg_accent.alpha(0.22)
-                    } else {
-                        c.layer_03
-                    })
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         if is_diff {
                             s.master_peek_thread(t_env.clone(), t_tid.clone());
                         } else {
-                            s.master_peek_diff(d_env.clone(), d_tid.clone());
+                            s.master_peek_diff(t_env.clone(), t_tid.clone());
                         }
                         s.focus_active_master_composer_in_window(tx);
                     });
                 if is_diff {
-                    diff_btn = diff_btn.child(
-                        text("← Chat")
-                            .font(k.ty.small_medium)
-                            .color(c.text_accent)
-                            .nowrap(),
-                    );
+                    diff_btn = diff_btn.child(words("← Chat".to_owned(), c.text_accent));
                 } else if let Some((adds, dels)) = diff_stats {
-                    if adds > 0 {
-                        diff_btn = diff_btn.child(
-                            text(format!("+{adds}"))
-                                .font(k.ty.small_medium)
-                                .color(c.success.fg)
-                                .nowrap(),
-                        );
-                    }
-                    if dels > 0 {
-                        diff_btn = diff_btn.child(
-                            text(format!("-{dels}"))
-                                .font(k.ty.small_medium)
-                                .color(c.danger.fg)
-                                .nowrap(),
-                        );
-                    }
+                    diff_btn = diff_btn
+                        .children((adds > 0).then(|| words(format!("+{adds}"), c.success.fg)))
+                        .children((dels > 0).then(|| words(format!("-{dels}"), c.danger.fg)));
                 }
-                header = header.child(diff_btn);
+                tools.push(diff_btn);
             }
 
             if !is_remote && !is_diff {
                 let details_shown = s.thread_card_shown();
-                header = header.child(icon_tooltip(
-                    row()
-                        .role("button")
-                        .tab_stop(k)
-                        .label("Toggle thread details")
-                        .size(26.0, 24.0)
+                tools.push(icon_tooltip(
+                    sheet_tool("Toggle thread details", details_shown, k)
+                        .w(26.0)
                         .center()
-                        .radius(6.0)
-                        .shrink_by(0.0)
-                        .cursor(Cursor::Pointer)
-                        .fill(if details_shown {
-                            c.bg_accent.alpha(0.16)
-                        } else {
-                            c.layer_02
-                        })
-                        .border(
-                            1.0,
-                            if details_shown {
-                                c.bg_accent.alpha(0.45)
-                            } else {
-                                c.border_weak
-                            },
-                        )
-                        .hover_fill(if details_shown {
-                            c.bg_accent.alpha(0.22)
-                        } else {
-                            c.layer_03
-                        })
                         .on_press(|s: &mut AppState| {
                             s.toggle_thread_workspace_card();
                         })
@@ -6171,39 +5479,27 @@ fn render_top_sheet_contents(
             }
 
             if show_steppers {
-                let prev_btn = Button::new("‹")
-                    .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Outline)
-                    .disabled(!has_prev)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| {
-                        if s.step_master_peek(-1).is_some() {
-                            s.focus_active_master_composer_in_window(tx);
-                        }
-                    });
-                let next_btn = Button::new("›")
-                    .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Outline)
-                    .disabled(!has_next)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| {
-                        if s.step_master_peek(1).is_some() {
-                            s.focus_active_master_composer_in_window(tx);
-                        }
-                    });
-                header = header
-                    .child(icon_tooltip(
-                        prev_btn.build(k),
-                        "master-sheet-prev",
-                        "Previous card",
-                        Some("K"),
-                        Placement::Bottom,
-                    ))
-                    .child(icon_tooltip(
-                        next_btn.build(k),
-                        "master-sheet-next",
-                        "Next card",
-                        Some("J"),
+                for (label, key, tip, shortcut, delta, enabled) in [
+                    ("‹", "master-sheet-prev", "Previous card", "K", -1, has_prev),
+                    ("›", "master-sheet-next", "Next card", "J", 1, has_next),
+                ] {
+                    let step = Button::new(label)
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!enabled)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            if s.step_master_peek(delta).is_some() {
+                                s.focus_active_master_composer_in_window(tx);
+                            }
+                        });
+                    tools.push(icon_tooltip(
+                        step.build(k),
+                        key,
+                        tip,
+                        Some(shortcut),
                         Placement::Bottom,
                     ));
+                }
             }
 
             let is_settled = thr.is_some_and(ThreadShell::is_settled);
@@ -6212,237 +5508,104 @@ fn render_top_sheet_contents(
             let is_unread = thr.is_some_and(|t| s.is_hub_thread_unread(env_id, t));
             let can_toggle_unread = thr.is_some_and(|t| s.can_toggle_hub_thread_unread(env_id, t));
             if can_toggle_unread {
-                let u_env = env_id.clone();
-                let u_tid = thread_id.clone();
-                let compact_unread = sheet_w < 680.0;
-                let unread_tip = if is_unread {
-                    "Mark thread read"
+                let (u_env, u_tid) = (env_id.clone(), thread_id.clone());
+                let (tip, words, glyph) = if is_unread {
+                    ("Mark thread read", "Mark read", &ICON_MAIL_OPEN)
                 } else {
-                    "Mark thread unread"
+                    ("Mark thread unread", "Mark unread", &ICON_MAIL)
                 };
-                let unread_icon = if is_unread {
-                    &ICON_MAIL_OPEN
-                } else {
-                    &ICON_MAIL
-                };
-                let mut unread_btn = row()
-                    .role("button")
-                    .tab_stop(k)
-                    .label(unread_tip)
-                    .h(24.0)
-                    .radius(6.0)
-                    .shrink_by(0.0)
-                    .cursor(Cursor::Pointer)
-                    .fill(if is_unread {
-                        c.bg_accent.alpha(0.16)
-                    } else {
-                        c.layer_02
-                    })
-                    .border(
-                        1.0,
-                        if is_unread {
-                            c.bg_accent.alpha(0.45)
-                        } else {
-                            c.border_weak
-                        },
-                    )
-                    .hover_fill(if is_unread {
-                        c.bg_accent.alpha(0.22)
-                    } else {
-                        c.layer_03
-                    })
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        let _ = s.toggle_hub_thread_unread(&u_env, &u_tid);
-                        s.focus_active_master_composer_in_window(tx);
-                    });
-                if compact_unread {
-                    unread_btn = unread_btn
+                let ink = if is_unread { c.text_accent } else { c.text_muted };
+                let button = if sheet_w < 680.0 {
+                    sheet_tool(tip, is_unread, k)
                         .w(26.0)
                         .center()
-                        .child(icon(unread_icon, 12.5).color(if is_unread {
-                            c.text_accent
-                        } else {
-                            c.text_muted
-                        }));
+                        .child(icon(glyph, 12.5).color(ink))
                 } else {
-                    unread_btn = unread_btn
-                        .px(8.0)
-                        .gap(5.0)
-                        .center_y()
-                        .child(icon(unread_icon, 11.5).color(if is_unread {
-                            c.text_accent
-                        } else {
-                            c.text_muted
-                        }))
-                        .child(
-                            text(if is_unread { "Mark read" } else { "Mark unread" })
-                                .font(k.ty.small_medium)
-                                .color(if is_unread {
-                                    c.text_accent
-                                } else {
-                                    c.text_base
-                                })
-                                .nowrap(),
-                        );
-                }
-                header = header.child(icon_tooltip(
-                    unread_btn,
+                    let glyph = icon(glyph, 11.5).color(ink);
+                    sheet_tool_with_words(tip, glyph, words, is_unread, k)
+                };
+                tools.push(icon_tooltip(
+                    button.on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        let _ = s.toggle_hub_thread_unread(&u_env, &u_tid);
+                        s.focus_active_master_composer_in_window(tx);
+                    }),
                     "master-sheet-unread",
-                    unread_tip,
+                    tip,
                     Some("⇧⌘U"),
                     Placement::Bottom,
                 ));
             }
-            let sheet_snooze_open = s
-                .master_feed
-                .snooze_menu_target
-                .as_ref()
-                .is_some_and(|(se, st)| se == &cur_env && st == thread_id);
             if is_snoozed {
-                let w_env = env_id.clone();
-                let w_tid = thread_id.clone();
-                let wake_btn = row()
-                    .role("button")
-                    .tab_stop(k)
-                    .label("Wake thread")
-                    .h(24.0)
-                    .px(8.0)
-                    .gap(5.0)
-                    .radius(6.0)
-                    .center_y()
-                    .shrink_by(0.0)
-                    .cursor(Cursor::Pointer)
-                    .fill(c.layer_02)
-                    .border(1.0, c.border_weak)
-                    .hover_fill(c.layer_03)
-                    .on_press(move |s: &mut AppState| s.unsnooze_from_master(&w_env, &w_tid))
-                    .child(icon(&ICON_ALARM_OFF, 11.5).color(c.text_base))
-                    .child(
-                        text("Wake")
-                            .font(k.ty.small_medium)
-                            .color(c.text_base)
-                            .nowrap(),
-                    );
-                header = header.child(icon_tooltip(
-                    wake_btn,
+                let (w_env, w_tid) = (env_id.clone(), thread_id.clone());
+                let glyph = icon(&ICON_ALARM_OFF, 11.5).color(c.text_base);
+                tools.push(icon_tooltip(
+                    sheet_tool_with_words("Wake thread", glyph, "Wake", false, k)
+                        .on_press(move |s: &mut AppState| s.unsnooze_from_master(&w_env, &w_tid)),
                     "master-sheet-wake",
                     "Wake thread",
                     None,
                     Placement::Bottom,
                 ));
             } else if can_snooze {
-                let z_env = env_id.clone();
-                let z_tid = thread_id.clone();
-                let snooze_btn = row()
-                    .role("button")
-                    .tab_stop(k)
-                    .label("Snooze thread")
-                    .h(24.0)
-                    .px(8.0)
-                    .gap(5.0)
-                    .radius(6.0)
-                    .center_y()
-                    .shrink_by(0.0)
-                    .cursor(Cursor::Pointer)
-                    .fill(if sheet_snooze_open {
-                        c.bg_accent.alpha(0.16)
-                    } else {
-                        c.layer_02
-                    })
-                    .border(
-                        1.0,
-                        if sheet_snooze_open {
-                            c.bg_accent.alpha(0.45)
-                        } else {
-                            c.border_weak
-                        },
-                    )
-                    .hover_fill(if sheet_snooze_open {
-                        c.bg_accent.alpha(0.22)
-                    } else {
-                        c.layer_03
-                    })
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        crate::ui::native_menus::open_master_snooze_menu(
-                            s,
-                            z_env.clone(),
-                            z_tid.clone(),
-                            "master-sheet-snooze".to_owned(),
-                            true,
-                            true,
-                            tx,
-                        );
-                    })
-                    .child(icon(&ICON_ALARM_CLOCK, 11.5).color(if sheet_snooze_open {
-                        c.text_accent
-                    } else {
-                        c.text_muted
-                    }))
-                    .child(
-                        text("Snooze")
-                            .font(k.ty.small_medium)
-                            .color(if sheet_snooze_open {
-                                c.text_accent
-                            } else {
-                                c.text_base
-                            })
-                            .nowrap(),
-                    );
-                header = header.child(icon_tooltip(
-                    snooze_btn,
+                let (z_env, z_tid) = (env_id.clone(), thread_id.clone());
+                let is_open = s
+                    .master_feed
+                    .snooze_menu_target
+                    .as_ref()
+                    .is_some_and(|(se, st)| se == &cur_env && st == thread_id);
+                let ink = if is_open { c.text_accent } else { c.text_muted };
+                let glyph = icon(&ICON_ALARM_CLOCK, 11.5).color(ink);
+                tools.push(icon_tooltip(
+                    sheet_tool_with_words("Snooze thread", glyph, "Snooze", is_open, k)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            crate::ui::native_menus::open_master_snooze_menu(
+                                s,
+                                z_env.clone(),
+                                z_tid.clone(),
+                                "master-sheet-snooze".to_owned(),
+                                true,
+                                true,
+                                tx,
+                            );
+                        }),
                     "master-sheet-snooze",
                     "Snooze thread",
                     Some("S"),
                     Placement::Bottom,
                 ));
             }
-            let settle_label = if depth == 1 && has_next {
-                "✓ Settle & Next"
-            } else {
-                "✓ Settle"
-            };
-            let settle_tip = if depth == 1 && has_next {
-                "Settle and open next card"
-            } else {
-                "Settle thread"
-            };
             if !is_settled {
-                let settle_btn = small_button("", settle_label, ButtonVariant::Outline)
+                let (label, tip) = if depth == 1 && has_next {
+                    ("✓ Settle & Next", "Settle and open next card")
+                } else {
+                    ("✓ Settle", "Settle thread")
+                };
+                let settle_btn = small_button("", label, ButtonVariant::Outline)
                     .on_press(|s: &mut AppState, tx: &mut Tx| {
                         s.settle_and_advance_master_sheet();
                         s.focus_active_master_composer_in_window(tx);
                     });
-                header = header.child(icon_tooltip(
+                tools.push(icon_tooltip(
                     settle_btn.build(k),
                     "master-sheet-settle-next",
-                    settle_tip,
+                    tip,
                     Some("E"),
                     Placement::Bottom,
                 ));
             }
 
-            header = header
-                .child(
-                    small_button("master-sheet-ask", "Ask Hub", ButtonVariant::Outline)
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
-                            s.close_all_master_sheets();
-                            s.focus_active_master_composer_in_window(tx);
-                        })
-                        .build(k),
-                )
-                .child(icon_tooltip(
-                    small_button("", "✕", ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.pop_master_sheet();
-                            s.focus_active_master_composer_in_window(tx);
-                        })
-                        .build(k),
-                    "master-sheet-close",
-                    "Close sheet",
-                    Some("Esc"),
-                    Placement::Bottom,
-                ));
+            let (a_env, a_tid, a_title) = (env_id.clone(), thread_id.clone(), title.clone());
+            tools.push(
+                small_button("master-sheet-ask", "Ask Hub", ButtonVariant::Outline)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
+                        s.close_all_master_sheets();
+                        s.focus_active_master_composer_in_window(tx);
+                    })
+                    .build(k),
+            );
+            let header =
+                sheet_header(back_label, vec![status_dot(dot_col)], title.clone(), tools, k).gap(6.0);
 
             let focused_env = norm_env_id(&s.environment.environment_id);
             let use_native_thread = focused_env == cur_env
@@ -6469,16 +5632,8 @@ fn render_top_sheet_contents(
                     .transition(Transition::none())
                     .mount_whole()
                     .child(native_body);
-                return col()
-                    .key(format!("master-sheet/{env_id}/{thread_id}"))
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .transition(Transition::none())
-                    .mount_whole()
-                    .child(header)
-                    .child(h_hairline(k).key("master-sheet-header-div"))
-                    .child(mode_body);
+                let key = format!("master-sheet/{env_id}/{thread_id}");
+                return sheet_frame(key, header, k).child(mode_body);
             }
 
             // Remote-server (or HUD popout) threads still use native r3 timeline Markdown/tool
@@ -6703,15 +5858,7 @@ fn render_top_sheet_contents(
                 .mount_whole()
                 .child(content);
 
-            col()
-                .key(format!("master-sheet/{env_id}/{thread_id}"))
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .transition(Transition::none())
-                .mount_whole()
-                .child(header)
-                .child(h_hairline(k).key("master-sheet-header-div"))
+            sheet_frame(format!("master-sheet/{env_id}/{thread_id}"), header, k)
                 .child(mode_content)
                 .child(h_hairline(k).key("master-sheet-composer-div"))
                 .child(composer_row)
@@ -6839,159 +5986,76 @@ fn hub_from_bar(
         .flex_wrap()
         .shrink_by(0.0);
 
-    controls = controls.child(
+    let control = |key: &'static str, label: String| {
         row()
-            .key("hub-read-compact")
+            .key(key)
             .role("button")
             .tab_stop(k)
-            .label(if compact_read {
-                "1-line read rows enabled"
-            } else {
-                "1-line read rows disabled"
-            })
+            .label(label)
             .h(20.0)
             .px(7.0)
             .radius(5.0)
             .center()
             .shrink_by(0.0)
             .cursor(Cursor::Pointer)
-            .fill(if compact_read {
-                c.bg_accent.alpha(0.14)
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                1.0,
-                if compact_read {
-                    c.bg_accent.alpha(0.32)
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
-            .hover_fill(if compact_read {
-                c.bg_accent.alpha(0.22)
-            } else {
-                c.layer_02
-            })
-            .on_press(|s: &mut AppState| s.toggle_hub_compact_read_rows())
-            .child(
-                text(if narrow {
-                    "1-line"
-                } else if compact_read {
-                    "1-line read: On"
-                } else {
-                    "1-line read: Off"
-                })
-                .font(k.ty.small_medium)
-                .color(if compact_read {
-                    c.text_accent
-                } else {
-                    c.text_muted
-                })
-                .nowrap(),
-            ),
+    };
+    let toggle = |key: &'static str, label: String, words: String, is_on: bool| {
+        let (fill, edge, hover, fg) = if is_on {
+            let accent = c.bg_accent;
+            (accent.alpha(0.14), accent.alpha(0.32), accent.alpha(0.22), c.text_accent)
+        } else {
+            (Color::TRANSPARENT, Color::TRANSPARENT, c.layer_02, c.text_muted)
+        };
+        control(key, label)
+            .fill(fill)
+            .border(1.0, edge)
+            .hover_fill(hover)
+            .child(text(words).font(k.ty.small_medium).color(fg).nowrap())
+    };
+
+    let compact_state = if compact_read { "enabled" } else { "disabled" };
+    let compact_words = match (narrow, compact_read) {
+        (true, _) => "1-line",
+        (false, true) => "1-line read: On",
+        (false, false) => "1-line read: Off",
+    };
+    controls = controls.child(
+        toggle(
+            "hub-read-compact",
+            format!("1-line read rows {compact_state}"),
+            compact_words.to_owned(),
+            compact_read,
+        )
+        .on_press(|s: &mut AppState| s.toggle_hub_compact_read_rows()),
     );
 
     if clearable_read_count > 0 || hide_read {
-        let hide_lbl = if hide_read {
-            if narrow {
-                format!("Show ({clearable_read_count})")
-            } else {
-                format!("Show read ({clearable_read_count})")
-            }
-        } else if narrow {
-            format!("Hide ({clearable_read_count})")
-        } else {
-            format!("Hide read ({clearable_read_count})")
-        };
+        let verb = if hide_read { "Show" } else { "Hide" };
+        let noun = if narrow { "" } else { " read" };
+        let words = format!("{verb}{noun} ({clearable_read_count})");
         controls = controls.child(
-            row()
-                .key("hub-read-hide")
-                .role("button")
-                .tab_stop(k)
-                .label(hide_lbl.clone())
-                .h(20.0)
-                .px(7.0)
-                .radius(5.0)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(if hide_read {
-                    c.bg_accent.alpha(0.14)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .border(
-                    1.0,
-                    if hide_read {
-                        c.bg_accent.alpha(0.32)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .hover_fill(if hide_read {
-                    c.bg_accent.alpha(0.22)
-                } else {
-                    c.layer_02
-                })
-                .on_press(|s: &mut AppState| s.master_feed.toggle_hide_read_rows())
-                .child(
-                    text(hide_lbl)
-                        .font(k.ty.small_medium)
-                        .color(if hide_read {
-                            c.text_accent
-                        } else {
-                            c.text_muted
-                        })
-                        .nowrap(),
-                ),
+            toggle("hub-read-hide", words.clone(), words, hide_read)
+                .on_press(|s: &mut AppState| s.master_feed.toggle_hide_read_rows()),
         );
     }
 
     if clearable_read_count > 0 && !clearable_read_ids.is_empty() {
-        let clear_lbl = if narrow {
-            format!("Clear ({clearable_read_count})")
-        } else {
-            format!("Clear {clearable_read_count} read")
-        };
+        let label = format!("Clear {clearable_read_count} read");
+        let words =
+            if narrow { format!("Clear ({clearable_read_count})") } else { label.clone() };
         controls = controls.child(
-            row()
-                .key("hub-clear-read")
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Clear {clearable_read_count} read"))
-                .h(20.0)
-                .px(7.0)
-                .radius(5.0)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
+            control("hub-clear-read", label)
                 .hover_fill(c.layer_02)
                 .on_press(move |s: &mut AppState| {
                     s.clear_read_master_entries(&clearable_read_ids);
                 })
-                .child(
-                    text(clear_lbl)
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .nowrap(),
-                ),
+                .child(text(words).font(k.ty.small).color(c.text_muted).nowrap()),
         );
     }
 
     if show_undo_clear {
         controls = controls.child(
-            row()
-                .key("master-undo-clear-read")
-                .role("button")
-                .tab_stop(k)
-                .label("Undo clear read")
-                .h(20.0)
-                .px(7.0)
-                .radius(5.0)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
+            control("master-undo-clear-read", "Undo clear read".to_owned())
                 .fill(c.bg_accent.alpha(0.12))
                 .hover_fill(c.bg_accent.alpha(0.20))
                 .on_press(|s: &mut AppState| {
@@ -7188,52 +6252,9 @@ fn custom_event_sheet(
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let leave = |s: &mut AppState, tx: &mut Tx| {
-        s.pop_master_sheet();
-        s.focus_active_master_composer_in_window(tx);
-    };
-    let header = |title: String| {
-        row()
-            .w_full()
-            .h(44.0)
-            .px(12.0)
-            .gap(8.0)
-            .center_y()
-            .shrink_by(0.0)
-            .fill(c.layer_01)
-            .child(
-                small_button("master-sheet-back", back_label.clone(), ButtonVariant::Ghost)
-                    .on_press(leave)
-                    .build(k),
-            )
-            .child(
-                text(title)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .font(k.ty.ui_medium)
-                    .color(c.text_strong)
-                    .truncate(),
-            )
-            .child(icon_tooltip(
-                small_button("", "✕", ButtonVariant::Ghost).on_press(leave).build(k),
-                "master-sheet-close",
-                "Close sheet",
-                Some("Esc"),
-                Placement::Bottom,
-            ))
-    };
     let sheet = |title: String, body: El| {
-        col()
-            .key("hub-event-sheet")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .transition(Transition::none())
-            .mount_whole()
-            .child(header(title))
-            .child(h_hairline(k).key("master-sheet-header-div"))
-            .child(body)
+        let header = sheet_header(back_label.clone(), Vec::new(), title, Vec::new(), k);
+        sheet_frame("hub-event-sheet", header, k).child(body)
     };
     let Some(ev) = s.custom_hub_event(event_id).filter(|ev| ev.is_active()) else {
         return sheet(

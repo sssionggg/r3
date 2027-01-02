@@ -841,25 +841,9 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
         }))
         .child(modes);
 
-    let body = if file_count == 0 {
-        let (title, detail) = nothing_to_show(s);
-        centered_status(
-            None,
-            title,
-            detail,
-            matches!(s.diff_load, DiffLoad::Failed(_)).then(|| {
-                small_button("diff-retry", "Try again", ButtonVariant::Neutral)
-                    .on_press(|s: &mut AppState| s.refresh_active_diff())
-                    .build(k)
-            }),
-            k,
-        )
-        .key("diff-empty")
-        .grow(1.0)
-        .min_h(0.0)
-    } else if narrow_chips {
-        col()
-            .w_full()
+    // The changes themselves, under `top`, with the files that don't fit in a strip in a menu.
+    let with_lines = |top: El, is_menu_open: bool, shown: usize| {
+        top.w_full()
             .grow(1.0)
             .min_h(0.0)
             .children(s.is_diff_cut_short().then(|| {
@@ -879,12 +863,31 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
                     .min_h(0.0)
                     .child(diff_lines(s, k))
                     .children(
-                        collapsed_files_menu_open
-                            .then(|| files_menu(s, 0, std::rc::Rc::clone(&file_stats), k))
+                        is_menu_open
+                            .then(|| files_menu(s, shown, std::rc::Rc::clone(&file_stats), k))
                             .into_iter()
                             .flatten(),
                     ),
             )
+    };
+    let body = if file_count == 0 {
+        let (title, detail) = nothing_to_show(s);
+        centered_status(
+            None,
+            title,
+            detail,
+            matches!(s.diff_load, DiffLoad::Failed(_)).then(|| {
+                small_button("diff-retry", "Try again", ButtonVariant::Neutral)
+                    .on_press(|s: &mut AppState| s.refresh_active_diff())
+                    .build(k)
+            }),
+            k,
+        )
+        .key("diff-empty")
+        .grow(1.0)
+        .min_h(0.0)
+    } else if narrow_chips {
+        with_lines(col(), collapsed_files_menu_open, 0)
     } else {
         // Single-line draggable changed-file chips so users can drag modified files straight to
         // Finder / editors without burning vertical height on multi-row chip stacks.
@@ -982,35 +985,7 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
                     ),
             );
         }
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(file_strip)
-            .child(h_hairline(k))
-            .children(s.is_diff_cut_short().then(|| {
-                text("These changes are too long to show in full, so the end is missing.")
-                    .key("diff-cut-short")
-                    .w_full()
-                    .px(12.0)
-                    .py(7.0)
-                    .font(meta_font(k))
-                    .color(c.text_muted)
-                    .wrap()
-            }))
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(diff_lines(s, k))
-                    .children(
-                        menu_open
-                            .then(|| files_menu(s, shown, std::rc::Rc::clone(&file_stats), k))
-                            .into_iter()
-                            .flatten(),
-                    ),
-            )
+        with_lines(col().child(file_strip).child(h_hairline(k)), menu_open, shown)
     };
 
     col()

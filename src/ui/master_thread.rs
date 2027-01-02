@@ -15,24 +15,24 @@ use rune_kit::{
 };
 
 use crate::app::{
-    AppState, ComposerMenuItem, ComposerTrigger, ComposerTriggerKind, HubRecipient,
-    MASTER_ATTACHMENT_TARGET,
+    AppState, ComposerMenuItem, ComposerTrigger, HubRecipient, MASTER_ATTACHMENT_TARGET,
     MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W,
     MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_MENTION_LIST_KEY, MASTER_SCROLL_KEY,
     MasterComposerMode, MasterMentionCandidate,
 };
 use crate::protocol::single_line_title;
 use crate::ui::composer::{
-    Rim, RoundAction, flush_textarea_kit, model_button, plan_button, render_attachment_chip,
-    render_run_stop, round_action_icon_btn, side_chat_model_picker_popover, typing_card,
+    CommandMenu, Rim, RoundAction, drop_hint, flush_textarea_kit, model_button, plan_button,
+    render_attachment_chip, render_run_stop, round_action_icon_btn, side_chat_model_picker_popover,
+    typing_card,
 };
 use crate::ui::theme::{
-    Button, CONTROL_H_TOOLBAR, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
-    ICON_COMPOSE, ICON_FILE, ICON_FOLDER_GIT, ICON_MAXIMIZE, ICON_MIC, ICON_MINIMIZE,
-    ICON_PAPERCLIP, ICON_PLUS, ICON_PR, ICON_SEND, ICON_SLASH, ICON_SPARK, ICON_STOP, SCROLL_FADE,
-    TabStop as _, centered_status, close_icon_btn, elevate_floating, elevate_overlay, h_hairline,
-    h_rule, icon_tile, icon_tooltip, is_dark, loading_spinner, neutral_selection_fill, pressable,
-    scroll_pane, selection_fill, status_dot, voice_listening_pill,
+    Button, CONTROL_H_TOOLBAR, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_COMPOSE,
+    ICON_FOLDER_GIT, ICON_MAXIMIZE, ICON_MIC, ICON_MINIMIZE, ICON_PAPERCLIP, ICON_PLUS, ICON_SEND,
+    ICON_SPARK, ICON_STOP, SCROLL_FADE, TabStop as _, centered_status, close_icon_btn,
+    elevate_floating, elevate_overlay, h_hairline, h_rule, icon_tile, icon_tooltip, is_dark,
+    loading_spinner, neutral_selection_fill, pressable, scroll_pane, status_dot,
+    voice_listening_pill,
 };
 use crate::ui::timeline;
 
@@ -202,148 +202,24 @@ fn master_command_menu_popover(
     items: &[ComposerMenuItem],
     k: &Kit,
 ) -> El {
-    let c = &k.c;
-    let (heading, trigger_icon) = match trigger.kind {
-        ComposerTriggerKind::SlashCommand => ("Commands", &ICON_SLASH),
-        ComposerTriggerKind::Skill => ("Skills", &ICON_SPARK),
-        ComposerTriggerKind::PullRequest => ("Pull requests", &ICON_PR),
-        ComposerTriggerKind::Path => ("Workspace files", &ICON_FILE),
-    };
-    let active_idx = if items.is_empty() {
-        0
-    } else {
-        s.master.menu_index.min(items.len() - 1)
-    };
-
-    let header = row()
-        .w_full()
-        .px(10.0)
-        .py(6.0)
-        .gap(6.0)
-        .center_y()
-        .child(icon(trigger_icon, 12.0).color(c.text_faint))
-        .child(text(heading).font(k.ty.small_medium).color(c.text_muted))
-        .child(el().grow(1.0))
-        .child(
-            text("↑↓ · ↵ · Esc")
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
-
-    let mut list = col()
-        .key(MASTER_COMMAND_LIST_KEY)
-        .w_full()
-        .max_h(200.0)
-        .min_h(0.0)
-        .shrink()
-        .px(6.0)
-        .py(5.0)
-        .gap(2.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .scroll_edge_fade(SCROLL_FADE);
-
-    if items.is_empty() {
-        let empty_text = if matches!(
-            trigger.kind,
-            ComposerTriggerKind::Skill | ComposerTriggerKind::SlashCommand
-        ) && s.is_active_workspace_skills_scanning()
-        {
-            "Searching workspace skills…".to_owned()
-        } else if trigger.kind == ComposerTriggerKind::Skill && trigger.query.trim().is_empty() {
-            "No skills found. Try / to browse commands.".to_owned()
-        } else {
-            format!("No matching {heading}")
-        };
-        list = list.child(
-            row().w_full().px(8.0).py(10.0).child(
-                text(empty_text)
-                    .font(k.ty.small)
-                    .color(c.text_faint),
-            ),
-        );
-    } else {
-        for (idx, item) in items.iter().enumerate() {
-            let is_active = idx == active_idx;
-            let show_leading_icon = trigger.kind != ComposerTriggerKind::SlashCommand;
-            let mut row_el = row()
-                .key(format!("master-cmd/{}", item.id))
-                .role("button")
-                .label(format!("{} — {}", item.label, item.description))
-                .w_full()
-                .min_h(28.0)
-                .px(8.0)
-                .gap(7.0)
-                .radius(6.0)
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .a11y_selected(is_active)
-                .hover_fill(c.layer_02)
-                .fill(if is_active {
-                    selection_fill(k)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.master_menu_accept(idx, tx);
-                });
-
-            if show_leading_icon {
-                row_el = row_el.child(icon(trigger_icon, 12.0).color(if is_active {
-                    c.text_base
-                } else {
-                    c.text_faint
-                }));
-            }
-
-            row_el = row_el
-                .child(
-                    text(item.label.clone())
-                        .font(k.ty.small_medium)
-                        .color(if is_active {
-                            c.text_strong
-                        } else {
-                            c.text_base
-                        })
-                        .nowrap(),
-                )
-                .child(
-                    text(item.description.clone())
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .truncate(),
-                );
-
-            if let Some(badge) = item.badge.as_deref() {
-                row_el = row_el.child(
-                    row()
-                        .px(5.0)
-                        .py(1.5)
-                        .radius(4.0)
-                        .shrink_by(0.0)
-                        .fill(c.layer_03)
-                        .child(text(badge).font(k.ty.small).color(c.text_muted)),
-                );
-            }
-            list = list.child(row_el);
-        }
+    let menu = CommandMenu {
+        key: "master-command-menu",
+        list_key: MASTER_COMMAND_LIST_KEY,
+        row_key: "master-cmd",
+        trigger,
+        items,
+        active: s.master.menu_index,
+        is_loading_files: false,
+        is_scanning_skills: s.is_active_workspace_skills_scanning(),
+        favors_file_names: false,
+        is_small: true,
+        accept: |s, idx, tx| {
+            s.master_menu_accept(idx, tx);
+        },
     }
-
-    let menu = col()
-        .key("master-command-menu")
-        .w_full()
-        .radius(k.radius.md)
-        .fill(c.surface_float)
-        .border(1.0, c.border_base)
-        .clip_rounded(k.radius.md)
-        .on_press(|_: &mut AppState| {})
-        .child(header)
-        .child(h_rule(k))
-        .child(list);
+    .view(k)
+    .fill(k.c.surface_float)
+    .on_press(|_: &mut AppState| {});
 
     elevate_floating(menu, k).on_any_press(
         |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
@@ -477,6 +353,22 @@ fn mention_popover(s: &AppState, compact: bool, max_list_h: f32, k: &Kit) -> Opt
         for (idx, item) in candidates.into_iter().enumerate() {
             let active = idx == selected;
             let pill_fill = if active { c.layer_03 } else { c.layer_02 };
+            let candidate_row = |key: String, label: String| {
+                row()
+                    .key(key)
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .h(28.0)
+                    .px(7.0)
+                    .gap(7.0)
+                    .radius(6.0)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .a11y_selected(active)
+                    .fill(if active { neutral_selection_fill(k) } else { Color::TRANSPARENT })
+                    .hover_fill(c.layer_02)
+            };
             match item {
                 MasterMentionCandidate::Project {
                     ref env_id,
@@ -489,24 +381,10 @@ fn mention_popover(s: &AppState, compact: bool, max_list_h: f32, k: &Kit) -> Opt
                         list = list.child(section_div("projects", "Projects", true));
                     }
                     let pick_item = item.clone();
-                    let row_el = row()
-                        .key(format!("master-mention-project/{env_id}/{project_id}"))
-                        .role("button")
-                        .label(format!("Tag project {title}"))
-                        .w_full()
-                        .h(28.0)
-                        .px(7.0)
-                        .gap(7.0)
-                        .radius(6.0)
-                        .center_y()
-                        .cursor(Cursor::Pointer)
-                        .a11y_selected(active)
-                        .fill(if active {
-                            neutral_selection_fill(k)
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .hover_fill(c.layer_02)
+                    let row_el = candidate_row(
+                        format!("master-mention-project/{env_id}/{project_id}"),
+                        format!("Tag project {title}"),
+                    )
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             s.pick_master_mention_item(&pick_item, tx);
                         })
@@ -598,24 +476,10 @@ fn mention_popover(s: &AppState, compact: bool, max_list_h: f32, k: &Kit) -> Opt
                     } else {
                         None
                     };
-                    let row_el = row()
-                        .key(format!("master-mention/{tid}"))
-                        .role("button")
-                        .label(format!("Reference thread {title}"))
-                        .w_full()
-                        .h(28.0)
-                        .px(7.0)
-                        .gap(7.0)
-                        .radius(6.0)
-                        .center_y()
-                        .cursor(Cursor::Pointer)
-                        .a11y_selected(active)
-                        .fill(if active {
-                            neutral_selection_fill(k)
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .hover_fill(c.layer_02)
+                    let row_el = candidate_row(
+                        format!("master-mention/{tid}"),
+                        format!("Reference thread {title}"),
+                    )
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             s.pick_master_mention(&tid, tx);
                         })
@@ -754,6 +618,51 @@ fn switch_thread_popover(s: &AppState, k: &Kit) -> Option<El> {
     ))
 }
 
+/// Something to ask Hub. A press sends it, or only writes it in the input when there is more to add.
+pub(in crate::ui) fn starter_chip(
+    key: String,
+    label: &'static str,
+    prompt: &'static str,
+    auto_send: bool,
+    open_mentions: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    pressable(
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .radius(k.radius.md)
+            .center_y()
+            .border(1.0, c.border_weak)
+            .child(icon(&ICON_SPARK, 12.0).color(c.text_accent))
+            .child(
+                text(label)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small_medium)
+                    .color(c.text_base)
+                    .truncate(),
+            ),
+        false,
+        k,
+    )
+    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+        if auto_send {
+            s.submit_master_prompt(prompt, tx);
+        } else {
+            s.prefill_master_prompt(prompt, open_mentions, tx);
+        }
+        s.apply_pending_layout_effects(tx);
+    })
+}
+
 fn starter_prompts_list(k: &Kit) -> El {
     let c = &k.c;
     let mut box_col = col()
@@ -785,45 +694,11 @@ fn starter_prompts_list(k: &Kit) -> El {
                 ),
         );
 
-    for (idx, (label, prompt, auto_send, open_mentions)) in STARTER_PROMPTS.iter().enumerate() {
-        let prompt_str = (*prompt).to_owned();
-        let auto = *auto_send;
-        let mentions = *open_mentions;
-        let chip = pressable(
-            row()
-                .key(format!("master-starter/{idx}"))
-                .role("button")
-                .label(*label)
-                .w_full()
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .radius(k.radius.md)
-                .center_y()
-                .fill(c.layer_01)
-                .border(1.0, c.border_weak)
-                .child(icon(&ICON_SPARK, 12.0).color(c.text_accent))
-                .child(
-                    text(*label)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small_medium)
-                        .color(c.text_base)
-                        .truncate(),
-                ),
-            false,
-            k,
-        )
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            if auto {
-                s.submit_master_prompt(&prompt_str, tx);
-            } else {
-                s.prefill_master_prompt(&prompt_str, mentions, tx);
-            }
-            s.apply_pending_layout_effects(tx);
-        });
-        box_col = box_col.child(chip);
+    for (idx, (label, prompt, auto_send, open_mentions)) in STARTER_PROMPTS.into_iter().enumerate() {
+        let key = format!("master-starter/{idx}");
+        box_col = box_col.child(
+            starter_chip(key, label, prompt, auto_send, open_mentions, k).fill(c.layer_01),
+        );
     }
 
     box_col
@@ -1310,23 +1185,7 @@ pub(crate) fn master_composer_area(
         card = card
             .fill(c.layer_02)
             .border(1.5, c.bg_accent)
-            .child(
-                row()
-                    .key("master-drop-hint")
-                    .w_full()
-                    .px(8.0)
-                    .py(4.0)
-                    .gap(6.0)
-                    .radius(8.0)
-                    .fill(c.bg_accent.alpha(0.12))
-                    .center_y()
-                    .child(icon(&ICON_PAPERCLIP, 13.0).color(c.bg_accent))
-                    .child(
-                        text("Drop images or files to attach")
-                            .font(k.ty.small_medium)
-                            .color(c.bg_accent),
-                    ),
-            );
+            .child(drop_hint("master-drop-hint", k));
     }
     card = card
         .children(attached_chips_strip(s, can_operate, k))
@@ -1718,6 +1577,38 @@ pub(crate) fn attach_master_stage_popovers(
     stage
 }
 
+/// Resizes the chatbox by its grips. It grows with the pointer as far as `toward` says for its
+/// width and its height, and double-clicking gives it its own size back.
+fn resize_chatbox(toward: [f32; 2]) -> impl Fn(&mut AppState, &mut rune::Drag, &mut Tx) {
+    move |s, drag, tx| match drag.phase {
+        Phase::Down => {
+            if drag.clicks == 2 {
+                s.reset_master_chatbox_size();
+            } else {
+                s.master.resizing = true;
+                drag.data_xy = [s.master.chatbox_w.get(), s.master.chatbox_h.get()];
+            }
+        }
+        Phase::Move => {
+            if s.master.resizing {
+                let [w, h] = drag.data_xy;
+                s.resize_master_chatbox(w + toward[0] * drag.dx, h + toward[1] * drag.dy);
+                tx.instant();
+            }
+        }
+        Phase::Up => {
+            if s.master.resizing {
+                s.master.resizing = false;
+                if drag.cancelled() {
+                    s.resize_master_chatbox(drag.data_xy[0], drag.data_xy[1]);
+                } else {
+                    s.save_persisted();
+                }
+            }
+        }
+    }
+}
+
 /// Mounts the bottom-left Master floating launcher (when the thread sidebar is hidden) OR the
 /// open, corner-resizable website-style Master Chatbox in the window's overlay layer.
 #[allow(clippy::too_many_arguments)]
@@ -2013,32 +1904,7 @@ pub fn mount_master_chatbox(
         .cursor(Cursor::ResizeEw)
         .hover_fill(c.border_focus.alpha(0.35))
         .radius(3.0)
-        .on_drag(|s: &mut AppState, drag, tx: &mut Tx| match drag.phase {
-            Phase::Down => {
-                if drag.clicks == 2 {
-                    s.reset_master_chatbox_size();
-                } else {
-                    s.master.resizing = true;
-                    drag.data_xy = [s.master.chatbox_w.get(), s.master.chatbox_h.get()];
-                }
-            }
-            Phase::Move => {
-                if s.master.resizing {
-                    s.resize_master_chatbox(drag.data_xy[0] + drag.dx, drag.data_xy[1]);
-                    tx.instant();
-                }
-            }
-            Phase::Up => {
-                if s.master.resizing {
-                    s.master.resizing = false;
-                    if drag.cancelled() {
-                        s.resize_master_chatbox(drag.data_xy[0], drag.data_xy[1]);
-                    } else {
-                        s.save_persisted();
-                    }
-                }
-            }
-        });
+        .on_drag(resize_chatbox([1.0, 0.0]));
 
     let top_grip = el()
         .key("master-chatbox-resize-top")
@@ -2049,32 +1915,7 @@ pub fn mount_master_chatbox(
         .cursor(Cursor::ResizeNs)
         .hover_fill(c.border_focus.alpha(0.35))
         .radius(3.0)
-        .on_drag(|s: &mut AppState, drag, tx: &mut Tx| match drag.phase {
-            Phase::Down => {
-                if drag.clicks == 2 {
-                    s.reset_master_chatbox_size();
-                } else {
-                    s.master.resizing = true;
-                    drag.data_xy = [s.master.chatbox_w.get(), s.master.chatbox_h.get()];
-                }
-            }
-            Phase::Move => {
-                if s.master.resizing {
-                    s.resize_master_chatbox(drag.data_xy[0], drag.data_xy[1] - drag.dy);
-                    tx.instant();
-                }
-            }
-            Phase::Up => {
-                if s.master.resizing {
-                    s.master.resizing = false;
-                    if drag.cancelled() {
-                        s.resize_master_chatbox(drag.data_xy[0], drag.data_xy[1]);
-                    } else {
-                        s.save_persisted();
-                    }
-                }
-            }
-        });
+        .on_drag(resize_chatbox([0.0, -1.0]));
 
     let corner_grip = el()
         .key("master-chatbox-resize-corner")
@@ -2085,35 +1926,7 @@ pub fn mount_master_chatbox(
         .cursor(Cursor::ResizeNesw)
         .hover_fill(c.border_focus.alpha(0.45))
         .radius(6.0)
-        .on_drag(|s: &mut AppState, drag, tx: &mut Tx| match drag.phase {
-            Phase::Down => {
-                if drag.clicks == 2 {
-                    s.reset_master_chatbox_size();
-                } else {
-                    s.master.resizing = true;
-                    drag.data_xy = [s.master.chatbox_w.get(), s.master.chatbox_h.get()];
-                }
-            }
-            Phase::Move => {
-                if s.master.resizing {
-                    s.resize_master_chatbox(
-                        drag.data_xy[0] + drag.dx,
-                        drag.data_xy[1] - drag.dy,
-                    );
-                    tx.instant();
-                }
-            }
-            Phase::Up => {
-                if s.master.resizing {
-                    s.master.resizing = false;
-                    if drag.cancelled() {
-                        s.resize_master_chatbox(drag.data_xy[0], drag.data_xy[1]);
-                    } else {
-                        s.save_persisted();
-                    }
-                }
-            }
-        });
+        .on_drag(resize_chatbox([1.0, -1.0]));
 
     let shell = col()
         .key("master-chatbox-shell")

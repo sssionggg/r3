@@ -31,7 +31,7 @@ use super::{
     OpenPullRequestView, RightPanelSurface, ThreadHistoryState, ThreadRightPanelState,
     UsageWindow, WorkspaceTab,
 };
-use crate::client::{ClientCommand, MessageDraft, ServerBridge};
+use crate::client::{ClientCommand, ConnectRouteTarget, MessageDraft, ServerBridge};
 use crate::protocol::{
     AssistantCitation, AuthAccessSnapshot, CachedThreadPage, DefaultModels, EnvironmentDescriptor,
     GuestShareListEntry, HostPressure, IssueDetail, IssueEntry, OlderSettledSummary,
@@ -45,7 +45,7 @@ use crate::ssh::ActiveSshTunnelInfo;
 use crate::storage::{
     CatalogRoute, EnvironmentsViewMode, RouteAuth, RouteKind, SavedSshTarget,
 };
-use crate::t3_connect::HostCloudLinkState;
+use crate::t3_connect::{DpopKeyPair, HostCloudLinkState};
 use crate::tracked::{TrackedMap, TrackedSet, TrackedVec};
 
 /// Full live per-environment session state stored inside a pooled `OtherServer` when that
@@ -894,21 +894,7 @@ impl AppState {
         self.detach_terminal();
 
         // Clear global transient per-focus dialogs/caches that must never leak to another machine.
-        self.last_created_pairing = None;
-        self.confirming_revoke_others = false;
-        self.pending_delete = None;
-        self.pending_rollback = None;
-        self.thread_handoff_dialog = None;
-        self.adopting_handoff_threads.clear();
-        self.cancelling_handoff_threads.clear();
-        self.error_banner_stop_thread = None;
-        self.confirming_db_reclaim = false;
-        self.mermaid_source_blocks.clear();
-        self.reset_thread_find_server_state();
-        self.new_task_form_open = false;
-        self.pending_open_scheduled_task = None;
-        self.expanded_automation_messages.clear();
-        self.pr_reply_target = None;
+        self.drop_dialogs_of_environment();
         self.revoking_guest_shares.clear();
         self.pending_guest_share = None;
         self.thread_diffs.clear();
@@ -1160,12 +1146,7 @@ impl AppState {
         live.issue_linked_threads_loading = std::mem::take(&mut self.issue_linked_threads_loading);
         live.guest_share_urls = std::mem::take(&mut self.guest_share_urls);
         live.thread_changes = std::mem::take(&mut self.thread_changes);
-        self.master.resizing = false;
-        self.master_feed.hub_dock_resizing = false;
-        self.master_feed.hub_dock_drag_prev = None;
-        self.master.mention_open = false;
-        self.master.switch_menu_open = false;
-        self.master.input.focused = false;
+        self.let_go_of_master_panel();
         live.master = std::mem::take(&mut self.master);
         live.draft_server_key = draft_server_key;
         live.draft_uploaded_at = draft_uploaded_at;
@@ -1174,6 +1155,36 @@ impl AppState {
         // Mark its current way as already connected so `sync_other_servers` doesn't restart its bridge!
         server.mark_way_synced();
         Some(server)
+    }
+
+    /// Closes what the user was being asked about the focused environment, which must never be
+    /// carried over to another machine.
+    fn drop_dialogs_of_environment(&mut self) {
+        self.last_created_pairing = None;
+        self.confirming_revoke_others = false;
+        self.pending_delete = None;
+        self.pending_rollback = None;
+        self.thread_handoff_dialog = None;
+        self.adopting_handoff_threads.clear();
+        self.cancelling_handoff_threads.clear();
+        self.error_banner_stop_thread = None;
+        self.confirming_db_reclaim = false;
+        self.mermaid_source_blocks.clear();
+        self.reset_thread_find_server_state();
+        self.new_task_form_open = false;
+        self.pending_open_scheduled_task = None;
+        self.expanded_automation_messages.clear();
+        self.pr_reply_target = None;
+    }
+
+    /// Ends any dragging and typing in the master's panel, and closes its menus.
+    fn let_go_of_master_panel(&mut self) {
+        self.master.resizing = false;
+        self.master_feed.hub_dock_resizing = false;
+        self.master_feed.hub_dock_drag_prev = None;
+        self.master.mention_open = false;
+        self.master.switch_menu_open = false;
+        self.master.input.focused = false;
     }
 
     /// Unpacks a pooled `OtherServer` into `AppState`'s focused environment slots with zero
@@ -1197,21 +1208,7 @@ impl AppState {
         }
 
         // Always clear global transient Access/modal state on environment switch.
-        self.last_created_pairing = None;
-        self.confirming_revoke_others = false;
-        self.pending_delete = None;
-        self.pending_rollback = None;
-        self.thread_handoff_dialog = None;
-        self.adopting_handoff_threads.clear();
-        self.cancelling_handoff_threads.clear();
-        self.error_banner_stop_thread = None;
-        self.confirming_db_reclaim = false;
-        self.mermaid_source_blocks.clear();
-        self.reset_thread_find_server_state();
-        self.new_task_form_open = false;
-        self.pending_open_scheduled_task = None;
-        self.expanded_automation_messages.clear();
-        self.pr_reply_target = None;
+        self.drop_dialogs_of_environment();
 
         self.bridge = server.bridge.take();
         if let Some(bridge) = self.bridge.as_ref() {
@@ -1420,12 +1417,7 @@ impl AppState {
         self.guest_share_urls = live.guest_share_urls;
         self.thread_changes = live.thread_changes;
         self.master = live.master;
-        self.master.resizing = false;
-        self.master_feed.hub_dock_resizing = false;
-        self.master_feed.hub_dock_drag_prev = None;
-        self.master.mention_open = false;
-        self.master.switch_menu_open = false;
-        self.master.input.focused = false;
+        self.let_go_of_master_panel();
 
         // Rebind `DraftKeeper` to the newly focused environment, hydrating disk drafts once!
         self.restore_draft_keeper_binding(
@@ -1443,7 +1435,7 @@ impl AppState {
         self.diff_dirty = true;
         self.diff_dirty_counts.replace(None);
         self.usage_activity.take();
-        self.pr_project_index.replace(None);
+        self.pr_project_indexes.take();
         self.rebuild_diff_state();
         self.sync_right_panel_pane();
     }
@@ -1706,11 +1698,7 @@ impl AppState {
         if !self.environment.environment_id.is_empty() {
             let id = self.environment.environment_id.clone();
             seen.insert(id.clone());
-            let cat = self
-                .persisted
-                .environment_catalog
-                .iter()
-                .find(|e| e.environment_id == id);
+            let cat = self.persisted.catalog_entry(&id);
             let is_local = cat.map(|c| c.is_local).unwrap_or_else(|| {
                 matches!(&self.connection, ConnectionState::Connected { base_url, .. }
                     if super::connect::is_loopback_origin(base_url))
@@ -1755,11 +1743,7 @@ impl AppState {
             if !seen.insert(server.id.clone()) {
                 continue;
             }
-            let cat = self
-                .persisted
-                .environment_catalog
-                .iter()
-                .find(|e| e.environment_id == server.id);
+            let cat = self.persisted.catalog_entry(&server.id);
             let is_local = cat.is_some_and(|c| c.is_local);
             let mk = cat
                 .and_then(|c| c.machine_kind.clone())
@@ -1882,9 +1866,7 @@ impl AppState {
             && super::connect::is_loopback_origin(base_url);
         let existing_learned_id = self
             .persisted
-            .environment_catalog
-            .iter()
-            .find(|e| e.environment_id == env_id)
+            .catalog_entry(&env_id)
             .and_then(|cat| find_matching_route_id(cat, base_url, via_t3_connect));
 
         let route = if via_t3_connect {
@@ -1941,11 +1923,7 @@ impl AppState {
         );
         // Ensure a relay route is also present whenever this machine is linked to T3 Connect.
         if via_t3_connect
-            && let Some(cat) = self
-                .persisted
-                .environment_catalog
-                .iter_mut()
-                .find(|e| e.environment_id == env_id)
+            && let Some(cat) = self.persisted.catalog_entry_mut(&env_id)
             && !cat.routes.iter().any(|r| r.kind == RouteKind::Relay)
         {
             cat.routes.push(make_relay_route());
@@ -1973,12 +1951,7 @@ impl AppState {
                 .and_then(|o| o.live.active_route_id.clone())
         };
         let mut changed = false;
-        if let Some(cat) = self
-            .persisted
-            .environment_catalog
-            .iter_mut()
-            .find(|e| e.environment_id == env_id)
-        {
+        if let Some(cat) = self.persisted.catalog_entry_mut(env_id) {
             changed = merge_learned_routes(cat, active_route_id.as_deref(), endpoints);
         }
         if changed {
@@ -1987,53 +1960,50 @@ impl AppState {
         }
         // If we are currently on a lower-priority route (e.g. T3 Connect relay) and a higher-priority
         // direct route (e.g. LAN or Tailscale) exists, probe it silently in the background!
-        let dpop_key = if self.cloud_account().is_some() {
+        self.probe_better_routes(env_id, active_route_id.as_deref());
+    }
+
+    /// The key that proves to T3 Connect who is asking, made if the user is signed in.
+    fn route_dpop_key(&mut self) -> Option<Arc<DpopKeyPair>> {
+        if self.cloud_account().is_some() {
             self.ensure_dpop_keypair()
         } else {
             self.dpop_key.clone()
-        };
-        let probe_targets = self
-            .persisted
-            .environment_catalog
-            .iter()
-            .find(|e| e.environment_id == env_id)
-            .map(|cat| {
-                higher_priority_probe_targets(
-                    cat,
-                    active_route_id.as_deref(),
-                    self.cloud_account(),
-                    dpop_key.as_ref(),
-                    &self.persisted.cached_connect_sessions,
-                )
-            })
-            .unwrap_or_default();
-        if !probe_targets.is_empty() {
-            self.send_to_env(env_id, ClientCommand::ProbeBetterRoute { routes: probe_targets });
         }
     }
 
-    pub(super) fn push_catalog_routes_to_env(&mut self, env_id: &str) {
-        let Some(cat) = self
-            .persisted
-            .environment_catalog
-            .iter()
-            .find(|e| e.environment_id == env_id)
-            .cloned()
-        else {
+    /// Tries the routes that are better than the `active` one in the background.
+    fn probe_better_routes(&mut self, env_id: &str, active: Option<&str>) {
+        let dpop_key = self.route_dpop_key();
+        let Some(cat) = self.persisted.catalog_entry(env_id) else {
             return;
         };
-        let dpop_key = if self.cloud_account().is_some() {
-            self.ensure_dpop_keypair()
-        } else {
-            self.dpop_key.clone()
-        };
-        let routes = build_connect_route_targets(
-            &cat,
+        let routes = higher_priority_probe_targets(
+            cat,
+            active,
             self.cloud_account(),
             dpop_key.as_ref(),
             &self.persisted.cached_connect_sessions,
         );
         if !routes.is_empty() {
+            self.send_to_env(env_id, ClientCommand::ProbeBetterRoute { routes });
+        }
+    }
+
+    /// The ways to reach a saved environment, if there are any.
+    fn catalog_route_targets(&mut self, env_id: &str) -> Option<Vec<ConnectRouteTarget>> {
+        let dpop_key = self.route_dpop_key();
+        let routes = build_connect_route_targets(
+            self.persisted.catalog_entry(env_id)?,
+            self.cloud_account(),
+            dpop_key.as_ref(),
+            &self.persisted.cached_connect_sessions,
+        );
+        (!routes.is_empty()).then_some(routes)
+    }
+
+    pub(super) fn push_catalog_routes_to_env(&mut self, env_id: &str) {
+        if let Some(routes) = self.catalog_route_targets(env_id) {
             self.send_to_env(env_id, ClientCommand::UpdateSessionRoutes { routes });
         }
     }
@@ -2197,13 +2167,7 @@ impl AppState {
     /// Enables or disables an individual catalog environment (toggle switch in List / Map Details).
     /// Disabling goes through the unified unsaved-work guard.
     pub fn set_catalog_environment_enabled(&mut self, env_id: &str, enabled: bool) {
-        let Some(is_local) = self
-            .persisted
-            .environment_catalog
-            .iter()
-            .find(|e| e.environment_id == env_id)
-            .map(|e| e.is_local)
-        else {
+        let Some(is_local) = self.persisted.catalog_entry(env_id).map(|e| e.is_local) else {
             return;
         };
         if is_local {
@@ -2217,12 +2181,7 @@ impl AppState {
             );
             return;
         }
-        if let Some(cat) = self
-            .persisted
-            .environment_catalog
-            .iter_mut()
-            .find(|e| e.environment_id == env_id)
-        {
+        if let Some(cat) = self.persisted.catalog_entry_mut(env_id) {
             cat.enabled = true;
         }
         self.save_persisted();
@@ -2232,12 +2191,7 @@ impl AppState {
     }
 
     pub(super) fn disable_catalog_environment_now(&mut self, env_id: &str) {
-        if let Some(cat) = self
-            .persisted
-            .environment_catalog
-            .iter_mut()
-            .find(|e| e.environment_id == env_id)
-        {
+        if let Some(cat) = self.persisted.catalog_entry_mut(env_id) {
             cat.enabled = false;
         }
         self.save_persisted();
@@ -2260,36 +2214,13 @@ impl AppState {
 
     /// Connects a catalog environment as the focused connection via `ConnectMultiRoute`.
     pub fn connect_catalog_environment_focused(&mut self, env_id: &str) {
-        let Some(cat) = self
-            .persisted
-            .environment_catalog
-            .iter()
-            .find(|e| e.environment_id == env_id)
-            .cloned()
-        else {
+        let Some(routes) = self.catalog_route_targets(env_id) else {
             return;
         };
-        let dpop_key = if self.cloud_account().is_some() {
-            self.ensure_dpop_keypair()
-        } else {
-            self.dpop_key.clone()
-        };
-        let routes = build_connect_route_targets(
-            &cat,
-            self.cloud_account(),
-            dpop_key.as_ref(),
-            &self.persisted.cached_connect_sessions,
-        );
-        if routes.is_empty() {
-            return;
-        }
-        self.connection = ConnectionState::Connecting(format!("Connecting to {}…", cat.label));
+        let label = self.persisted.catalog_entry(env_id).map(|e| e.label.clone()).unwrap_or_default();
+        self.connection = ConnectionState::Connecting(format!("Connecting to {label}…"));
         if let Some(bridge) = self.bridge.as_ref() {
-            bridge.send(ClientCommand::ConnectMultiRoute {
-                label: cat.label,
-                routes,
-                background: false,
-            });
+            bridge.send(ClientCommand::ConnectMultiRoute { label, routes, background: false });
         }
     }
 
@@ -2299,12 +2230,7 @@ impl AppState {
     }
 
     pub fn toggle_catalog_environment_pinned(&mut self, env_id: &str) {
-        if let Some(cat) = self
-            .persisted
-            .environment_catalog
-            .iter_mut()
-            .find(|e| e.environment_id == env_id)
-        {
+        if let Some(cat) = self.persisted.catalog_entry_mut(env_id) {
             cat.pinned = !cat.pinned;
             self.save_persisted();
         }
@@ -2313,9 +2239,7 @@ impl AppState {
     pub fn move_catalog_route(&mut self, env_id: &str, route_id: &str, delta: isize) {
         let changed = self
             .persisted
-            .environment_catalog
-            .iter_mut()
-            .find(|e| e.environment_id == env_id)
+            .catalog_entry_mut(env_id)
             .is_some_and(|cat| move_route(cat, route_id, delta));
         if changed {
             self.save_persisted();
@@ -2328,37 +2252,14 @@ impl AppState {
                     .get(env_id)
                     .and_then(|o| o.live.active_route_id.clone())
             };
-            let dpop_key = if self.cloud_account().is_some() {
-                self.ensure_dpop_keypair()
-            } else {
-                self.dpop_key.clone()
-            };
-            if let Some(cat) = self
-                .persisted
-                .environment_catalog
-                .iter()
-                .find(|e| e.environment_id == env_id)
-            {
-                let probes = higher_priority_probe_targets(
-                    cat,
-                    active.as_deref(),
-                    self.cloud_account(),
-                    dpop_key.as_ref(),
-                    &self.persisted.cached_connect_sessions,
-                );
-                if !probes.is_empty() {
-                    self.send_to_env(env_id, ClientCommand::ProbeBetterRoute { routes: probes });
-                }
-            }
+            self.probe_better_routes(env_id, active.as_deref());
         }
     }
 
     pub fn remove_catalog_route(&mut self, env_id: &str, route_id: &str) {
         let removed = self
             .persisted
-            .environment_catalog
-            .iter_mut()
-            .find(|e| e.environment_id == env_id)
+            .catalog_entry_mut(env_id)
             .is_some_and(|cat| remove_route_and_dependents(cat, route_id));
         if !removed {
             return;
@@ -2541,12 +2442,7 @@ impl AppState {
             }
         }
         // 2. Catalog direct routes
-        if let Some(cat) = self
-            .persisted
-            .environment_catalog
-            .iter()
-            .find(|c| c.environment_id == target_env_id)
-        {
+        if let Some(cat) = self.persisted.catalog_entry(target_env_id) {
             for r in &cat.routes {
                 if let Some(u) = r.base_url.as_deref() {
                     push_unique(u, r.tailscale_network || r.kind == RouteKind::Tailnet);
@@ -2578,11 +2474,7 @@ impl AppState {
         {
             return other.label.clone();
         }
-        if let Some(cat) = self
-            .persisted
-            .environment_catalog
-            .iter()
-            .find(|c| c.environment_id == env_id)
+        if let Some(cat) = self.persisted.catalog_entry(env_id)
             && !cat.label.trim().is_empty()
         {
             return cat.label.clone();

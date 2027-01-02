@@ -464,23 +464,9 @@ pub(crate) fn done_env_prs(s: &AppState) -> Vec<EnvPr<'_>> {
         .collect()
 }
 
-#[allow(dead_code)]
-pub(crate) fn done_prs(s: &AppState) -> Vec<&PullRequestEntry> {
-    done_env_prs(s).into_iter().map(|i| i.pr).collect()
-}
-
 /// A search looks through finished pull requests too, so its matches always show.
 pub(crate) fn pr_done_shown(s: &AppState) -> bool {
     s.pr_done_open || !s.pr_search_query.text.trim().is_empty()
-}
-
-#[allow(dead_code)]
-pub(crate) fn project_filter_key(project_id: &str, fallback_repo: &str) -> String {
-    if !project_id.trim().is_empty() {
-        project_id.to_owned()
-    } else {
-        format!("repo:{fallback_repo}")
-    }
 }
 
 /// Projects to filter by across all participating live environments, each with how many rows of
@@ -853,7 +839,7 @@ pub(crate) fn shown_env_issues(s: &AppState) -> Vec<EnvIssue<'_>> {
     out
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn shown_issues(s: &AppState) -> Vec<&IssueEntry> {
     shown_env_issues(s).into_iter().map(|i| i.issue).collect()
 }
@@ -1692,36 +1678,39 @@ fn issue_row(s: &AppState, item: EnvIssue<'_>, k: &Kit) -> El {
             } else {
                 c.success.fg
             })))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(issue.title.clone())
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .font(k.ty.ui_medium)
-                                    .color(if open { c.text_strong } else { c.text_base })
-                                    .truncate(),
-                            )
-                            .child(
-                                text(rel.clone())
-                                    .font(k.ty.small)
-                                    .color(c.text_faint)
-                                    .shrink_by(0.0),
-                            ),
-                    )
-                    .child(sub),
-            )
+            .child(titled_lines(&issue.title, &rel, open, sub, k))
     })
+}
+
+/// The title and age of a pull request or an issue in the list, over a line about its state.
+pub(super) fn titled_lines(title: &str, age: &str, selected: bool, about: El, k: &Kit) -> El {
+    let c = &k.c;
+    let top = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(title.to_owned())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.ui_medium)
+                .color(if selected { c.text_strong } else { c.text_base })
+                .truncate(),
+        )
+        .child(
+            text(age.to_owned())
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .shrink_by(0.0),
+        );
+    col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(top)
+        .child(about)
 }
 
 fn issues_list(s: &AppState, w: f32, k: &Kit) -> El {

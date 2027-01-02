@@ -611,28 +611,6 @@ pub(super) fn render_markdown_code_block(
     })
 }
 
-fn percent_decode_path(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
-}
-
 /// Normalizes a Markdown image destination (`![alt](src)`) into a path suitable for the server's
 /// `assets.createUrl` (`_tag: "media-file"`), returning `None` for external/non-file schemes.
 pub(crate) fn normalize_markdown_image_path(src: &str) -> Option<String> {
@@ -653,14 +631,14 @@ pub(crate) fn normalize_markdown_image_path(src: &str) -> Option<String> {
         .strip_prefix("file://localhost/")
         .or_else(|| without_suffix.strip_prefix("FILE://localhost/"))
     {
-        let decoded = percent_decode_path(rest);
+        let decoded = crate::app::percent_decode_path(rest);
         return Some(format!("/{decoded}"));
     }
     if let Some(rest) = without_suffix
         .strip_prefix("file://")
         .or_else(|| without_suffix.strip_prefix("FILE://"))
     {
-        let decoded = percent_decode_path(rest);
+        let decoded = crate::app::percent_decode_path(rest);
         return (!decoded.is_empty()).then_some(decoded);
     }
     // Skip URLs with explicit schemes (`https://`, `http://`, `data:`, `mailto:`, etc.),
@@ -674,7 +652,7 @@ pub(crate) fn normalize_markdown_image_path(src: &str) -> Option<String> {
         }
     }
     let decoded = if without_suffix.contains('%') {
-        percent_decode_path(without_suffix)
+        crate::app::percent_decode_path(without_suffix)
     } else {
         without_suffix.to_owned()
     };

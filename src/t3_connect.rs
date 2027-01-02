@@ -275,14 +275,11 @@ impl DpopKeyPair {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct PersistedCloudAccount {
-    #[serde(default)]
     pub client_token: String,
-    #[serde(default)]
     pub session_id: String,
-    #[serde(default)]
     pub email: String,
-    #[serde(default)]
     pub account_id: String,
 }
 
@@ -377,15 +374,11 @@ pub struct RelayEnvironmentRecord {
 
 /// Host-reported T3 Connect link state from `GET /api/connect/link-state`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct HostCloudLinkState {
-    #[serde(default)]
     pub linked: bool,
-    #[serde(default)]
     pub link_revoked: Option<bool>,
-    #[serde(default)]
     pub tunnel_hostname: Option<String>,
-    #[serde(default)]
     pub linkable_here: bool,
 }
 

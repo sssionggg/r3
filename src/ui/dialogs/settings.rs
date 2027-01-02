@@ -124,6 +124,18 @@ pub(in crate::ui) fn settings_row(title: &str, desc: &str, control: El, k: &Kit)
         .child(control)
 }
 
+/// A row with a switch, which is called what the row is.
+fn settings_switch(
+    key: &'static str,
+    title: &'static str,
+    desc: &str,
+    on: bool,
+    toggle_it: fn(&mut AppState),
+    k: &Kit,
+) -> El {
+    settings_row(title, desc, toggle(key, title, on, toggle_it, k), k)
+}
+
 fn card_list_row(
     key: String,
     leading: El,
@@ -968,40 +980,28 @@ pub(super) fn mount_settings(
             let by_project = s.boring_sidebar_enabled;
             let startup = settings_card(
                 vec![
-                    settings_row(
+                    settings_switch(
+                        "toggle-auto-connect",
                         "Reconnect on launch",
                         "Open the last server you used.",
-                        toggle(
-                            "toggle-auto-connect",
-                            "Reconnect on launch",
-                            s.persisted.auto_connect_on_startup,
-                            AppState::toggle_auto_connect_on_startup,
-                            k,
-                        ),
+                        s.persisted.auto_connect_on_startup,
+                        AppState::toggle_auto_connect_on_startup,
                         k,
                     ),
-                    settings_row(
+                    settings_switch(
+                        "toggle-wake-recaps",
                         "Updates after waking",
                         "Offer a daily update after an overnight break. Include a weekly recap on the first morning back.",
-                        toggle(
-                            "toggle-wake-recaps",
-                            "Updates after waking",
-                            s.persisted.show_wake_recaps,
-                            AppState::toggle_wake_recaps,
-                            k,
-                        ),
+                        s.persisted.show_wake_recaps,
+                        AppState::toggle_wake_recaps,
                         k,
                     ),
-                    settings_row(
+                    settings_switch(
+                        "settings-dictation-on-device",
                         "On-device voice dictation only",
                         "Keep macOS dictation audio on this Mac instead of sending it to Apple servers.",
-                        toggle(
-                            "settings-dictation-on-device",
-                            "On-device voice dictation only",
-                            s.persisted.dictation_on_device_only,
-                            AppState::toggle_dictation_on_device_only,
-                            k,
-                        ),
+                        s.persisted.dictation_on_device_only,
+                        AppState::toggle_dictation_on_device_only,
                         k,
                     ),
                     settings_row(
@@ -1023,16 +1023,12 @@ pub(super) fn mount_settings(
                         ),
                         k,
                     ),
-                    settings_row(
+                    settings_switch(
+                        "settings-keep-running-in-tray",
                         "Close to menu bar",
                         "Closing the window hides r3 to the menu bar instead of quitting. Quit with ⌘Q or from the menu bar.",
-                        toggle(
-                            "settings-keep-running-in-tray",
-                            "Close to menu bar",
-                            s.persisted.keep_running_in_tray,
-                            AppState::toggle_keep_running_in_tray,
-                            k,
-                        ),
+                        s.persisted.keep_running_in_tray,
+                        AppState::toggle_keep_running_in_tray,
                         k,
                     ),
                 ],
@@ -1086,28 +1082,20 @@ pub(super) fn mount_settings(
 
             let conversations = settings_card(
                 vec![
-                    settings_row(
+                    settings_switch(
+                        "toggle-master-home-mode",
                         "Open Hub on launch",
                         "Start directly in Hub (⌘0) with your live stream and inline Needs You actions.",
-                        toggle(
-                            "toggle-master-home-mode",
-                            "Open Hub on launch",
-                            s.persisted.master_home_mode,
-                            AppState::toggle_master_home_mode,
-                            k,
-                        ),
+                        s.persisted.master_home_mode,
+                        AppState::toggle_master_home_mode,
                         k,
                     ),
-                    settings_row(
+                    settings_switch(
+                        "settings-fold-bg-updates",
                         "Fold background updates",
                         "Fold short subagent and pull request updates once a newer reply replaces them.",
-                        toggle(
-                            "settings-fold-bg-updates",
-                            "Fold background updates",
-                            s.persisted.fold_background_updates,
-                            AppState::toggle_fold_background_updates,
-                            k,
-                        ),
+                        s.persisted.fold_background_updates,
+                        AppState::toggle_fold_background_updates,
                         k,
                     ),
                     settings_row(

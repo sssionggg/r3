@@ -3,6 +3,7 @@
 pub mod annotate;
 pub mod automations_view;
 pub mod browser;
+mod comment_box;
 pub mod composer;
 pub mod custom;
 pub mod dialogs;
@@ -27,6 +28,7 @@ pub mod right_panel;
 pub mod sidebar;
 pub mod terminal;
 pub mod theme;
+mod thread_setup;
 pub mod timeline;
 pub(crate) mod toasts;
 pub mod usage_bar;

@@ -43,135 +43,34 @@ pub(super) fn build_highlighted_snippet_runs(raw_snippet: &str, query: &str) -> 
         return vec![(clean, false)];
     }
 
-    // Fast path for ASCII snippets (zero Vec<char> allocations).
-    if clean.is_ascii() && terms.iter().all(|t| t.is_ascii()) {
-        let bytes = clean.as_bytes();
-        let n = bytes.len();
-        let mut mask = vec![false; n];
-        let mut first_hit: Option<usize> = None;
-        for term in &terms {
-            let tb = term.as_bytes();
-            let tl = tb.len();
-            if tl == 0 || tl > n {
-                continue;
-            }
-            for i in 0..=(n - tl) {
-                if bytes[i..i + tl]
-                    .iter()
-                    .zip(tb)
-                    .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-                {
-                    if first_hit.is_none_or(|h| i < h) {
-                        first_hit = Some(i);
-                    }
-                    mask[i..i + tl].fill(true);
-                }
-            }
-        }
-        let (win_start, win_end, prefix_dots, suffix_dots) = if let Some(hit) = first_hit {
-            let start = hit.saturating_sub(18);
-            let end = (start + 66).min(n);
-            (start, end, start > 0, end < n)
-        } else {
-            let end = n.min(66);
-            (0, end, false, end < n)
-        };
-        let mut runs: Vec<(String, bool)> = Vec::new();
-        if prefix_dots {
-            runs.push(("…".to_owned(), false));
-        }
-        let mut idx = win_start;
-        while idx < win_end {
-            let hl = mask[idx];
-            let mut end = idx + 1;
-            while end < win_end && mask[end] == hl {
-                end += 1;
-            }
-            let seg = &clean[idx..end];
-            if let Some(last) = runs.last_mut()
-                && last.1 == hl
-            {
-                last.0.push_str(seg);
-            } else {
-                runs.push((seg.to_owned(), hl));
-            }
-            idx = end;
-        }
-        if suffix_dots {
-            if let Some(last) = runs.last_mut()
-                && !last.1
-            {
-                last.0.push('…');
-            } else {
-                runs.push(("…".to_owned(), false));
-            }
-        }
-        return runs;
-    }
-
-    let lower_chars: Vec<char> = clean.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let orig_chars: Vec<char> = clean.chars().collect();
-    let n = orig_chars.len();
-
-    let mut mask = vec![false; n];
-    let mut first_hit: Option<usize> = None;
+    let chars: Vec<char> = clean.chars().collect();
+    let lower: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let mut is_match = vec![false; chars.len()];
     for term in &terms {
-        let t_chars: Vec<char> = term.chars().collect();
-        let tl = t_chars.len();
-        if tl == 0 || tl > n {
-            continue;
-        }
-        for i in 0..=(n - tl) {
-            if lower_chars[i..i + tl] == t_chars[..] {
-                if first_hit.is_none() || first_hit.is_some_and(|h| i < h) {
-                    first_hit = Some(i);
-                }
-                for m in &mut mask[i..i + tl] {
-                    *m = true;
-                }
+        let term: Vec<char> = term.chars().collect();
+        for i in 0..chars.len() {
+            if lower[i..].starts_with(&term) {
+                is_match[i..i + term.len()].fill(true);
             }
         }
     }
 
-    // Center a ~62-char window around the first match so bold hits are never pushed off-screen.
-    let (win_start, win_end, prefix_dots, suffix_dots) = if let Some(hit) = first_hit {
-        let start = hit.saturating_sub(18);
-        let end = (start + 66).min(n);
-        (start, end, start > 0, end < n)
-    } else {
-        let end = n.min(66);
-        (0, end, false, end < n)
-    };
-
+    // Show what is around the first match, so that the row never cuts it off.
+    let start = is_match.iter().position(|m| *m).map_or(0, |hit| hit.saturating_sub(18));
+    let end = (start + 66).min(chars.len());
     let mut runs: Vec<(String, bool)> = Vec::new();
-    if prefix_dots {
-        runs.push(("…".to_owned(), false));
+    let mut push = |ch: char, is_match: bool| match runs.last_mut() {
+        Some((words, last)) if *last == is_match => words.push(ch),
+        _ => runs.push((ch.to_string(), is_match)),
+    };
+    if start > 0 {
+        push('…', false);
     }
-    let mut idx = win_start;
-    while idx < win_end {
-        let hl = mask[idx];
-        let mut end = idx + 1;
-        while end < win_end && mask[end] == hl {
-            end += 1;
-        }
-        let seg: String = orig_chars[idx..end].iter().collect();
-        if let Some(last) = runs.last_mut()
-            && last.1 == hl
-        {
-            last.0.push_str(&seg);
-        } else {
-            runs.push((seg, hl));
-        }
-        idx = end;
+    for i in start..end {
+        push(chars[i], is_match[i]);
     }
-    if suffix_dots {
-        if let Some(last) = runs.last_mut()
-            && !last.1
-        {
-            last.0.push('…');
-        } else {
-            runs.push(("…".to_owned(), false));
-        }
+    if end < chars.len() {
+        push('…', false);
     }
     runs
 }

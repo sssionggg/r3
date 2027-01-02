@@ -1385,7 +1385,6 @@ pub const SCENES: &[SceneEntry] = &[
                         name: Some("Octo Cat".to_owned()),
                     }),
                     state: "open".to_owned(),
-                    is_draft: false,
                     mergeability: "mergeable".to_owned(),
                     additions: 4120,
                     deletions: 12,

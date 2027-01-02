@@ -20,7 +20,7 @@ use crate::protocol::{
     TodoStep, UsageBucket, UsageCategoryCost, UsageSource, UsageSourceFingerprint, UsageSummary,
     UsageTokenTotals, UserInputOption, UserInputQuestion, VcsBranchChanges, VcsPrSummary, VcsRef,
     VcsStatus, VcsWorkingFile, VcsWorkingTree, WorkflowQuestion, WorkflowRun,
-    WorkflowRunsSnapshot, WorkflowSummary, epoch_secs_now, iso8601_utc_from_epoch_secs,
+    WorkflowRunsSnapshot, epoch_secs_now, iso8601_utc_from_epoch_secs,
 };
 
 pub struct DemoWorkspace {
@@ -301,15 +301,22 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         window_duration_mins: Some(duration_mins),
     };
 
+    let mk_limits = |windows: Vec<ServerProviderUsageWindow>| ServerProviderUsageLimits {
+        checked_at: iso8601_utc_from_epoch_secs(epoch_secs_now()),
+        windows,
+        ..Default::default()
+    };
+    let ready = || ServerProvider {
+        status: Some("ready".to_owned()),
+        enabled: Some(true),
+        installed: Some(true),
+        ..Default::default()
+    };
     let providers = vec![
         ServerProvider {
             instance_id: "claude-code".to_owned(),
             driver: "claudeAgent".to_owned(),
             display_name: Some("Claude Code".to_owned()),
-            status: Some("ready".to_owned()),
-            enabled: Some(true),
-            installed: Some(true),
-            auth: None,
             models: vec![
                 mk_model("claude-sonnet-4-6", "Claude Sonnet 4.6", "Sonnet 4.6", true, false, Some("new"), effort_caps.clone()),
                 mk_model("claude-opus-4-6", "Claude Opus 4.6", "Opus 4.6", false, false, None, effort_caps.clone()),
@@ -318,64 +325,34 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             ],
             slash_commands: demo_slash_commands(),
             skills: demo_skills(),
-            workspace_snapshots: Vec::new(),
-            workspace_rescanned_at: None,
-            catalog_digest: None,
-            usage_limits: Some(ServerProviderUsageLimits {
-                checked_at: iso8601_utc_from_epoch_secs(epoch_secs_now()),
-                windows: vec![
-                    mk_window("claude-5h", "session", "5-hour session", 38.0, 9_400, 300),
-                    mk_window("claude-weekly", "weekly", "Weekly limit", 54.0, 260_000, 10_080),
-                ],
-                zero_spend_cap: None,
-                unavailable: None,
-            }),
-            ..Default::default()
+            usage_limits: Some(mk_limits(vec![
+                mk_window("claude-5h", "session", "5-hour session", 38.0, 9_400, 300),
+                mk_window("claude-weekly", "weekly", "Weekly limit", 54.0, 260_000, 10_080),
+            ])),
+            ..ready()
         },
         ServerProvider {
             instance_id: "codex".to_owned(),
             driver: "codex".to_owned(),
             display_name: Some("Codex".to_owned()),
-            status: Some("ready".to_owned()),
-            enabled: Some(true),
-            installed: Some(true),
-            auth: None,
             models: vec![
                 mk_model("gpt-5.4", "GPT-5.4", "GPT-5.4", true, false, Some("new"), effort_caps),
                 mk_model("gpt-5.4-mini", "GPT-5.4 Mini", "GPT-5.4 Mini", false, false, None, None),
             ],
             slash_commands: demo_slash_commands(),
             skills: demo_skills(),
-            workspace_snapshots: Vec::new(),
-            workspace_rescanned_at: None,
-            catalog_digest: None,
-            usage_limits: Some(ServerProviderUsageLimits {
-                checked_at: iso8601_utc_from_epoch_secs(epoch_secs_now()),
-                windows: vec![
-                    mk_window("codex-5h", "session", "5-hour session", 22.0, 12_800, 300),
-                    mk_window("codex-weekly", "weekly", "Weekly limit", 31.0, 410_000, 10_080),
-                ],
-                zero_spend_cap: None,
-                unavailable: None,
-            }),
-            ..Default::default()
+            usage_limits: Some(mk_limits(vec![
+                mk_window("codex-5h", "session", "5-hour session", 22.0, 12_800, 300),
+                mk_window("codex-weekly", "weekly", "Weekly limit", 31.0, 410_000, 10_080),
+            ])),
+            ..ready()
         },
         ServerProvider {
             instance_id: "replay".to_owned(),
             driver: "acp".to_owned(),
             display_name: Some("Replay (dev)".to_owned()),
-            status: Some("ready".to_owned()),
-            enabled: Some(true),
-            installed: Some(true),
-            auth: None,
-            slash_commands: Vec::new(),
-            skills: Vec::new(),
-            workspace_snapshots: Vec::new(),
-            workspace_rescanned_at: None,
-            catalog_digest: None,
-            usage_limits: None,
             models: vec![mk_model("replay-default", "Replay Scripted", "Replay", true, false, None, None)],
-            ..Default::default()
+            ..ready()
         },
     ];
 
@@ -821,7 +798,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             deletions: 48,
         }),
         ahead_count: 2,
-        behind_count: 0,
         ahead_of_default_count: 4,
         pr: Some(VcsPrSummary {
             number: 418,
@@ -837,19 +813,16 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             name: "feat/desktop-rune".to_owned(),
             current: true,
             is_default: false,
-            is_remote: Some(false),
         },
         VcsRef {
             name: "main".to_owned(),
             current: false,
             is_default: true,
-            is_remote: Some(false),
         },
         VcsRef {
             name: "fix/ws-ack-window".to_owned(),
             current: false,
             is_default: false,
-            is_remote: Some(false),
         },
     ];
 
@@ -919,7 +892,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
 
     let auth_session = AuthSessionState {
         authenticated: true,
-        session_id: Some("sess-rune-local".to_owned()),
         session_method: Some("bearer-access-token".to_owned()),
         scopes: Some(vec![
             "orchestration:read".to_owned(),
@@ -944,7 +916,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             "access:read".to_owned(),
             "access:write".to_owned(),
         ]),
-        expires_at: Some("2027-01-18T00:00:00Z".to_owned()),
         unknown: false,
     };
 
@@ -953,7 +924,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             AuthClientSession {
                 session_id: "sess-rune-local".to_owned(),
                 subject: "desktop-rune".to_owned(),
-                method: "bearer-access-token".to_owned(),
                 client: AuthClientMetadata {
                     label: Some("T3 Code (Rune)".to_owned()),
                     ip_address: Some("127.0.0.1".to_owned()),
@@ -961,8 +931,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                     os: Some("macOS".to_owned()),
                     browser: None,
                 },
-                issued_at: "2026-12-18T03:00:00Z".to_owned(),
-                expires_at: "2027-01-18T03:00:00Z".to_owned(),
                 connected: true,
                 current: true,
                 proof_key_thumbprint: None,
@@ -970,7 +938,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             AuthClientSession {
                 session_id: "sess-iphone-17".to_owned(),
                 subject: "mobile-paired".to_owned(),
-                method: "dpop-access-token".to_owned(),
                 client: AuthClientMetadata {
                     label: Some("iPhone 17 Pro".to_owned()),
                     ip_address: Some("100.64.0.10".to_owned()),
@@ -978,8 +945,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                     os: Some("iOS 26".to_owned()),
                     browser: None,
                 },
-                issued_at: "2026-12-17T18:10:00Z".to_owned(),
-                expires_at: "2027-01-17T18:10:00Z".to_owned(),
                 connected: true,
                 current: false,
                 proof_key_thumbprint: None,
@@ -987,11 +952,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         ],
         pairing_links: vec![AuthPairingLink {
             id: "pair-pending-1".to_owned(),
-            subject: "connect-device".to_owned(),
             label: Some("iPad Pro via T3 Connect".to_owned()),
-            scopes: vec!["orchestration:read".to_owned(), "orchestration:operate".to_owned()],
-            created_at: "2026-12-18T03:30:00Z".to_owned(),
-            expires_at: "2026-12-18T04:00:00Z".to_owned(),
             connect_device_request: Some(AuthConnectDeviceRequest {
                 verification_code: "K7M4-X9P2".to_owned(),
                 client: Some(AuthClientMetadata {
@@ -1013,7 +974,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 os: Some("macOS".to_owned()),
                 browser: None,
             }),
-            approved_at: "2026-12-10T14:22:00Z".to_owned(),
         }],
     };
 
@@ -1057,7 +1017,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         head_branch: head_branch.to_owned(),
         base_branch: "main".to_owned(),
         state: state.to_owned(),
-        is_draft: false,
         mergeability: if state == "open" { "mergeable" } else { state }.to_owned(),
         rebase_required: (state == "open").then_some(false),
         viewer_review_requested,
@@ -1158,18 +1117,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
     let issue_details = issue_details(&issues);
 
     let workflows = WorkflowRunsSnapshot {
-        workflows: vec![
-            WorkflowSummary {
-                name: "pr-triage".to_owned(),
-                version: 3,
-                triggers: vec!["webhook pull_request".to_owned()],
-            },
-            WorkflowSummary {
-                name: "nightly-perf-audit".to_owned(),
-                version: 2,
-                triggers: vec!["daily at 03:00".to_owned()],
-            },
-        ],
+        workflows: vec![serde::de::IgnoredAny; 2],
         runs: vec![
             WorkflowRun {
                 run_id: "wf-run-901".to_owned(),
@@ -1177,8 +1125,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 title: "PR #418 security & contract audit".to_owned(),
                 status: "waiting".to_owned(),
                 detail: Some("Waiting on reviewer approval before posting summary".to_owned()),
-                started_at: "2026-12-18T03:20:00Z".to_owned(),
-                updated_at: "2026-12-18T03:28:00Z".to_owned(),
             },
             WorkflowRun {
                 run_id: "wf-run-899".to_owned(),
@@ -1186,8 +1132,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 title: "Nightly idle CPU & frame budget check".to_owned(),
                 status: "completed".to_owned(),
                 detail: Some("p50 frame CPU 0.04ms — within 16.67ms budget".to_owned()),
-                started_at: "2026-12-18T03:00:00Z".to_owned(),
-                updated_at: "2026-12-18T03:04:00Z".to_owned(),
             },
         ],
         questions: vec![WorkflowQuestion {
@@ -1197,7 +1141,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 "title": "Post automated security checklist to PR #418?",
                 "choices": ["Approve & Post", "Skip"]
             }),
-            asked_at: "2026-12-18T03:28:00Z".to_owned(),
         }],
     };
 
@@ -1210,10 +1153,8 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             schedule: json!({ "type": "fixed_time", "timeOfDay": "09:00" }),
             project_id: "proj-t3code".to_owned(),
             next_run_at: Some(iso8601_utc_from_epoch_secs(epoch_secs_now() + 52_000)),
-            last_run_at: Some("2026-12-18T09:00:00Z".to_owned()),
             last_run_status: Some("succeeded".to_owned()),
             run_count: 18,
-            blocked_by_policy: None,
             workspace_strategy: json!({ "type": "root" }),
             model_selection: Some(ModelSelection::new("codex", "gpt-5.4")),
             runtime_mode: "approval-required".to_owned(),
@@ -1224,14 +1165,10 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             id: "sched-2".to_owned(),
             title: "Hourly Relay Health Check".to_owned(),
             prompt: "Inspect relay latency and QUIC reconnect counts.".to_owned(),
-            enabled: false,
             schedule: json!({ "type": "interval", "everyMs": 3_600_000 }),
             project_id: "proj-connect".to_owned(),
-            next_run_at: None,
-            last_run_at: Some("2026-12-17T21:00:00Z".to_owned()),
             last_run_status: Some("succeeded".to_owned()),
             run_count: 42,
-            blocked_by_policy: None,
             workspace_strategy: json!({
                 "type": "worktree",
                 "baseRef": "main",
@@ -1257,10 +1194,8 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                      records: u64,
                      sessions: u64| UsageBucket {
         day: day.to_owned(),
-        hour_start: None,
         provider: provider.to_owned(),
         model: model.to_owned(),
-        source_path: None,
         totals: UsageTokenTotals {
             uncached_input_tokens: uncached,
             cached_input_tokens: cached,
@@ -1269,7 +1204,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             reasoning_tokens: reasoning,
         },
         cost_usd: cost,
-        t3_cost_usd: None,
         cache_savings_usd: savings,
         category_cost_usd: Some(UsageCategoryCost {
             input: cost * 0.28,
@@ -1282,7 +1216,6 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         } else {
             None
         },
-        ultrafast_cost_usd: None,
         speed_premium_usd: if provider == "codex" {
             Some(cost * 0.08)
         } else {
@@ -1290,9 +1223,9 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         },
         cost_source: Some("modelPriced".to_owned()),
         records,
-        unpriced_records: 0,
         unpriced_tokens: Some(0),
         sessions,
+        ..Default::default()
     };
 
     let mk_usage_source = |provider: &str, scanned_files: u64, distinct_sessions: u64| UsageSource {

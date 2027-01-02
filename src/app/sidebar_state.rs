@@ -759,7 +759,7 @@ impl AppState {
 
     /// Inbox threads: done, ready, or needing you.
     /// Uses context-stable inbox sort keys so settling a group member never reshuffles its group.
-    #[allow(dead_code)]
+    #[cfg(any(test, debug_assertions))]
     pub fn lab_active_threads(&self) -> Vec<&ThreadShell> {
         self.partition_lab_threads().active
     }
@@ -878,7 +878,7 @@ impl AppState {
     }
 
     /// Threads in the `Working` shelf.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn lab_working_threads(&self) -> Vec<&ThreadShell> {
         self.partition_lab_threads().working
     }
@@ -1819,6 +1819,34 @@ impl AppState {
         self.set_group_undo_notice_banner(format!("{label}. Press ⌘Z to undo."));
     }
 
+    /// Puts threads back in the groups they were in before the moves, or moves them again. Comes
+    /// back with the moves of the threads that are still there.
+    fn replay_group_moves(
+        &mut self,
+        moves: Vec<crate::app::SidebarGroupMove>,
+        undo: bool,
+    ) -> Vec<crate::app::SidebarGroupMove> {
+        let mut applied = Vec::new();
+        for mut mv in moves {
+            let Some(current) = self
+                .threads
+                .iter()
+                .find(|t| t.id == mv.thread_id && t.deleted_at.is_none())
+                .map(|t| t.group.as_deref().cloned())
+            else {
+                continue;
+            };
+            let target = if undo { &mv.before } else { &mv.after };
+            if let Some(dest) = target {
+                self.expand_group_sections(&dest.id);
+            }
+            self.apply_thread_group_no_history(&mv.thread_id, target.clone());
+            *(if undo { &mut mv.after } else { &mut mv.before }) = current;
+            applied.push(mv);
+        }
+        applied
+    }
+
     /// Puts threads back as they were before `moves`, or after them again. Returns the ones that
     /// were not that way already.
     fn replay_park_moves(
@@ -2085,26 +2113,7 @@ impl AppState {
     }
 
     fn apply_sidebar_undo_entry(&mut self, entry: crate::app::SidebarGroupUndoEntry) -> bool {
-        let mut applied = Vec::new();
-        for mv in entry.moves {
-            let Some(current) = self
-                .threads
-                .iter()
-                .find(|t| t.id == mv.thread_id && t.deleted_at.is_none())
-                .map(|t| t.group.as_deref().cloned())
-            else {
-                continue;
-            };
-            if let Some(ref dest) = mv.before {
-                self.expand_group_sections(&dest.id);
-            }
-            self.apply_thread_group_no_history(&mv.thread_id, mv.before.clone());
-            applied.push(crate::app::SidebarGroupMove {
-                thread_id: mv.thread_id,
-                before: mv.before,
-                after: current,
-            });
-        }
+        let applied = self.replay_group_moves(entry.moves, true);
         let mut applied_placements = Vec::new();
         let mut needs_pin_order_sync = false;
         let mut pre_undo_pin_keys: HashMap<String, Option<String>> = HashMap::new();
@@ -2210,26 +2219,7 @@ impl AppState {
             return false;
         }
         while let Some(entry) = self.sidebar_group_redo_stack.pop() {
-            let mut applied = Vec::new();
-            for mv in entry.moves {
-                let Some(current) = self
-                    .threads
-                    .iter()
-                    .find(|t| t.id == mv.thread_id && t.deleted_at.is_none())
-                    .map(|t| t.group.as_deref().cloned())
-                else {
-                    continue;
-                };
-                if let Some(ref dest) = mv.after {
-                    self.expand_group_sections(&dest.id);
-                }
-                self.apply_thread_group_no_history(&mv.thread_id, mv.after.clone());
-                applied.push(crate::app::SidebarGroupMove {
-                    thread_id: mv.thread_id,
-                    before: current,
-                    after: mv.after,
-                });
-            }
+            let applied = self.replay_group_moves(entry.moves, false);
             let mut applied_placements = Vec::new();
             for pm in entry.placement_moves {
                 let Some(current) = self.capture_thread_placement(&pm.thread_id) else {

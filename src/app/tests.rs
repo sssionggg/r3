@@ -357,11 +357,9 @@ fn enforces_read_only_session_scopes_in_ui() {
     };
     state.auth_session = crate::protocol::AuthSessionState {
         authenticated: true,
-        session_id: Some("sess-ro".to_owned()),
         session_method: Some("guest-link".to_owned()),
         scopes: Some(vec!["orchestration:read".to_owned()]),
         permissions: Some(vec!["orchestration:read".to_owned()]),
-        expires_at: None,
         unknown: false,
     };
     assert!(state.can("orchestration:read"));
@@ -372,11 +370,9 @@ fn enforces_read_only_session_scopes_in_ui() {
     // Explicit empty permissions array must grant nothing (mirrors auth.ts).
     let empty_perms = crate::protocol::AuthSessionState {
         authenticated: true,
-        session_id: None,
         session_method: None,
         scopes: Some(vec!["orchestration:operate".to_owned()]),
         permissions: Some(Vec::new()),
-        expires_at: None,
         unknown: false,
     };
     assert!(!empty_perms.grants_scope("orchestration:operate"));
@@ -1546,7 +1542,6 @@ fn multi_pr_badge_and_github_pr_detail_drawer() {
         key: "t3tools/t3code#3795".to_owned(),
         diff: PullRequestDiffResult {
             patch: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n".to_owned(),
-            truncated: false,
             ..Default::default()
         },
     });
@@ -4210,11 +4205,9 @@ fn hovering_a_read_only_thread_row_does_not_repeat_its_status() {
     };
     state.auth_session = crate::protocol::AuthSessionState {
         authenticated: true,
-        session_id: Some("sess-ro".to_owned()),
         session_method: Some("guest-link".to_owned()),
         scopes: Some(vec!["orchestration:read".to_owned()]),
         permissions: Some(vec!["orchestration:read".to_owned()]),
-        expires_at: None,
         unknown: false,
     };
     let mut rt = mount_sized(state, 1280.0, 800.0);
@@ -4580,7 +4573,7 @@ fn electron_parity_pr_bg_launch_sidebar_cleanup_and_group_menu() {
     let prev_selected = state.selected_thread.clone();
     let link = crate::ui::prs_issues_view::make_resolved_pr_link(&pr);
     assert!(state.send_pr_message(None, link, "Check the cache".to_owned()));
-    let bg_tid = state.remembered_thread_for_pr(&pr).unwrap().id.clone();
+    let bg_tid = state.pr_action_thread_for_pr_in_env(None, &pr).unwrap().id.clone();
     assert_eq!(state.selected_thread, prev_selected);
     state.apply_event(ClientEvent::ThreadLaunched(bg_tid));
     assert_eq!(state.active_tab, WorkspaceTab::PullRequests);
@@ -5007,8 +5000,6 @@ fn working_subthread_moves_to_working_shelf_and_done_floats_to_top() {
             title: "Older Done Project".to_owned(),
             workspace_root: "/tmp/older-done".to_owned(),
             updated_at: "2025-01-01T00:00:00Z".to_owned(),
-            pinned_at: None,
-            archived_at: None,
             ..ProjectShell::default()
         });
         s.threads.push(ThreadShell {
@@ -5305,16 +5296,12 @@ fn lightbox_commentary_spacing_sidebar_context_menu_draft_hero_and_pr_header_lin
         number: 3819,
         url: "https://github.com/t3tools/t3code/pull/3819".to_owned(),
         state: Some("open".to_owned()),
-        is_draft: false,
         title: Some("Sample PR".to_owned()),
         base_branch: Some("main".to_owned()),
         head_branch: Some("feat/sample".to_owned()),
-        checks_state: None,
-        review_decision: None,
-        mergeability: None,
-        rebase_required: None,
         additions: Some(10),
         deletions: Some(2),
+        ..Default::default()
     };
     rt.update(|s, _| s.open_thread_pr(Some(draft_id.clone()), sample_pr));
     rt.frame(17.0 / 60.0);
@@ -7011,7 +6998,6 @@ fn t3_connect_empty_tab_allows_direct_connect_and_host_linking() {
     state.environment.label = "My MacBook".to_owned();
     state.connection = connected_state();
     state.host_cloud_link_state = Some(crate::t3_connect::HostCloudLinkState {
-        linked: false,
         linkable_here: true,
         ..Default::default()
     });
@@ -7064,7 +7050,6 @@ fn t3_connect_empty_tab_allows_direct_connect_and_host_linking() {
     rt.update(|s, _| {
         s.connection = connected_state();
         s.host_cloud_link_state = Some(crate::t3_connect::HostCloudLinkState {
-            linked: false,
             linkable_here: true,
             ..Default::default()
         });
@@ -7379,7 +7364,7 @@ fn pr_messages_reuse_the_linked_thread_across_review_rounds() {
     rt.click("pr-thread-send");
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
-    let first_tid = rt.state.remembered_thread_for_pr(&unlinked_pr).unwrap().id.clone();
+    let first_tid = rt.state.pr_action_thread_for_pr_in_env(None, &unlinked_pr).unwrap().id.clone();
     assert_eq!(rt.state.persisted.pr_thread_memory.get("acme/t3code#777"), Some(&first_tid));
     assert_eq!(rt.state.timelines[&first_tid].len(), 1);
     assert!(rt.state.active_pr_view.as_ref().unwrap().message_input.text.is_empty());
@@ -8988,7 +8973,6 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
 
     let make_pr = |num: u64, st: &str, draft: bool| ResolvedThreadPr {
         project_id: "proj-1".to_owned(),
-        host: None,
         repository: "acme/orders-core-rs".to_owned(),
         number: num,
         url: format!("https://github.com/acme/orders-core-rs/pull/{num}"),
@@ -8997,12 +8981,9 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
         title: Some(format!("PR #{num}")),
         head_branch: Some(format!("branch-{num}")),
         base_branch: Some("main".to_owned()),
-        checks_state: None,
-        review_decision: None,
-        mergeability: None,
-        rebase_required: None,
         additions: Some(10),
         deletions: Some(2),
+        ..Default::default()
     };
     let make_link = |num: u64, st: &str| ThreadPullRequestLink {
         snapshot: Some(Box::new(ThreadPullRequestSnapshot {
@@ -9335,11 +9316,11 @@ fn pr_messages_target_linked_threads_even_with_stale_fork_memory() {
     );
 
     assert!(
-        state.pr_action_thread_for_pr(&pr_221).is_none(),
+        state.pr_action_thread_for_pr_in_env(None, &pr_221).is_none(),
         "multi-PR parent thread must NEVER be treated as a dedicated PR action thread"
     );
     assert!(
-        state.pr_action_thread_for_pr(&pr_223).is_none(),
+        state.pr_action_thread_for_pr_in_env(None, &pr_223).is_none(),
         "stale legacy single-PR parent thread must NEVER be treated as a dedicated PR action thread"
     );
 

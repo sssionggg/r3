@@ -480,7 +480,6 @@ fn double_clicking_revoke_all_others_hits_cancel_not_confirm() {
     let (mut state, sent) = live();
     state.auth_access.client_sessions.push(crate::protocol::AuthClientSession {
         session_id: "other-1".to_owned(),
-        current: false,
         ..Default::default()
     });
     state.open_modal(ActiveModal::Settings);

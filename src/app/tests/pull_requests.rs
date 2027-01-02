@@ -737,7 +737,7 @@ fn the_drawer_counts_the_linked_threads_it_leaves_out() {
     });
     settle(&mut rt);
     let entry = rt.state.pull_requests.iter().find(|p| p.number == 3795).cloned().expect("listed");
-    let threads = rt.state.threads_linked_to_pr(&entry);
+    let threads = rt.state.threads_linked_to_pr_in_env(None, &entry);
     let sides = rt.state.side_chats_linked_to_pr(&entry, &threads);
     assert!(threads.len() >= 5 && sides.len() >= 5);
     assert!(rt.find("pr-view-more-threads").is_some());
@@ -824,16 +824,10 @@ fn pr_switcher_scrolls_horizontally_with_mouse_wheel_and_reveals_active_pill() {
             number: num,
             url: format!("https://github.com/acme/web-app/pull/{num}"),
             state: Some(if num >= 460 { "open" } else { "merged" }.to_owned()),
-            is_draft: false,
             title: Some(format!("PR #{num}")),
             head_branch: Some(format!("branch-{num}")),
             base_branch: Some("main".to_owned()),
-            checks_state: None,
-            review_decision: None,
-            mergeability: None,
-            rebase_required: None,
-            additions: None,
-            deletions: None,
+            ..Default::default()
         })
         .collect();
     for p in &prs {

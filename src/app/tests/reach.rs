@@ -962,7 +962,6 @@ fn branch_filter_enter_honors_custom_unlisted_name_over_substring_match() {
             },
             current: i == 1,
             is_default: false,
-            is_remote: Some(false),
         })
         .collect();
     state.open_right_panel_details();

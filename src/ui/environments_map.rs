@@ -18,7 +18,9 @@ use rune_kit::{
 use crate::app::{
     AppState, ConnectedEnvSummary, MapSelection, Reach, route_address_display, route_label,
 };
-use crate::protocol::{PeerLinkAccess, PeerLinkHealth, PeerLinkSummary, epoch_secs_now};
+use crate::protocol::{
+    PeerLinkAccess, PeerLinkHealth, PeerLinkSummary, ServerRuntimeSettings, epoch_secs_now,
+};
 use crate::storage::{CatalogRoute, EnvironmentsViewMode, RouteKind};
 use crate::ui::theme::{
     ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CLOSE,
@@ -29,6 +31,104 @@ use crate::ui::theme::{
 };
 
 use super::dialogs::settings::{empty_row, settings_card, settings_row, settings_section};
+
+/// A preference of the host that is on or off.
+struct HostSwitch {
+    key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    /// What the server calls it.
+    setting: &'static str,
+    is_on: fn(&ServerRuntimeSettings) -> bool,
+    /// What the user must be allowed to do to change it.
+    scope: &'static str,
+    turned_on: &'static str,
+    turned_off: &'static str,
+}
+
+const HOST_SWITCHES: [HostSwitch; 7] = [
+    HostSwitch {
+        key: "settings-host-fast-worktree",
+        title: "Fast worktree checkout",
+        description: "Prepare a new worktree while you type a draft so the first message starts sooner.",
+        setting: "fastWorktreeCheckout",
+        is_on: |hs| hs.fast_worktree_checkout,
+        scope: "settings:write",
+        turned_on: "Enabled fast worktree checkout",
+        turned_off: "Disabled fast worktree checkout",
+    },
+    HostSwitch {
+        key: "settings-host-keep-awake",
+        title: "Keep awake while agents work",
+        description: "Prevent this host from sleeping while a thread is running.",
+        setting: "keepAwakeWhileAgentsWork",
+        is_on: |hs| hs.keep_awake_while_agents_work,
+        scope: "settings:write",
+        turned_on: "Host will stay awake while agents work",
+        turned_off: "Disabled keep-awake on this host",
+    },
+    HostSwitch {
+        key: "settings-host-browser-access",
+        title: "Agent browser access",
+        description: "Allow agents on this host to open and interact with the built-in browser.",
+        setting: "enableAgentBrowserAccess",
+        is_on: |hs| hs.enable_agent_browser_access,
+        scope: "settings:write",
+        turned_on: "Enabled agent browser access",
+        turned_off: "Disabled agent browser access",
+    },
+    HostSwitch {
+        key: "settings-host-guest-sharing",
+        title: "Guest thread sharing",
+        description: "Allow creating shareable guest links for threads on this host.",
+        setting: "guestSharingEnabled",
+        is_on: |hs| hs.guest_sharing_enabled,
+        scope: "settings:write",
+        turned_on: "Enabled guest thread sharing",
+        turned_off: "Disabled guest thread sharing",
+    },
+    HostSwitch {
+        key: "settings-host-review-guides",
+        title: "Pull request review guides",
+        description: "Allow generating structured review walkthroughs on pull requests.",
+        setting: "reviewGuidesEnabled",
+        is_on: |hs| hs.review_guides_enabled,
+        scope: "settings:write",
+        turned_on: "Enabled pull request review guides",
+        turned_off: "Disabled pull request review guides",
+    },
+    HostSwitch {
+        key: "settings-host-prompt-suggestions",
+        title: "Prompt suggestions",
+        description: "Predict a suggested follow-up prompt after completed turns.",
+        setting: "promptSuggestionsEnabled",
+        is_on: |hs| hs.prompt_suggestions_enabled,
+        scope: "settings:write",
+        turned_on: "Enabled prompt suggestions",
+        turned_off: "Disabled prompt suggestions",
+    },
+    HostSwitch {
+        key: "settings-host-auto-update-providers",
+        title: "Auto-update providers",
+        description: "Automatically update installed agent CLIs on this host when newer versions release.",
+        setting: "autoUpdateProviders",
+        is_on: |hs| hs.auto_update_providers,
+        scope: "providers:manage",
+        turned_on: "Enabled automatic provider updates",
+        turned_off: "Disabled automatic provider updates",
+    },
+];
+
+fn host_switch_row(switch: &'static HostSwitch, s: &AppState, k: &Kit) -> El {
+    let on_toggle = |s: &mut AppState| {
+        let next = !(switch.is_on)(&s.server_settings);
+        let notice = if next { switch.turned_on } else { switch.turned_off };
+        s.update_server_setting_bool(switch.setting, next, notice);
+    };
+    let on = (switch.is_on)(&s.server_settings);
+    let control = toggle(switch.key, switch.title, on, on_toggle, k).disabled(!s.can(switch.scope));
+    settings_row(switch.title, switch.description, control, k)
+}
 
 /// Route visual state on the map & list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -628,179 +728,7 @@ pub(crate) fn environments_settings_page(s: &AppState, k: &Kit) -> El {
     ));
 
     if s.connection.is_live() {
-        let can_settings = s.can("settings:write");
-        let can_providers = s.can("providers:manage");
-        let hs = &s.server_settings;
-        let host_rows = vec![
-            settings_row(
-                "Fast worktree checkout",
-                "Prepare a new worktree while you type a draft so the first message starts sooner.",
-                toggle(
-                    "settings-host-fast-worktree",
-                    "Fast worktree checkout",
-                    hs.fast_worktree_checkout,
-                    |s: &mut AppState| {
-                        let next = !s.server_settings.fast_worktree_checkout;
-                        s.update_server_setting_bool(
-                            "fastWorktreeCheckout",
-                            next,
-                            if next {
-                                "Enabled fast worktree checkout"
-                            } else {
-                                "Disabled fast worktree checkout"
-                            },
-                        );
-                    },
-                    k,
-                )
-                .disabled(!can_settings),
-                k,
-            ),
-            settings_row(
-                "Keep awake while agents work",
-                "Prevent this host from sleeping while a thread is running.",
-                toggle(
-                    "settings-host-keep-awake",
-                    "Keep awake while agents work",
-                    hs.keep_awake_while_agents_work,
-                    |s: &mut AppState| {
-                        let next = !s.server_settings.keep_awake_while_agents_work;
-                        s.update_server_setting_bool(
-                            "keepAwakeWhileAgentsWork",
-                            next,
-                            if next {
-                                "Host will stay awake while agents work"
-                            } else {
-                                "Disabled keep-awake on this host"
-                            },
-                        );
-                    },
-                    k,
-                )
-                .disabled(!can_settings),
-                k,
-            ),
-            settings_row(
-                "Agent browser access",
-                "Allow agents on this host to open and interact with the built-in browser.",
-                toggle(
-                    "settings-host-browser-access",
-                    "Agent browser access",
-                    hs.enable_agent_browser_access,
-                    |s: &mut AppState| {
-                        let next = !s.server_settings.enable_agent_browser_access;
-                        s.update_server_setting_bool(
-                            "enableAgentBrowserAccess",
-                            next,
-                            if next {
-                                "Enabled agent browser access"
-                            } else {
-                                "Disabled agent browser access"
-                            },
-                        );
-                    },
-                    k,
-                )
-                .disabled(!can_settings),
-                k,
-            ),
-            settings_row(
-                "Guest thread sharing",
-                "Allow creating shareable guest links for threads on this host.",
-                toggle(
-                    "settings-host-guest-sharing",
-                    "Guest thread sharing",
-                    hs.guest_sharing_enabled,
-                    |s: &mut AppState| {
-                        let next = !s.server_settings.guest_sharing_enabled;
-                        s.update_server_setting_bool(
-                            "guestSharingEnabled",
-                            next,
-                            if next {
-                                "Enabled guest thread sharing"
-                            } else {
-                                "Disabled guest thread sharing"
-                            },
-                        );
-                    },
-                    k,
-                )
-                .disabled(!can_settings),
-                k,
-            ),
-            settings_row(
-                "Pull request review guides",
-                "Allow generating structured review walkthroughs on pull requests.",
-                toggle(
-                    "settings-host-review-guides",
-                    "Pull request review guides",
-                    hs.review_guides_enabled,
-                    |s: &mut AppState| {
-                        let next = !s.server_settings.review_guides_enabled;
-                        s.update_server_setting_bool(
-                            "reviewGuidesEnabled",
-                            next,
-                            if next {
-                                "Enabled pull request review guides"
-                            } else {
-                                "Disabled pull request review guides"
-                            },
-                        );
-                    },
-                    k,
-                )
-                .disabled(!can_settings),
-                k,
-            ),
-            settings_row(
-                "Prompt suggestions",
-                "Predict a suggested follow-up prompt after completed turns.",
-                toggle(
-                    "settings-host-prompt-suggestions",
-                    "Prompt suggestions",
-                    hs.prompt_suggestions_enabled,
-                    |s: &mut AppState| {
-                        let next = !s.server_settings.prompt_suggestions_enabled;
-                        s.update_server_setting_bool(
-                            "promptSuggestionsEnabled",
-                            next,
-                            if next {
-                                "Enabled prompt suggestions"
-                            } else {
-                                "Disabled prompt suggestions"
-                            },
-                        );
-                    },
-                    k,
-                )
-                .disabled(!can_settings),
-                k,
-            ),
-            settings_row(
-                "Auto-update providers",
-                "Automatically update installed agent CLIs on this host when newer versions release.",
-                toggle(
-                    "settings-host-auto-update-providers",
-                    "Auto-update providers",
-                    hs.auto_update_providers,
-                    |s: &mut AppState| {
-                        let next = !s.server_settings.auto_update_providers;
-                        s.update_server_setting_bool(
-                            "autoUpdateProviders",
-                            next,
-                            if next {
-                                "Enabled automatic provider updates"
-                            } else {
-                                "Disabled automatic provider updates"
-                            },
-                        );
-                    },
-                    k,
-                )
-                .disabled(!can_providers),
-                k,
-            ),
-        ];
+        let host_rows = HOST_SWITCHES.iter().map(|switch| host_switch_row(switch, s, k)).collect();
         page = page.child(settings_section(
             "Host settings",
             Some("Runtime preferences saved on the active server."),
@@ -916,7 +844,7 @@ pub(crate) fn environments_settings_page(s: &AppState, k: &Kit) -> El {
                     },
                     ButtonVariant::Outline,
                 )
-                .disabled(!can_settings || s.storage_cleanup_running)
+                .disabled(!s.can("settings:write") || s.storage_cleanup_running)
                 .on_press(AppState::run_storage_cleanup)
                 .build(k),
                 k,

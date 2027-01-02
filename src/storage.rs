@@ -583,6 +583,17 @@ pub struct PersistedState {
     pub host_pressure_dismissals: Vec<HostPressureDismissal>,
 }
 
+impl PersistedState {
+    /// The saved environment with this id.
+    pub fn catalog_entry(&self, env_id: &str) -> Option<&CatalogEnvironment> {
+        self.environment_catalog.iter().find(|e| e.environment_id == env_id)
+    }
+
+    pub fn catalog_entry_mut(&mut self, env_id: &str) -> Option<&mut CatalogEnvironment> {
+        self.environment_catalog.iter_mut().find(|e| e.environment_id == env_id)
+    }
+}
+
 /// The user's own rule for one source of custom Hub events.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubSourceRoute {

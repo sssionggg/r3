@@ -11,17 +11,13 @@ use super::{
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ChatAttachmentSummary {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub mime_type: String,
-    #[serde(default)]
     pub size_bytes: u64,
 }
 
@@ -338,10 +334,9 @@ pub fn resolve_automation_prompt(
 /// Optional wire metadata for an assistant message (`phase` / `delivery`), matching
 /// `OrchestrationV2TurnItem` (`assistant_message`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(default)]
 pub struct AssistantMessageMeta {
-    #[serde(default)]
     pub phase: Option<String>,
-    #[serde(default)]
     pub delivery: Option<String>,
 }
 
@@ -1427,267 +1422,139 @@ pub fn resolve_thread_context_links(text: &str, context: Option<&Value>) -> Stri
     else {
         return text.to_owned();
     };
+    let field = |record: &Value, key: &str| -> Option<String> {
+        let value = record.get(key).and_then(Value::as_str)?.trim();
+        (!value.is_empty()).then(|| encode_ctx_segment(value))
+    };
+    let target_of = |ctx_id: &str| -> Option<String> {
+        let record = records.iter().find(|r| {
+            r.get("kind").and_then(Value::as_str) == Some("thread")
+                && r.get("contextId").and_then(Value::as_str) == Some(ctx_id)
+        })?;
+        let thread = field(record, "threadId")?;
+        Some(match field(record, "environmentId") {
+            Some(env) => format!("{env}/{thread}"),
+            None => thread,
+        })
+    };
     let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'['
-            && (i == 0 || bytes[i - 1] != b'!')
-            && let Some(rel_close) = text[i + 1..].find("](")
+    let mut i = 0;
+    while let Some(ch) = text[i..].chars().next() {
+        if let Some((label, ctx_id, end)) = context_link_at(text, i, THREAD_CTX_PREFIX)
+            && let Some(target) = target_of(ctx_id)
         {
-            let close_bracket = i + 1 + rel_close;
-            let url_start = close_bracket + 2;
-            if text[url_start..].starts_with(THREAD_CTX_PREFIX)
-                && let Some(rel_paren) = text[url_start..].find(')')
-            {
-                let url_end = url_start + rel_paren;
-                let ctx_id = &text[url_start + THREAD_CTX_PREFIX.len()..url_end];
-                if let Some(rec) = records.iter().find(|r| {
-                    r.get("kind").and_then(Value::as_str) == Some("thread")
-                        && r.get("contextId").and_then(Value::as_str) == Some(ctx_id)
-                }) && let Some(real_tid) = rec
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let real_env = rec
-                        .get("environmentId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    out.push_str(&text[i..url_start + THREAD_CTX_PREFIX.len()]);
-                    if let Some(env) = real_env {
-                        out.push_str(&encode_ctx_segment(env));
-                        out.push('/');
-                    }
-                    out.push_str(&encode_ctx_segment(real_tid));
-                    out.push(')');
-                    i = url_end + 1;
-                    continue;
-                }
-            }
+            out.push_str(&format!("[{label}]({THREAD_CTX_PREFIX}{target})"));
+            i = end;
+        } else {
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
     out
 }
 
-/// Extracts `[label](t3-context://v1/thread/...)` tokens from a user message into structured
-/// [`UserThreadRef`] pills and returns the remaining message text.
-///
-/// Standalone attached-thread lines (the standard composer wire format) are stripped cleanly so
-/// the text bubble hugs only the user's message; if a token appears inline inside surrounding
-/// prose on the same line, its plain label is preserved inline while still exposing the pill.
-pub fn extract_user_thread_refs(raw: &str) -> (Vec<UserThreadRef>, String) {
-    if !raw.contains(THREAD_CTX_PREFIX) {
-        return (Vec::new(), raw.to_owned());
-    }
-    let mut refs: Vec<UserThreadRef> = Vec::new();
-    let mut seen: std::collections::HashSet<(Option<String>, String)> =
-        std::collections::HashSet::new();
-    let mut out_lines: Vec<String> = Vec::new();
-
-    for line in raw.split('\n') {
-        if !line.contains(THREAD_CTX_PREFIX) {
-            out_lines.push(line.to_owned());
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let mut line_tokens: Vec<(usize, usize, String)> = Vec::new();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'['
-                && (i == 0 || bytes[i - 1] != b'!')
-                && let Some(rel_close) = line[i + 1..].find("](")
-            {
-                let close_bracket = i + 1 + rel_close;
-                let url_start = close_bracket + 2;
-                if line[url_start..].starts_with(THREAD_CTX_PREFIX)
-                    && let Some(rel_paren) = line[url_start..].find(')')
-                {
-                    let url_end = url_start + rel_paren;
-                    let token_end = url_end + 1;
-                    let raw_label = line[i + 1..close_bracket].trim();
-                    let label = if raw_label.is_empty() {
-                        "Thread".to_owned()
-                    } else {
-                        raw_label.to_owned()
-                    };
-                    let rest = &line[url_start + THREAD_CTX_PREFIX.len()..url_end];
-                    let (environment_id, thread_id) = match rest.split_once('/') {
-                        Some((env_p, tid_p)) => (
-                            Some(decode_ctx_segment(env_p)).filter(|s| !s.is_empty()),
-                            decode_ctx_segment(tid_p),
-                        ),
-                        None => (
-                            None,
-                            decode_ctx_segment(rest.strip_prefix("thread_").unwrap_or(rest)),
-                        ),
-                    };
-                    if !thread_id.is_empty()
-                        && seen.insert((environment_id.clone(), thread_id.clone()))
-                    {
-                        refs.push(UserThreadRef {
-                            label: label.clone(),
-                            environment_id,
-                            thread_id,
-                        });
-                    }
-                    line_tokens.push((i, token_end, label));
-                    i = token_end;
-                    continue;
-                }
-            }
-            let ch = line[i..].chars().next().unwrap();
-            i += ch.len_utf8();
-        }
-        if line_tokens.is_empty() {
-            out_lines.push(line.to_owned());
-            continue;
-        }
-        // Check whether any non-whitespace prose exists outside thread ref tokens on this line.
-        let mut cursor = 0usize;
-        let mut has_prose = false;
-        for &(start, end, _) in &line_tokens {
-            if !line[cursor..start].trim().is_empty() {
-                has_prose = true;
-                break;
-            }
-            cursor = end;
-        }
-        if !has_prose && !line[cursor..].trim().is_empty() {
-            has_prose = true;
-        }
-        if has_prose {
-            let mut rebuilt = String::with_capacity(line.len());
-            let mut pos = 0usize;
-            for (start, end, label) in line_tokens {
-                rebuilt.push_str(&line[pos..start]);
-                rebuilt.push_str(&label);
-                pos = end;
-            }
-            rebuilt.push_str(&line[pos..]);
-            out_lines.push(rebuilt);
-        }
-        // Standalone chip-only line: drop it completely (and collapse a single following blank line
-        // when we join below).
-    }
-
-    // Drop leading blank lines left behind after removing prepended standalone thread chips.
-    while out_lines.first().is_some_and(|l| l.trim().is_empty()) {
-        out_lines.remove(0);
-    }
-    while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
-        out_lines.pop();
-    }
-    (refs, out_lines.join("\n"))
+/// The `[label](prefix...)` link that starts at byte `at` of `text`: its label, what follows
+/// `prefix` in its address, and where it ends. An image (`![...]`) is not one.
+fn context_link_at<'a>(text: &'a str, at: usize, prefix: &str) -> Option<(&'a str, &'a str, usize)> {
+    let link = text[at..].strip_prefix('[').filter(|_| !text[..at].ends_with('!'))?;
+    let (label, _) = link.split_once("](")?;
+    let target = link[label.len() + 2..].strip_prefix(prefix)?;
+    let (target, _) = target.split_once(')')?;
+    Some((label, target, at + 1 + label.len() + 2 + prefix.len() + target.len() + 1))
 }
 
-/// Extracts `[label](t3-context://v1/project/...)` tokens from a user message into structured
-/// [`UserProjectRef`] pills and returns the remaining message text.
+/// What a `t3-context://v1/...` link points at, and on which environment if it says.
+struct ContextRef {
+    label: String,
+    environment_id: Option<String>,
+    id: String,
+}
+
+/// Takes the links that start with `prefix` out of a user message, each target once.
 ///
-/// Standalone tagged-project lines are stripped cleanly so the text bubble hugs only the user's
-/// message; if a token appears inline inside surrounding prose, its plain label is kept inline
-/// while still exposing the pill.
-pub fn extract_user_project_refs(raw: &str) -> (Vec<UserProjectRef>, String) {
-    if !raw.contains(PROJECT_CTX_PREFIX) {
+/// Standalone link lines (the standard composer wire format) are stripped cleanly so the text
+/// bubble hugs only the user's message; if a link appears inline inside surrounding prose on the
+/// same line, its plain label is preserved inline.
+///
+/// An id without an environment may follow `id_prefix`; `unnamed` is for links without a label.
+fn extract_context_refs(
+    raw: &str,
+    prefix: &str,
+    id_prefix: &str,
+    unnamed: &str,
+) -> (Vec<ContextRef>, String) {
+    if !raw.contains(prefix) {
         return (Vec::new(), raw.to_owned());
     }
-    let mut refs: Vec<UserProjectRef> = Vec::new();
-    let mut seen: std::collections::HashSet<(Option<String>, String)> =
-        std::collections::HashSet::new();
+    let mut refs: Vec<ContextRef> = Vec::new();
     let mut out_lines: Vec<String> = Vec::new();
-
     for line in raw.split('\n') {
-        if !line.contains(PROJECT_CTX_PREFIX) {
+        if !line.contains(prefix) {
             out_lines.push(line.to_owned());
             continue;
         }
-        let bytes = line.as_bytes();
-        let mut line_tokens: Vec<(usize, usize, String)> = Vec::new();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'['
-                && (i == 0 || bytes[i - 1] != b'!')
-                && let Some(rel_close) = line[i + 1..].find("](")
-            {
-                let close_bracket = i + 1 + rel_close;
-                let url_start = close_bracket + 2;
-                if line[url_start..].starts_with(PROJECT_CTX_PREFIX)
-                    && let Some(rel_paren) = line[url_start..].find(')')
-                {
-                    let url_end = url_start + rel_paren;
-                    let token_end = url_end + 1;
-                    let raw_label = line[i + 1..close_bracket].trim();
-                    let label = if raw_label.is_empty() {
-                        "Project".to_owned()
-                    } else {
-                        raw_label.to_owned()
-                    };
-                    let rest = &line[url_start + PROJECT_CTX_PREFIX.len()..url_end];
-                    let (environment_id, project_id) = match rest.split_once('/') {
-                        Some((env_p, pid_p)) => (
-                            Some(decode_ctx_segment(env_p)).filter(|s| !s.is_empty()),
-                            decode_ctx_segment(pid_p),
-                        ),
-                        None => (None, decode_ctx_segment(rest)),
-                    };
-                    if !project_id.is_empty()
-                        && seen.insert((environment_id.clone(), project_id.clone()))
-                    {
-                        refs.push(UserProjectRef {
-                            label: label.clone(),
-                            environment_id,
-                            project_id,
-                        });
-                    }
-                    line_tokens.push((i, token_end, label));
-                    i = token_end;
-                    continue;
-                }
+        let mut prose = String::with_capacity(line.len());
+        let mut rebuilt = String::with_capacity(line.len());
+        let mut found = false;
+        let mut i = 0;
+        while let Some(ch) = line[i..].chars().next() {
+            let Some((label, target, end)) = context_link_at(line, i, prefix) else {
+                prose.push(ch);
+                rebuilt.push(ch);
+                i += ch.len_utf8();
+                continue;
+            };
+            let label = Some(label.trim()).filter(|l| !l.is_empty()).unwrap_or(unnamed);
+            let (environment_id, id) = match target.split_once('/') {
+                Some((env, id)) => (
+                    Some(decode_ctx_segment(env)).filter(|s| !s.is_empty()),
+                    decode_ctx_segment(id),
+                ),
+                None => (None, decode_ctx_segment(target.strip_prefix(id_prefix).unwrap_or(target))),
+            };
+            let known = refs.iter().any(|r| r.id == id && r.environment_id == environment_id);
+            if !id.is_empty() && !known {
+                refs.push(ContextRef { label: label.to_owned(), environment_id, id });
             }
-            let ch = line[i..].chars().next().unwrap();
-            i += ch.len_utf8();
+            rebuilt.push_str(label);
+            found = true;
+            i = end;
         }
-        if line_tokens.is_empty() {
-            out_lines.push(line.to_owned());
-            continue;
-        }
-        let mut cursor = 0usize;
-        let mut has_prose = false;
-        for &(start, end, _) in &line_tokens {
-            if !line[cursor..start].trim().is_empty() {
-                has_prose = true;
-                break;
-            }
-            cursor = end;
-        }
-        if !has_prose && !line[cursor..].trim().is_empty() {
-            has_prose = true;
-        }
-        if has_prose {
-            let mut rebuilt = String::with_capacity(line.len());
-            let mut pos = 0usize;
-            for (start, end, label) in line_tokens {
-                rebuilt.push_str(&line[pos..start]);
-                rebuilt.push_str(&label);
-                pos = end;
-            }
-            rebuilt.push_str(&line[pos..]);
+        if !found || !prose.trim().is_empty() {
             out_lines.push(rebuilt);
         }
     }
 
-    while out_lines.first().is_some_and(|l| l.trim().is_empty()) {
-        out_lines.remove(0);
-    }
-    while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
-        out_lines.pop();
-    }
-    (refs, out_lines.join("\n"))
+    // Drop blank lines left behind after removing standalone links.
+    let blank = |line: &String| line.trim().is_empty();
+    let start = out_lines.iter().take_while(|line| blank(line)).count();
+    let trailing = out_lines[start..].iter().rev().take_while(|line| blank(line)).count();
+    let end = out_lines.len() - trailing;
+    (refs, out_lines[start..end].join("\n"))
+}
+
+/// Takes `[label](t3-context://v1/thread/...)` tokens out of a user message, for its
+/// [`UserThreadRef`] pills, and returns the remaining message text.
+pub fn extract_user_thread_refs(raw: &str) -> (Vec<UserThreadRef>, String) {
+    let (refs, text) = extract_context_refs(raw, THREAD_CTX_PREFIX, "thread_", "Thread");
+    let refs = refs.into_iter().map(|ContextRef { label, environment_id, id }| UserThreadRef {
+        label,
+        environment_id,
+        thread_id: id,
+    });
+    (refs.collect(), text)
+}
+
+/// Takes `[label](t3-context://v1/project/...)` tokens out of a user message, for its
+/// [`UserProjectRef`] pills, and returns the remaining message text.
+pub fn extract_user_project_refs(raw: &str) -> (Vec<UserProjectRef>, String) {
+    let (refs, text) = extract_context_refs(raw, PROJECT_CTX_PREFIX, "", "Project");
+    let refs = refs.into_iter().map(|ContextRef { label, environment_id, id }| UserProjectRef {
+        label,
+        environment_id,
+        project_id: id,
+    });
+    (refs.collect(), text)
 }
 
 /// Clean plain-text rendering of a user message for Copy, sticky prompt headers, and minimap
@@ -2122,6 +1989,43 @@ fn match_question_answer_echo(
     } else {
         None
     }
+}
+
+/// Writes what the server said about a request into the thread's items.
+pub fn apply_runtime_request_update(
+    items: &mut Vec<TimelineItem>,
+    request_id: &str,
+    status: &str,
+    response_mode: Option<String>,
+    answers: std::collections::BTreeMap<String, String>,
+) {
+    for item in items.iter_mut() {
+        let item_status = match item {
+            TimelineItem::UserInputRequest {
+                request_id: rid,
+                status: item_status,
+                response_mode: mode,
+                answered_map,
+                ..
+            } if rid == request_id => {
+                if response_mode.is_some() {
+                    *mode = response_mode.clone();
+                }
+                if status == "resolved" && !answers.is_empty() {
+                    *answered_map = answers.clone();
+                }
+                item_status
+            }
+            TimelineItem::ApprovalRequest(req) if req.request_id == request_id => &mut req.status,
+            _ => continue,
+        };
+        match status {
+            "resolved" => *item_status = "completed".to_owned(),
+            "" => {}
+            other => *item_status = other.to_owned(),
+        }
+    }
+    collapse_answered_question_echo_messages(items);
 }
 
 /// Collapses synthetic message-mode question-answer `UserMessage` echoes that immediately follow a

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod command_menu;
 mod model_picker;
 mod popovers;
 
@@ -7,7 +8,8 @@ pub use model_picker::{
     handle_model_picker_shortcut, master_new_work_model_picker_popover,
     side_chat_model_picker_popover,
 };
-pub(crate) use popovers::render_run_stop;
+pub(crate) use command_menu::CommandMenu;
+pub(crate) use popovers::{render_run_stop, subagent_row};
 
 pub(super) use model_picker::*;
 use popovers::*;
@@ -38,6 +40,26 @@ use crate::ui::theme::{
     group_label, h_rule, icon_tile, icon_tooltip, is_dark, loading_spinner,
     meta_font, meta_medium_font, provider_badge_mark, selection_fill, voice_listening_pill,
 };
+
+/// Says that files dragged over a message field will be attached to it.
+pub(in crate::ui) fn drop_hint(key: &'static str, k: &Kit) -> El {
+    let c = &k.c;
+    row()
+        .key(key)
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(c.bg_accent.alpha(0.12))
+        .center_y()
+        .child(icon(&ICON_PAPERCLIP, 13.0).color(c.bg_accent))
+        .child(
+            text("Drop images or files to attach")
+                .font(k.ty.small_medium)
+                .color(c.bg_accent),
+        )
+}
 
 /// Attaches the main composer's file/image drag-hover and drop-to-attach handlers to `el`.
 pub(crate) fn attach_composer_file_drop(el: El) -> El {
@@ -676,7 +698,24 @@ pub(super) fn composer_popover(s: &AppState, available_width: f32, k: &Kit) -> O
     } else if s.composer_stash_menu_open && !s.composer_stashes.is_empty() {
         render_composer_stash_popover(s, k)
     } else if let Some((trigger, items)) = s.composer_menu_items() {
-        render_composer_command_menu(s, &trigger, &items, k)
+        CommandMenu {
+            key: "composer-command-menu",
+            list_key: "composer-command-list",
+            row_key: "composer-cmd",
+            trigger: &trigger,
+            items: &items,
+            active: s.composer_menu_index,
+            is_loading_files: !s.has_file_index(),
+            is_scanning_skills: s.is_active_workspace_skills_scanning(),
+            favors_file_names: false,
+            is_small: false,
+            accept: |s, idx, tx| {
+                s.composer_menu_accept(idx);
+                tx.focus("composer-input", false);
+            },
+        }
+        .view(k)
+        .fill(k.c.layer_01)
     } else {
         return None;
     };
@@ -1816,23 +1855,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
     let mut card = attach_composer_file_drop(card);
 
     if s.composer_drop_hover {
-        card = card.child(
-            row()
-                .key("composer-drop-hint")
-                .w_full()
-                .px(8.0)
-                .py(4.0)
-                .gap(6.0)
-                .radius(8.0)
-                .fill(c.bg_accent.alpha(0.12))
-                .center_y()
-                .child(icon(&ICON_PAPERCLIP, 13.0).color(c.bg_accent))
-                .child(
-                    text("Drop images or files to attach")
-                        .font(k.ty.small_medium)
-                        .color(c.bg_accent),
-                ),
-        );
+        card = card.child(drop_hint("composer-drop-hint", k));
     }
 
     if !s.composer_fanout_models.is_empty() {

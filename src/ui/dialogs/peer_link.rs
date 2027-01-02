@@ -203,48 +203,21 @@ fn mount_link_environment(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         for target in &targets {
             let tid = target.environment_id.clone();
             let active = dlg.target_env_id.as_deref() == Some(tid.as_str());
-            let mut target_row = row()
-                .key(format!("peer-link-target/{tid}"))
-                .role("button")
-                .label(target.label.clone())
-                .w_full()
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.md)
-                .fill(if active { c.layer_02 } else { c.layer_01 })
-                .border(
-                    1.0,
-                    if active {
-                        c.border_focus
-                    } else {
-                        c.border_weak
-                    },
-                )
-                .cursor(if dlg.busy {
-                    Cursor::Default
-                } else {
-                    Cursor::Pointer
-                })
-                .on_press(move |s: &mut AppState| {
+            let target_row = environment_choice(
+                format!("peer-link-target/{tid}"),
+                &target.label,
+                active,
+                dlg.busy,
+                move |s| {
                     if let Some(d) = s.peer_link_dialog.as_mut()
                         && !d.busy
                     {
                         d.target_env_id = Some(tid.clone());
                         d.error = None;
                     }
-                })
-                .child(
-                    text(target.label.clone())
-                        .font(k.ty.ui_medium)
-                        .color(c.text_strong)
-                        .grow(1.0),
-                )
-                .children(active.then(|| icon(&ICON_CHECK, 13.0).color(c.text_accent)));
-            if !dlg.busy {
-                target_row = target_row.tab_stop(k);
-            }
+                },
+                k,
+            );
             target_list = target_list.child(target_row);
         }
         body = body.child(labeled_field("Target environment", target_list, k));
@@ -343,6 +316,40 @@ fn mount_link_environment(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
+/// An environment that can be picked from a list.
+fn environment_choice(
+    key: String,
+    label: &str,
+    picked: bool,
+    busy: bool,
+    pick: impl Fn(&mut AppState) + 'static,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let choice = row()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(if picked { c.layer_02 } else { c.layer_01 })
+        .border(1.0, if picked { c.border_focus } else { c.border_weak })
+        .cursor(if busy { Cursor::Default } else { Cursor::Pointer })
+        .on_press(pick)
+        .child(
+            text(label.to_owned())
+                .font(k.ty.ui_medium)
+                .color(c.text_strong)
+                .grow(1.0),
+        )
+        .children(picked.then(|| icon(&ICON_CHECK, 13.0).color(c.text_accent)));
+    if busy { choice } else { choice.tab_stop(k) }
+}
+
 fn mount_link_several(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(dlg) = s.link_several_dialog.as_ref() else {
         return;
@@ -358,48 +365,22 @@ fn mount_link_several(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     for env in &live_envs {
         let eid = env.environment_id.clone();
         let checked = dlg.selected_env_ids.contains(&eid);
-        let mut env_row = row()
-            .key(format!("link-several-env/{eid}"))
-            .role("button")
-            .label(env.label.clone())
-            .w_full()
-            .px(10.0)
-            .py(7.0)
-            .gap(8.0)
-            .center_y()
-            .radius(k.radius.md)
-            .fill(if checked { c.layer_02 } else { c.layer_01 })
-            .border(
-                1.0,
-                if checked {
-                    c.border_focus
-                } else {
-                    c.border_weak
-                },
-            )
-            .cursor(if dlg.busy {
-                Cursor::Default
-            } else {
-                Cursor::Pointer
-            })
-            .on_press(move |s: &mut AppState| {
+        let env_row = environment_choice(
+            format!("link-several-env/{eid}"),
+            &env.label,
+            checked,
+            dlg.busy,
+            move |s| {
                 if let Some(d) = s.link_several_dialog.as_mut()
                     && !d.busy
                     && !d.selected_env_ids.remove(&eid)
                 {
                     d.selected_env_ids.insert(eid.clone());
                 }
-            })
-            .child(
-                text(env.label.clone())
-                    .font(k.ty.ui_medium)
-                    .color(c.text_strong)
-                    .grow(1.0),
-            )
-            .children(checked.then(|| icon(&ICON_CHECK, 13.0).color(c.text_accent)));
-        if !dlg.busy {
-            env_row = env_row.tab_stop(k);
-        }
+            },
+            k,
+        )
+        .py(7.0);
         env_list = env_list.child(env_row);
     }
 

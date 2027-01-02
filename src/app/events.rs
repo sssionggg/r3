@@ -13,7 +13,8 @@ use crate::client::{
 };
 use crate::protocol::{
     AuthSessionState, DiffScope, MergeOutcome, PullRequestCheck, ScriptSettings,
-    ThreadShell, TimelineItem, html_render_file_name, now_iso8601_utc, pick_initial_thread,
+    ThreadPullRequestSnapshot, ThreadShell, TimelineItem, html_render_file_name, now_iso8601_utc,
+    pick_initial_thread,
 };
 use crate::storage::{SavedEnvironment, clear_warm_cache};
 use crate::t3_connect::ClerkAuthStep;
@@ -1277,40 +1278,13 @@ impl AppState {
                 answers,
             } => {
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut() {
-                        match item {
-                            TimelineItem::UserInputRequest {
-                                request_id: rid,
-                                status: st,
-                                response_mode: rm,
-                                answered_map,
-                                ..
-                            } if rid == &request_id => {
-                                if response_mode.is_some() {
-                                    *rm = response_mode.clone();
-                                }
-                                match status.as_str() {
-                                    "resolved" => {
-                                        *st = "completed".to_owned();
-                                        if !answers.is_empty() {
-                                            *answered_map = answers.clone();
-                                        }
-                                    }
-                                    other if !other.is_empty() => *st = other.to_owned(),
-                                    _ => {}
-                                }
-                            }
-                            TimelineItem::ApprovalRequest(req) if req.request_id == request_id => {
-                                match status.as_str() {
-                                    "resolved" => req.status = "completed".to_owned(),
-                                    other if !other.is_empty() => req.status = other.to_owned(),
-                                    _ => {}
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    crate::protocol::collapse_answered_question_echo_messages(items);
+                    crate::protocol::apply_runtime_request_update(
+                        items,
+                        &request_id,
+                        &status,
+                        response_mode,
+                        answers,
+                    );
                 }
                 self.prune_answer_drafts(&thread_id);
             }
@@ -1533,15 +1507,7 @@ impl AppState {
                         self.set_notice_banner(format!("Added project \"{title}\""));
                         self.open_added_project_draft(project_id, for_draft);
                     }
-                    Err(err) => {
-                        self.add_project.pending_open_project_id = None;
-                        self.add_project.pending_open_for_draft_id = None;
-                        if self.active_modal == ActiveModal::AddProject {
-                            self.add_project.inline_error = Some(err);
-                        } else {
-                            self.set_error_banner(err);
-                        }
-                    }
+                    Err(err) => self.fail_adding_project(err),
                 }
             }
             ClientEvent::SourceControlDiscovered(result) => {
@@ -1698,15 +1664,7 @@ impl AppState {
                         self.set_notice_banner(format!("Cloning {label}…"));
                         self.open_added_project_draft(started.project_id, for_draft);
                     }
-                    Err(err) => {
-                        self.add_project.pending_open_project_id = None;
-                        self.add_project.pending_open_for_draft_id = None;
-                        if self.active_modal == ActiveModal::AddProject {
-                            self.add_project.inline_error = Some(err);
-                        } else {
-                            self.set_error_banner(err);
-                        }
-                    }
+                    Err(err) => self.fail_adding_project(err),
                 }
             }
             ClientEvent::HostPressureUpdated(pressure) => {
@@ -1768,20 +1726,7 @@ impl AppState {
                         super::master_feed::now_epoch_ms() as u64,
                     );
                 }
-                let hub_scan_items = page
-                    .items
-                    .iter()
-                    .any(|it| {
-                        matches!(
-                            it,
-                            TimelineItem::AssistantMessage {
-                                text,
-                                streaming: false,
-                                ..
-                            } if crate::hub_events::mentions_hub_event(text)
-                        )
-                    })
-                    .then(|| page.items.clone());
+                let hub_scan_items = mentions_hub_events(&page.items).then(|| page.items.clone());
                 let seq = page.snapshot_sequence;
                 let prev_seq = self.thread_sequences.get(&thread_id).copied();
                 let is_selected = self.selected_thread.as_deref() == Some(thread_id.as_str());
@@ -3821,13 +3766,7 @@ impl AppState {
                             incoming.project_id.clone(),
                         );
                         if seen.insert(key) {
-                            let existing = prior_entries.iter().find(|e| {
-                                e.number == incoming.number
-                                    && e.repository.eq_ignore_ascii_case(&incoming.repository)
-                                    && (e.project_id == incoming.project_id
-                                        || e.project_id.is_empty()
-                                        || incoming.project_id.is_empty())
-                            });
+                            let existing = prior_entries.iter().find(|e| is_same_listing(e, &incoming));
                             self.reconcile_incoming_pr_list_entry(
                                 existing,
                                 &known_merged_in_threads,
@@ -3856,13 +3795,7 @@ impl AppState {
                                 incoming.number,
                             ));
                         }
-                        let existing_idx = self.pull_requests.iter().position(|existing| {
-                            existing.number == incoming.number
-                                && existing.repository.eq_ignore_ascii_case(&incoming.repository)
-                                && (existing.project_id == incoming.project_id
-                                    || existing.project_id.is_empty()
-                                    || incoming.project_id.is_empty())
-                        });
+                        let existing_idx = self.pull_requests.iter().position(|e| is_same_listing(e, &incoming));
                         let existing_clone = existing_idx.map(|i| self.pull_requests[i].clone());
                         self.reconcile_incoming_pr_list_entry(
                             existing_clone.as_ref(),
@@ -3892,18 +3825,7 @@ impl AppState {
                 if let Some(next) = follow_next {
                     self.send_live(*next);
                 }
-                // Stable immutable ordering (`created_at DESC`, fallback `#number DESC`,
-                // `repository ASC`) so background CI/comment ticks never shuffle rows.
-                self.pull_requests.sort_by(|a, b| {
-                    match (a.created_at.is_empty(), b.created_at.is_empty()) {
-                        (false, false) => b.created_at.cmp(&a.created_at),
-                        (false, true) => std::cmp::Ordering::Less,
-                        (true, false) => std::cmp::Ordering::Greater,
-                        (true, true) => std::cmp::Ordering::Equal,
-                    }
-                    .then_with(|| b.number.cmp(&a.number))
-                    .then_with(|| a.repository.cmp(&b.repository))
-                });
+                self.pull_requests.sort_by(newest_first);
                 if !self.focused_pull_requests_loading() {
                     self.persist_warm_cache();
                     let env_id = self.environment.environment_id.clone();
@@ -4303,77 +4225,39 @@ impl AppState {
         if self.is_focused_env(env_id) {
             self.pr_follow.note_pr_fresh(&key, Instant::now());
         }
-        let apply_to_list = |list: &mut crate::tracked::TrackedVec<PullRequestEntry>| {
-            for entry in list.iter_mut() {
-                if entry.number == summary.number
-                    && entry.repository.eq_ignore_ascii_case(&summary.repository)
+        let seen = SeenPullRequest::in_entry(&summary);
+        let apply_to_list = |list: &mut [PullRequestEntry]| {
+            update_listed_entries(list, &seen, |entry| {
+                if summary.author.is_some() {
+                    entry.author = summary.author.clone();
+                }
+                entry.review_decision = summary.review_decision.clone();
+                if !summary.mergeability.is_empty()
+                    && (!summary.mergeability.eq_ignore_ascii_case("unknown")
+                        || entry.mergeability.is_empty())
                 {
-                    if is_stale_pr_update(
-                        &entry.state,
-                        &entry.updated_at,
-                        &summary.state,
-                        &summary.updated_at,
-                    ) {
-                        continue;
-                    }
-                    if !summary.title.is_empty() {
-                        entry.title = summary.title.clone();
-                    }
-                    if !summary.url.is_empty() {
-                        entry.url = summary.url.clone();
-                    }
-                    if !summary.state.is_empty() {
-                        entry.state = summary.state.clone();
-                    }
-                    entry.is_draft = summary.is_draft;
-                    if summary.author.is_some() {
-                        entry.author = summary.author.clone();
-                    }
-                    if !summary.head_branch.is_empty() {
-                        entry.head_branch = summary.head_branch.clone();
-                    }
-                    if !summary.base_branch.is_empty() {
-                        entry.base_branch = summary.base_branch.clone();
-                    }
-                    if summary.checks_state.is_some() {
-                        entry.checks_state = summary.checks_state.clone();
-                    }
-                    entry.review_decision = summary.review_decision.clone();
-                    if !summary.mergeability.is_empty()
-                        && (!summary.mergeability.eq_ignore_ascii_case("unknown")
-                            || entry.mergeability.is_empty())
-                    {
-                        entry.mergeability = summary.mergeability.clone();
-                    }
+                    entry.mergeability = summary.mergeability.clone();
+                }
+                if summary.stack.is_some() {
+                    entry.stack = summary.stack.clone();
+                }
+                if summary.additions > 0 || summary.deletions > 0 {
+                    entry.additions = summary.additions;
+                    entry.deletions = summary.deletions;
+                }
+                if seen.is_open() {
                     if summary.rebase_required.is_some() {
                         entry.rebase_required = summary.rebase_required;
                     }
-                    if summary.stack.is_some() {
-                        entry.stack = summary.stack.clone();
+                    if summary.auto_merge_enabled.is_some() {
+                        entry.auto_merge_enabled = summary.auto_merge_enabled;
                     }
-                    if summary.additions > 0 || summary.deletions > 0 {
-                        entry.additions = summary.additions;
-                        entry.deletions = summary.deletions;
+                    if summary.auto_merge_method.is_some() {
+                        entry.auto_merge_method = summary.auto_merge_method.clone();
                     }
-                    if summary.state.eq_ignore_ascii_case("open") {
-                        if summary.auto_merge_enabled.is_some() {
-                            entry.auto_merge_enabled = summary.auto_merge_enabled;
-                        }
-                        if summary.auto_merge_method.is_some() {
-                            entry.auto_merge_method = summary.auto_merge_method.clone();
-                        }
-                        entry.merge_queue = summary.merge_queue.clone();
-                    } else {
-                        entry.auto_merge_enabled = Some(false);
-                        entry.auto_merge_method = None;
-                        entry.merge_queue = None;
-                        entry.rebase_required = None;
-                    }
-                    if !summary.updated_at.is_empty() {
-                        entry.updated_at = summary.updated_at.clone();
-                    }
+                    entry.merge_queue = summary.merge_queue.clone();
                 }
-            }
+            });
         };
         if self.is_focused_env(env_id) {
             apply_to_list(&mut self.pull_requests);
@@ -4707,127 +4591,60 @@ impl AppState {
             detail.project_id.clone(),
             super::master_feed::PrSignalSnapshot::from_detail(&detail),
         );
-        let apply_detail_to_env = |prs: &mut crate::tracked::TrackedVec<PullRequestEntry>,
+        let seen = SeenPullRequest {
+            repository: &detail.repository,
+            number: detail.number,
+            url: &detail.url,
+            state: &detail.state,
+            title: &detail.title,
+            head_branch: &detail.head_branch,
+            base_branch: &detail.base_branch,
+            is_draft: detail.is_draft,
+            checks_state: fresh_checks_state.as_deref(),
+            rebase_required: detail_effective_rebase,
+            updated_at: &detail.updated_at,
+        };
+        let apply_detail_to_env = |prs: &mut [PullRequestEntry],
                                    threads: &mut [ThreadShell],
                                    archived: &mut [ThreadShell]| {
-            for entry in prs.iter_mut() {
-                if entry.number == detail.number
-                    && entry.repository.eq_ignore_ascii_case(&detail.repository)
-                {
-                    if is_stale_pr_update(
-                        &entry.state,
-                        &entry.updated_at,
-                        &detail.state,
-                        &detail.updated_at,
-                    ) {
-                        continue;
-                    }
-                    if !detail.title.is_empty() {
-                        entry.title = detail.title.clone();
-                    }
-                    if !detail.url.is_empty() {
-                        entry.url = detail.url.clone();
-                    }
-                    if !detail.state.is_empty() {
-                        entry.state = detail.state.clone();
-                    }
-                    entry.is_draft = detail.is_draft;
-                    if detail.author.is_some() {
-                        entry.author = detail.author.clone().map(Box::new);
-                    }
-                    if !detail.head_branch.is_empty() {
-                        entry.head_branch = detail.head_branch.clone();
-                    }
-                    if !detail.base_branch.is_empty() {
-                        entry.base_branch = detail.base_branch.clone();
-                    }
-                    if fresh_checks_state.is_some() {
-                        entry.checks_state = fresh_checks_state.clone();
-                    }
-                    entry.review_decision = detail.review_decision.clone();
-                    if let Some(m) = detail_effective_mergeability {
-                        entry.mergeability = m.to_owned();
-                    } else if !detail.mergeability.is_empty() && entry.mergeability.is_empty() {
-                        entry.mergeability = detail.mergeability.clone();
-                    }
-                    if entry.created_at.is_empty() && !detail.created_at.is_empty() {
-                        entry.created_at = detail.created_at.clone();
-                    }
-                    if detail.state.eq_ignore_ascii_case("open") {
-                        entry.rebase_required = detail_effective_rebase;
-                    } else {
-                        entry.rebase_required = None;
-                    }
-                    if detail.stack.is_some() {
-                        entry.stack = detail.stack.clone().map(Box::new);
-                    }
-                    entry.additions = detail.additions as u32;
-                    entry.deletions = detail.deletions as u32;
-                    if detail.state.eq_ignore_ascii_case("open") {
-                        if detail.auto_merge_enabled.is_some() {
-                            entry.auto_merge_enabled = detail.auto_merge_enabled;
-                        }
-                        entry.auto_merge_method = detail.auto_merge_method.clone();
-                        entry.merge_queue = detail.merge_queue.clone().map(Box::new);
-                    } else {
-                        entry.auto_merge_enabled = Some(false);
-                        entry.auto_merge_method = None;
-                        entry.merge_queue = None;
-                    }
-                    if !detail.updated_at.is_empty() {
-                        entry.updated_at = detail.updated_at.clone();
-                    }
+            update_listed_entries(prs, &seen, |entry| {
+                if detail.author.is_some() {
+                    entry.author = detail.author.clone().map(Box::new);
                 }
-            }
-            for thr in threads.iter_mut().chain(archived.iter_mut()) {
-                for link in &mut thr.pull_requests {
-                    if link.number == detail.number
-                        && link.repository.eq_ignore_ascii_case(&detail.repository)
-                    {
-                        let snap = link.snapshot.get_or_insert_with(Default::default);
-                        if snap
-                            .state
-                            .as_deref()
-                            .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
-                            && !detail.state.eq_ignore_ascii_case("merged")
-                        {
-                            continue;
-                        }
-                        if !detail.state.is_empty() {
-                            snap.state = Some(detail.state.clone());
-                        }
-                        if !detail.title.is_empty() {
-                            snap.title = Some(detail.title.clone());
-                        }
-                        if !detail.head_branch.is_empty() {
-                            snap.head_branch = Some(detail.head_branch.clone());
-                        }
-                        if !detail.base_branch.is_empty() {
-                            snap.base_branch = Some(detail.base_branch.clone());
-                        }
-                        snap.is_draft = Some(detail.is_draft);
-                        snap.additions = Some(detail.additions);
-                        snap.deletions = Some(detail.deletions);
-                        snap.changed_files = Some(detail.changed_files);
-                        snap.review_decision = detail.review_decision.clone();
-                        if fresh_checks_state.is_some() {
-                            snap.checks_state = fresh_checks_state.clone();
-                        }
-                        if let Some(m) = detail_effective_mergeability {
-                            snap.mergeability = Some(m.to_owned());
-                        } else if !detail.mergeability.is_empty() && snap.mergeability.is_none() {
-                            snap.mergeability = Some(detail.mergeability.clone());
-                        }
-                        if detail.state.eq_ignore_ascii_case("open") {
-                            if detail_effective_rebase.is_some() {
-                                snap.rebase_required = detail_effective_rebase;
-                            }
-                        } else {
-                            snap.rebase_required = None;
-                        }
-                    }
+                entry.review_decision = detail.review_decision.clone();
+                if let Some(m) = detail_effective_mergeability {
+                    entry.mergeability = m.to_owned();
+                } else if !detail.mergeability.is_empty() && entry.mergeability.is_empty() {
+                    entry.mergeability = detail.mergeability.clone();
                 }
-            }
+                if entry.created_at.is_empty() && !detail.created_at.is_empty() {
+                    entry.created_at = detail.created_at.clone();
+                }
+                if detail.stack.is_some() {
+                    entry.stack = detail.stack.clone().map(Box::new);
+                }
+                entry.additions = detail.additions as u32;
+                entry.deletions = detail.deletions as u32;
+                if seen.is_open() {
+                    entry.rebase_required = detail_effective_rebase;
+                    if detail.auto_merge_enabled.is_some() {
+                        entry.auto_merge_enabled = detail.auto_merge_enabled;
+                    }
+                    entry.auto_merge_method = detail.auto_merge_method.clone();
+                    entry.merge_queue = detail.merge_queue.clone().map(Box::new);
+                }
+            });
+            sync_linked_snapshots(threads, archived, &seen, |snap| {
+                snap.additions = Some(detail.additions);
+                snap.deletions = Some(detail.deletions);
+                snap.changed_files = Some(detail.changed_files);
+                snap.review_decision = detail.review_decision.clone();
+                if let Some(m) = detail_effective_mergeability {
+                    snap.mergeability = Some(m.to_owned());
+                } else if !detail.mergeability.is_empty() && snap.mergeability.is_none() {
+                    snap.mergeability = Some(detail.mergeability.clone());
+                }
+            });
         };
         if self.is_focused_env(env_id) {
             apply_detail_to_env(
@@ -5288,9 +5105,157 @@ impl AppState {
     }
 }
 
-/// Syncs a fresh `PullRequestEntry` (from `pullRequests.list` or `pullRequests.summary`) into every
-/// matching thread link snapshot so the Thread Workspace Card, Linked Pull Requests panel, and
-/// sidebar PR badges never stay stuck on stale open/failing snapshots after a PR merges or updates.
+/// Whether a finished reply pushes events to the Hub.
+pub(super) fn mentions_hub_events(items: &[TimelineItem]) -> bool {
+    items.iter().any(|it| {
+        matches!(
+            it,
+            TimelineItem::AssistantMessage { text, streaming: false, .. }
+                if crate::hub_events::mentions_hub_event(text)
+        )
+    })
+}
+
+/// Whether two listings are of one pull request in the same project, as far as they say which.
+pub(super) fn is_same_listing(a: &PullRequestEntry, b: &PullRequestEntry) -> bool {
+    a.number == b.number
+        && a.repository.eq_ignore_ascii_case(&b.repository)
+        && (a.project_id == b.project_id || a.project_id.is_empty() || b.project_id.is_empty())
+}
+
+/// Stable immutable ordering (`created_at DESC`, fallback `#number DESC`, `repository ASC`) so
+/// background CI/comment ticks never shuffle rows.
+pub(super) fn newest_first(a: &PullRequestEntry, b: &PullRequestEntry) -> std::cmp::Ordering {
+    a.created_at
+        .is_empty()
+        .cmp(&b.created_at.is_empty())
+        .then_with(|| b.created_at.cmp(&a.created_at))
+        .then_with(|| b.number.cmp(&a.number))
+        .then_with(|| a.repository.cmp(&b.repository))
+}
+
+/// What the server just said about a pull request that threads may be linked to.
+struct SeenPullRequest<'a> {
+    repository: &'a str,
+    number: u64,
+    url: &'a str,
+    state: &'a str,
+    title: &'a str,
+    head_branch: &'a str,
+    base_branch: &'a str,
+    is_draft: bool,
+    checks_state: Option<&'a str>,
+    rebase_required: Option<bool>,
+    updated_at: &'a str,
+}
+
+impl<'a> SeenPullRequest<'a> {
+    fn in_entry(entry: &'a PullRequestEntry) -> Self {
+        Self {
+            repository: &entry.repository,
+            number: entry.number,
+            url: &entry.url,
+            state: &entry.state,
+            title: &entry.title,
+            head_branch: &entry.head_branch,
+            base_branch: &entry.base_branch,
+            is_draft: entry.is_draft,
+            checks_state: entry.checks_state.as_deref(),
+            rebase_required: entry.rebase_required,
+            updated_at: &entry.updated_at,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("open")
+    }
+}
+
+/// Brings a pull request up to date in a server's list, unless the list knows something newer.
+/// What wasn't said stays as it was, and `rest` sets what depends on where it came from.
+fn update_listed_entries(
+    list: &mut [PullRequestEntry],
+    seen: &SeenPullRequest<'_>,
+    rest: impl Fn(&mut PullRequestEntry),
+) {
+    for entry in list {
+        if entry.number != seen.number
+            || !entry.repository.eq_ignore_ascii_case(seen.repository)
+            || is_stale_pr_update(&entry.state, &entry.updated_at, seen.state, seen.updated_at)
+        {
+            continue;
+        }
+        for (field, value) in [
+            (&mut entry.title, seen.title),
+            (&mut entry.url, seen.url),
+            (&mut entry.state, seen.state),
+            (&mut entry.head_branch, seen.head_branch),
+            (&mut entry.base_branch, seen.base_branch),
+            (&mut entry.updated_at, seen.updated_at),
+        ] {
+            if !value.is_empty() {
+                *field = value.to_owned();
+            }
+        }
+        entry.is_draft = seen.is_draft;
+        if let Some(checks) = seen.checks_state {
+            entry.checks_state = Some(checks.to_owned());
+        }
+        if !seen.is_open() {
+            entry.auto_merge_enabled = Some(false);
+            entry.auto_merge_method = None;
+            entry.merge_queue = None;
+            entry.rebase_required = None;
+        }
+        rest(entry);
+    }
+}
+
+/// Brings the snapshots of every thread linked to a pull request up to date, so the Thread
+/// Workspace Card, Linked Pull Requests panel, and sidebar PR badges never stay stuck on stale
+/// open/failing snapshots after a PR merges or updates. What wasn't said stays as it was, and
+/// `rest` sets what depends on where it came from.
+fn sync_linked_snapshots(
+    threads: &mut [ThreadShell],
+    archived: &mut [ThreadShell],
+    seen: &SeenPullRequest<'_>,
+    rest: impl Fn(&mut ThreadPullRequestSnapshot),
+) {
+    let links = threads.iter_mut().chain(archived).flat_map(|thr| &mut thr.pull_requests);
+    for link in links {
+        if link.number != seen.number || !link.repository.eq_ignore_ascii_case(seen.repository) {
+            continue;
+        }
+        let snap = link.snapshot.get_or_insert_with(Default::default);
+        // Never regress a merged snapshot back to open/closed.
+        if snap.state.as_deref().is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+            && !seen.state.eq_ignore_ascii_case("merged")
+        {
+            continue;
+        }
+        for (field, value) in [
+            (&mut snap.state, seen.state),
+            (&mut snap.title, seen.title),
+            (&mut snap.head_branch, seen.head_branch),
+            (&mut snap.base_branch, seen.base_branch),
+            (&mut snap.checks_state, seen.checks_state.unwrap_or_default()),
+        ] {
+            if !value.is_empty() {
+                *field = Some(value.to_owned());
+            }
+        }
+        snap.is_draft = Some(seen.is_draft);
+        if !seen.is_open() {
+            snap.rebase_required = None;
+        } else if seen.rebase_required.is_some() {
+            snap.rebase_required = seen.rebase_required;
+        }
+        rest(snap);
+    }
+}
+
+/// Syncs a fresh `PullRequestEntry` (from `pullRequests.list` or `pullRequests.summary`) into the
+/// threads linked to it.
 pub(super) fn sync_pr_entry_to_threads(
     threads: &mut [ThreadShell],
     archived: &mut [ThreadShell],
@@ -5299,60 +5264,21 @@ pub(super) fn sync_pr_entry_to_threads(
     if entry.number == 0 || entry.repository.is_empty() {
         return;
     }
-    for thr in threads.iter_mut().chain(archived.iter_mut()) {
-        for link in &mut thr.pull_requests {
-            if link.number == entry.number
-                && link.repository.eq_ignore_ascii_case(&entry.repository)
-            {
-                let snap = link.snapshot.get_or_insert_with(Default::default);
-                // Never regress a merged snapshot back to open/closed.
-                if snap
-                    .state
-                    .as_deref()
-                    .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
-                    && !entry.state.eq_ignore_ascii_case("merged")
-                {
-                    continue;
-                }
-                if !entry.state.is_empty() {
-                    snap.state = Some(entry.state.clone());
-                }
-                if !entry.title.is_empty() {
-                    snap.title = Some(entry.title.clone());
-                }
-                if !entry.head_branch.is_empty() {
-                    snap.head_branch = Some(entry.head_branch.clone());
-                }
-                if !entry.base_branch.is_empty() {
-                    snap.base_branch = Some(entry.base_branch.clone());
-                }
-                snap.is_draft = Some(entry.is_draft);
-                if entry.additions > 0 || entry.deletions > 0 {
-                    snap.additions = Some(entry.additions as usize);
-                    snap.deletions = Some(entry.deletions as usize);
-                }
-                if entry.review_decision.is_some() || !entry.state.eq_ignore_ascii_case("open") {
-                    snap.review_decision = entry.review_decision.clone();
-                }
-                if entry.checks_state.is_some() {
-                    snap.checks_state = entry.checks_state.clone();
-                }
-                if !entry.mergeability.is_empty()
-                    && (!entry.mergeability.eq_ignore_ascii_case("unknown")
-                        || snap.mergeability.is_none())
-                {
-                    snap.mergeability = Some(entry.mergeability.clone());
-                }
-                if entry.state.eq_ignore_ascii_case("open") {
-                    if entry.rebase_required.is_some() {
-                        snap.rebase_required = entry.rebase_required;
-                    }
-                } else {
-                    snap.rebase_required = None;
-                }
-            }
+    let seen = SeenPullRequest::in_entry(entry);
+    sync_linked_snapshots(threads, archived, &seen, |snap| {
+        if entry.additions > 0 || entry.deletions > 0 {
+            snap.additions = Some(entry.additions as usize);
+            snap.deletions = Some(entry.deletions as usize);
         }
-    }
+        if entry.review_decision.is_some() || !seen.is_open() {
+            snap.review_decision = entry.review_decision.clone();
+        }
+        if !entry.mergeability.is_empty()
+            && (!entry.mergeability.eq_ignore_ascii_case("unknown") || snap.mergeability.is_none())
+        {
+            snap.mergeability = Some(entry.mergeability.clone());
+        }
+    });
 }
 
 pub(super) fn reconcile_incoming_pr_list_entry_with_detail(

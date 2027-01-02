@@ -397,11 +397,41 @@ fn workspace_field(s: &AppState, k: &Kit) -> El {
     // A long path goes over several lines.
     .shrink()
 }
+/// Warns about what a task may do while nobody is watching.
+fn access_warning(detail: impl Into<String>, k: &Kit) -> El {
+    let c = &k.c;
+    row()
+        .key("sched-access-warning")
+        .w_full()
+        .gap(8.0)
+        .px(10.0)
+        .py(8.0)
+        .items_start()
+        .radius(k.radius.sm)
+        .fill(c.warning.fg.alpha(0.06))
+        .border(1.0, c.warning.fg.alpha(0.35))
+        .child(
+            row()
+                .h(k.ty.small.line_height)
+                .shrink_by(0.0)
+                .center_y()
+                .child(icon(&ICON_ALERT, 13.0).color(c.warning.fg)),
+        )
+        .child(
+            text(detail.into())
+                .font(k.ty.small)
+                .color(c.text_base)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
 
 /// What the task's agent may do while nobody watches it.
 fn access_field(s: &AppState, k: &Kit) -> El {
     let k = &solid(k);
-    let c = &k.c;
     if let Some(bound_tid) = s.edited_task_bound_thread_id() {
         let bound = s.edited_task_bound_thread();
         let thread_name = bound
@@ -441,32 +471,7 @@ fn access_field(s: &AppState, k: &Kit) -> El {
             ),
         };
         let body = if warn {
-            row()
-                .key("sched-access-warning")
-                .w_full()
-                .gap(8.0)
-                .px(10.0)
-                .py(8.0)
-                .items_start()
-                .radius(k.radius.sm)
-                .fill(c.warning.fg.alpha(0.06))
-                .border(1.0, c.warning.fg.alpha(0.35))
-                .child(
-                    row()
-                        .h(k.ty.small.line_height)
-                        .shrink_by(0.0)
-                        .center_y()
-                        .child(icon(&ICON_ALERT, 13.0).color(c.warning.fg)),
-                )
-                .child(
-                    text(detail)
-                        .font(k.ty.small)
-                        .color(c.text_base)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .wrap(),
-                )
+            access_warning(detail, k)
         } else {
             note(detail, k)
         };
@@ -491,35 +496,11 @@ fn access_field(s: &AppState, k: &Kit) -> El {
     // A mode this version doesn't know is none of the choices, and is sent back as it is.
     let picked = options.iter().map(|(mode, ..)| *mode).find(|mode| *mode == picked).unwrap_or("");
     let what = match picked {
-        "full-access" => row()
-            .key("sched-access-warning")
-            .w_full()
-            .gap(8.0)
-            .px(10.0)
-            .py(8.0)
-            .items_start()
-            .radius(k.radius.sm)
-            .fill(c.warning.fg.alpha(0.06))
-            .border(1.0, c.warning.fg.alpha(0.35))
-            .child(
-                row()
-                    .h(k.ty.small.line_height)
-                    .shrink_by(0.0)
-                    .center_y()
-                    .child(icon(&ICON_ALERT, 13.0).color(c.warning.fg)),
-            )
-            .child(
-                text(
-                    "This task runs unattended with full access: its agent can run any command \
-                     and change any file on the server without asking you.",
-                )
-                .font(k.ty.small)
-                .color(c.text_base)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .wrap(),
-            ),
+        "full-access" => access_warning(
+            "This task runs unattended with full access: its agent can run any command \
+             and change any file on the server without asking you.",
+            k,
+        ),
         "auto" => note(
             "Routine actions are approved where the provider supports that. Others wait for you.",
             k,

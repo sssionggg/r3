@@ -1156,7 +1156,6 @@ fn asks(run: &str) -> WorkflowRunsSnapshot {
                 "data": { "body": "All **checks** passed." },
                 "links": [{ "label": "Build log", "url": "https://ci.example.com/1" }],
             }),
-            asked_at: String::new(),
         }],
         ..WorkflowRunsSnapshot::default()
     }

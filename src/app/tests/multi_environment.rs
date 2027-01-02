@@ -1751,10 +1751,7 @@ fn hub_tab_preservation_access_clearing_frozen_peer_link_trouble_rank_and_pr_job
     // 2. Access Settings clears `last_created_pairing` and `confirming_revoke_others` on env switch!
     rt.update(|s, _| {
         s.last_created_pairing = Some(crate::protocol::AuthPairingCredentialResult {
-            id: "pair-1".to_owned(),
             credential: "SECRET-PAIR-CODE".to_owned(),
-            label: Some("Laptop".to_owned()),
-            expires_at: "2026-12-28T00:00:00Z".to_owned(),
             purpose: None,
             access: None,
         });
@@ -1921,7 +1918,6 @@ fn hot_swap_clears_handoff_unsubscribes_suggestions_and_routes_background_tier2_
             snapshot_sequence: 7,
             projects: vec![project("p-studio", "studio")],
             threads: vec![thread("studio-1", "p-studio", "Studio thread", 11)],
-            archived_threads: Vec::new(),
             older_settled: Some(crate::protocol::OlderSettledSummary {
                 before: "2026-12-01T00:00:00Z".to_owned(),
                 as_of_sequence: 7,

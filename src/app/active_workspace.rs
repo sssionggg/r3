@@ -369,7 +369,6 @@ impl AppState {
                 name: name.clone(),
                 current: true,
                 is_default: false,
-                is_remote: Some(false),
             },
         );
         if let Some(status) = self.vcs_status.as_mut() {

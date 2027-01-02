@@ -39,7 +39,7 @@ use crate::protocol::{
 use crate::t3_connect::{DpopKeyPair, PersistedCloudAccount, T3ConnectConfig};
 
 use self::browser_stream::{BrowserStream, Login};
-use self::http::{set_nonblocking, set_read_timeout};
+use self::http::{UpgradedTransport, set_nonblocking, set_read_timeout};
 use self::outbox::Outbox;
 use self::worker::worker_loop;
 
@@ -736,7 +736,7 @@ impl Session {
 
     /// Relaxes the blocking socket read timeout while idle so the worker loop stops waking at
     /// 200 Hz when no frames or commands are moving, while snapping back to 5 ms on activity.
-    #[allow(dead_code)]
+    #[cfg(not(unix))]
     pub(super) fn tune_idle_read_timeout(&mut self, now: Instant) {
         if self.only_threads {
             return;
@@ -1611,34 +1611,43 @@ impl Session {
     /// `environment_id` (e.g., Relay -> learned LAN upgrade or LAN -> Relay failover), keeping
     /// outbox, subscriptions, terminal, browser stream, and user workspace intact!
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn swap_transport_in_place(
+    /// Moves the live session over to a route that was just opened, keeping its workspace state.
+    fn adopt_route(
         &mut self,
-        next_agent: ureq::Agent,
-        next_base_url: String,
-        next_ws_base_url: Option<String>,
-        next_auth: SessionAuth,
-        next_ws: WebSocket<MaybeTlsStream<TcpStream>>,
-        next_connection_method: &'static str,
-        next_route_id: String,
+        next: UpgradedTransport,
+        route_id: String,
+        refused_route_ids: Vec<String>,
+        sink: &EventSink,
     ) {
         self.asset_download_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(mut old_ws) = self.ws.take() {
             set_nonblocking(&old_ws, false);
             let _ = old_ws.close(None);
         }
-        self.agent = next_agent;
-        self.base_url = next_base_url;
-        self.ws_base_url = next_ws_base_url;
-        self.auth = next_auth;
-        self.connection_method = next_connection_method;
-        self.active_route_id = Some(next_route_id);
-        self.ws = Some(next_ws);
+        self.agent = next.agent;
+        self.base_url = next.base_url.clone();
+        self.ws_base_url = next.ws_base_url;
+        self.auth = next.auth;
+        self.connection_method = next.connection_method;
+        self.active_route_id = Some(route_id.clone());
+        self.refused_route_ids = refused_route_ids.clone();
+        self.ws = Some(next.ws);
         self.reconnect_at = None;
         self.reconnect_attempts = 0;
         self.reset_ws_transport_state();
         self.set_background_mode(self.background);
         self.renew_browser();
         self.resubscribe_all_streams();
+        sink.emit(ClientEvent::RouteUpgraded {
+            route_id: route_id.clone(),
+            base_url: next.base_url,
+            via_t3_connect: next.via_t3_connect,
+            paired_over_https: next.paired_over_https,
+        });
+        sink.emit(ClientEvent::RouteStatusUpdated {
+            active_route_id: Some(route_id),
+            refused_route_ids,
+        });
     }
 
     pub(super) fn schedule_reconnect(&mut self) {

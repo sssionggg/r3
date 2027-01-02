@@ -4,8 +4,10 @@ mod active_workspace;
 mod add_project;
 mod attention;
 mod automations;
+mod base_picker;
 mod browser;
 mod commit;
+mod composer_menu;
 mod composer_state;
 mod confirm_delete;
 mod confirm_rollback;
@@ -35,6 +37,7 @@ mod palette;
 mod panels;
 mod pr_follow;
 mod pr_multi_env;
+mod pr_projects;
 mod pr_review;
 mod quit_hold;
 mod read_state;
@@ -72,6 +75,7 @@ pub use automations::{
     TaskForm, TaskRepeat, TaskWorkspace, WorkflowDefinitionsState, WorkflowReply,
     workflow_reason_key,
 };
+pub use base_picker::{BasePicker, BasePr};
 pub use browser::{BROWSER_ADDRESS, BROWSER_PAGE, Browser, OpenPage, PageStage, page_fit};
 pub use commit::{COMMIT_MESSAGE_FIELD, GitAction};
 pub use confirm_delete::DeleteTarget;
@@ -110,7 +114,7 @@ pub use issue_detail::{IssueView, issue_identity};
 pub use message_drafts::ComposerContent;
 pub use open_file::{FileNameSearch, name_and_line};
 pub use other_servers::{OtherServer, OtherServers, Reach, ThreadElsewhere};
-pub use palette::handle_key;
+pub use palette::{handle_key, master_new_work_shortcut, step_out_of_master_new_work};
 pub use panels::TERMINAL_DRAWER_H;
 pub use pr_multi_env::{EnvIssue, EnvPr};
 pub use pr_review::{
@@ -639,8 +643,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pr_confirm_close: Option<String>,
     pub pr_viewers: HashMap<String, String>,
     pub pull_requests: crate::tracked::TrackedVec<PullRequestEntry>,
-    pub(super) pr_project_index: std::cell::RefCell<Option<(u64, panels::PrProjectIndex)>>,
-    pub(super) pr_project_index_pinned: Cell<bool>,
+    /// The lookup tables of each server, with a fingerprint of what they were made from.
+    pr_project_indexes: std::cell::RefCell<HashMap<String, (u64, pr_projects::PrProjectIndex)>>,
+    pr_project_index_pinned: Cell<bool>,
     pub issues: crate::tracked::TrackedVec<IssueEntry>,
     /// The issue open on the page.
     pub issue_view: Option<IssueView>,
@@ -756,9 +761,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// immediately surface at the top of the thread context menu's group picker.
     pub recent_group_ids: Vec<String>,
     pub draft_hero_project_menu_open: bool,
-    pub draft_hero_base_menu_open: bool,
-    pub draft_hero_base_search: TextEdit,
-    pub draft_hero_base_cursor: usize,
+    pub draft_hero_base: BasePicker,
     pub scratch_workspace_root: Option<String>,
     pub new_projects_root: Option<String>,
     pub add_project_base_directory: Option<String>,
@@ -1798,9 +1801,7 @@ impl AppState {
         let norm = env_catalog::normalize_origin(url)
             .unwrap_or_else(|| url.trim_end_matches('/').to_owned());
         let parent_url = persisted
-            .environment_catalog
-            .iter()
-            .find(|c| c.environment_id == env_id)
+            .catalog_entry(env_id)
             .and_then(|cat| {
                 let matched = cat.routes.iter().find(|r| {
                     r.learned
@@ -2020,7 +2021,6 @@ impl AppState {
                 ThreadHistoryState {
                     has_more: has_more_history && history_cursor.is_some(),
                     cursor: history_cursor,
-                    loading: false,
                     ..ThreadHistoryState::default()
                 },
             );

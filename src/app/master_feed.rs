@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::attention::{AttentionItem, AttentionKind};
-use super::types::{
-    ComposerMenuAction, ComposerMenuItem, ComposerTrigger, ComposerTriggerKind,
-};
+use super::base_picker::{BasePicker, BasePr, BasePrList, base_pr_matches, base_ref_candidates};
+use super::composer_menu::{AppCommand, ComposerMenu, detect_trigger_in_edit};
+use super::types::{ComposerMenuAction, ComposerMenuItem, ComposerTrigger, ComposerTriggerKind};
 use super::work_news::{EnvThreadKey, Why};
 use super::{
     ActiveModal, AppState, ComposerAttachment, ComposerAttachmentStatus, Reach, WorkspaceTab,
@@ -63,6 +63,20 @@ pub(crate) struct CachedTakeaway {
     pub stamp: String,
     pub assistant: Option<String>,
     pub plan: Option<String>,
+}
+
+impl CachedTakeaway {
+    /// What a timeline comes down to, if it has a reply or a plan. Without a `stamp` it is taken
+    /// again once the thread is done or loaded.
+    fn from_items(items: &[TimelineItem], stamp: Option<String>) -> Option<Self> {
+        let assistant = extract_assistant_takeaway_from_items(items);
+        let plan = extract_plan_takeaway_from_items(items);
+        (assistant.is_some() || plan.is_some()).then(|| Self {
+            stamp: stamp.unwrap_or_else(|| INCOMPLETE_TAKEAWAY_STAMP.to_owned()),
+            assistant,
+            plan,
+        })
+    }
 }
 
 fn strip_markdown_inline(stripped: &str) -> String {
@@ -489,6 +503,19 @@ pub(crate) fn norm_env_id(env_id: &str) -> String {
     }
 }
 
+/// When a thread's last run ended, or else when it last changed.
+fn completed_ms_of(thr: &ThreadShell) -> Option<i64> {
+    thr.latest_result_completed_at()
+        .or(thr.latest_run_completed_at.as_deref())
+        .and_then(parse_iso8601_utc_ms)
+        .or_else(|| {
+            let message = thr.latest_visible_message.as_deref()?;
+            parse_iso8601_utc_ms(&message.updated_at)
+        })
+        .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+        .or_else(|| parse_iso8601_utc_ms(&thr.created_at))
+}
+
 fn running_sort_ms_for_thread(thr: &ThreadShell, fallback_ms: i64) -> i64 {
     thr.activity_run_started_at
         .as_deref()
@@ -562,6 +589,9 @@ pub struct MasterSheetLayer {
     pub pr: Option<Box<crate::protocol::ResolvedThreadPr>>,
 }
 
+/// How many sheets lie on top of each other at most.
+const MAX_SHEETS: usize = 4;
+
 impl MasterSheetLayer {
     pub fn thread(id: u64, env_id: String, thread_id: String, show_diff: bool) -> Self {
         Self {
@@ -620,6 +650,13 @@ impl MasterSheetLayer {
             reply_input: crate::composer_md::new_edit(""),
             steer: false,
             pr: None,
+        }
+    }
+
+    /// Switches a thread's sheet between its conversation and its diff.
+    fn set_show_diff(&mut self, show: bool) {
+        if let MasterSheetKind::Thread { show_diff, .. } = &mut self.kind {
+            *show_diff = show;
         }
     }
 
@@ -802,9 +839,7 @@ pub struct MasterNewWorkPopupState {
     pub attachments: Vec<ComposerAttachment>,
     pub drop_hover: bool,
     pub project_menu_open: bool,
-    pub base_menu_open: bool,
-    pub base_search: rune::TextEdit,
-    pub base_cursor: usize,
+    pub base: BasePicker,
     pub env_menu_open: bool,
     pub pending_scratch_req: Option<(String, String)>,
     pub vcs_refs: HashMap<(String, String), Vec<VcsRef>>,
@@ -822,9 +857,7 @@ impl Default for MasterNewWorkPopupState {
             attachments: Vec::new(),
             drop_hover: false,
             project_menu_open: false,
-            base_menu_open: false,
-            base_search: rune::TextEdit::new(""),
-            base_cursor: 0,
+            base: BasePicker::default(),
             env_menu_open: false,
             pending_scratch_req: None,
             vcs_refs: HashMap::new(),
@@ -840,14 +873,12 @@ impl Default for MasterNewWorkPopupState {
 impl MasterNewWorkPopupState {
     pub fn close_submenus(&mut self) {
         self.project_menu_open = false;
-        self.base_menu_open = false;
-        self.base_search = rune::TextEdit::new("");
-        self.base_cursor = 0;
+        self.base.close();
         self.env_menu_open = false;
     }
 
     pub fn has_open_submenu(&self) -> bool {
-        self.project_menu_open || self.base_menu_open || self.env_menu_open
+        self.project_menu_open || self.base.open || self.env_menu_open
     }
 
     pub fn reset_menu_state(&mut self) {
@@ -1635,6 +1666,35 @@ impl MasterFeedState {
         self.bump();
     }
 
+    /// Makes the sheet that `make` builds the only open one. It gets the id of the bottom one, so
+    /// that going sideways from thread to thread doesn't slide in a new shell.
+    fn replace_sheets(&mut self, make: impl FnOnce(u64) -> MasterSheetLayer) {
+        let id = self
+            .sheet_stack
+            .first()
+            .map(|l| l.id)
+            .unwrap_or_else(|| self.alloc_sheet_id());
+        self.sheet_stack = vec![make(id)];
+    }
+
+    /// Puts a sheet on top of the open ones, and lets go of the bottom one if there are too many.
+    fn push_sheet(&mut self, make: impl FnOnce(u64) -> MasterSheetLayer) {
+        if self.sheet_stack.len() >= MAX_SHEETS {
+            self.sheet_stack.remove(0);
+        }
+        let id = self.alloc_sheet_id();
+        self.sheet_stack.push(make(id));
+    }
+
+    /// Closes the sheets above the first `keep`. Without any left, Hub isn't docked anymore.
+    pub(super) fn keep_sheets(&mut self, keep: usize) {
+        self.sheet_stack.truncate(keep);
+        if self.sheet_stack.is_empty() {
+            self.hub_dock_resizing = false;
+            self.hub_dock_drag_prev = None;
+        }
+    }
+
     pub fn close_pr_picker(&mut self) {
         if self.pr_picker.take().is_some() {
             self.bump();
@@ -2107,6 +2167,47 @@ pub(crate) fn forget_master_stream_env_on_disk(env_id: &str) {
             && let Ok(bytes) = serde_json::to_vec(&saved)
         {
             let _ = write_private_atomic(&path, &bytes);
+        }
+    }
+}
+
+/// What the entries of one thread come to, on the way to its row in the Hub.
+struct ThreadAcc {
+    env_id: String,
+    thread_id: String,
+    pr_flips: Vec<(String, u64, PrFlipKind)>,
+    decide_event_ms: Option<i64>,
+    finish_count: u32,
+    sort_ms: i64,
+    woke_at_ms: Option<i64>,
+    has_woke_entry: bool,
+    has_meaningful_ts: bool,
+    anchor: Option<String>,
+    is_seeded: bool,
+    primary_entry_id: String,
+    entry_ids: Vec<String>,
+    batch_group_id: Option<String>,
+    batch_group_name: Option<String>,
+}
+
+impl ThreadAcc {
+    fn new(env: &str, thread_id: &str, entry_id: String, sort_ms: i64) -> Self {
+        Self {
+            env_id: env.to_owned(),
+            thread_id: thread_id.to_owned(),
+            pr_flips: Vec::new(),
+            decide_event_ms: None,
+            finish_count: 0,
+            sort_ms,
+            woke_at_ms: None,
+            has_woke_entry: false,
+            has_meaningful_ts: true,
+            anchor: None,
+            is_seeded: false,
+            entry_ids: vec![entry_id.clone()],
+            primary_entry_id: entry_id,
+            batch_group_id: None,
+            batch_group_name: None,
         }
     }
 }
@@ -2952,38 +3053,34 @@ impl AppState {
                 .pr_absent_from_open
                 .insert(global_key.clone());
         }
-        let already_merged_entry = self.master_feed.entries.iter().any(|e| {
-            matches!(
-                &e.kind,
-                MasterFeedKind::PrChanged {
-                    repository: r,
-                    number: n,
-                    change: PrFlipKind::Merged,
-                } if *n == number && r.eq_ignore_ascii_case(repository)
-            )
-        });
+        let already_merged_entry = self.has_merged_pr_entry(repository, number);
         let prev = self.master_feed.pr_snapshots.insert(key, next);
         let global_prev = self
             .master_feed
             .pr_global_snapshots
             .insert(global_key, next);
 
-        let mut added = false;
         let superseded = self.supersede_stale_pr_entries(repository, number, next);
-        if next.merged
+        let just_merged = next.merged
             && !prev.is_some_and(|p| p.merged)
             && !global_prev.is_some_and(|gp| gp.merged)
-            && !already_merged_entry
-        {
+            && !already_merged_entry;
+        self.finish_pr_note(&env, repository, number, just_merged, superseded);
+    }
+
+    /// Adds the row of a pull request that was `just_merged`, and saves the feed if it changed.
+    fn finish_pr_note(
+        &mut self,
+        env: &str,
+        repository: &str,
+        number: u64,
+        just_merged: bool,
+        superseded: bool,
+    ) {
+        let added = just_merged && {
             let anchor = self.latest_master_turn_anchor();
-            added = self.emit_master_pr_flip(
-                &env,
-                repository,
-                number,
-                PrFlipKind::Merged,
-                anchor,
-            );
-        }
+            self.emit_master_pr_flip(env, repository, number, PrFlipKind::Merged, anchor)
+        };
         if added || superseded {
             self.master_feed.prune(now_epoch_ms());
             self.master_feed.mark_dirty();
@@ -3013,16 +3110,7 @@ impl AppState {
         let env = norm_env_id(env_id.unwrap_or(&self.environment.environment_id));
         let repo_lower = repository.to_ascii_lowercase();
         let global_key = (repo_lower.clone(), number);
-        let already_merged_entry = self.master_feed.entries.iter().any(|e| {
-            matches!(
-                &e.kind,
-                MasterFeedKind::PrChanged {
-                    repository: r,
-                    number: n,
-                    change: PrFlipKind::Merged,
-                } if *n == number && r.eq_ignore_ascii_case(repository)
-            )
-        });
+        let already_merged_entry = self.has_merged_pr_entry(repository, number);
         let snap = PrSignalSnapshot {
             is_open: false,
             merged,
@@ -3049,23 +3137,21 @@ impl AppState {
         }
         self.master_feed.pr_absent_from_open.insert(global_key);
         let superseded = self.supersede_non_merged_pr_entries(&repo_lower, number);
-        let mut added = false;
-        if emit_receipt && merged && !already_merged_entry && !prev_global_merged {
-            let anchor = self.latest_master_turn_anchor();
-            added = self.emit_master_pr_flip(
-                &env,
-                repository,
-                number,
-                PrFlipKind::Merged,
-                anchor,
-            );
-        }
-        if added || superseded {
-            self.master_feed.prune(now_epoch_ms());
-            self.master_feed.mark_dirty();
-        } else {
-            self.master_feed.bump();
-        }
+        let just_merged = emit_receipt && merged && !already_merged_entry && !prev_global_merged;
+        self.finish_pr_note(&env, repository, number, just_merged, superseded);
+    }
+
+    fn has_merged_pr_entry(&self, repository: &str, number: u64) -> bool {
+        self.master_feed.entries.iter().any(|e| {
+            matches!(
+                &e.kind,
+                MasterFeedKind::PrChanged {
+                    repository: r,
+                    number: n,
+                    change: PrFlipKind::Merged,
+                } if *n == number && r.eq_ignore_ascii_case(repository)
+            )
+        })
     }
 
     fn has_active_non_merged_pr_entry(&self, repository: &str, number: u64) -> bool {
@@ -3441,21 +3527,9 @@ impl AppState {
         }
         let synthetic = linked.is_none().then(|| crate::protocol::ResolvedThreadPr {
             project_id: thr.map(|t| t.project_id.clone()).unwrap_or_default(),
-            host: None,
             repository: repo.to_owned(),
             number,
-            url: String::new(),
-            state: None,
-            is_draft: false,
-            title: None,
-            head_branch: None,
-            base_branch: None,
-            checks_state: None,
-            review_decision: None,
-            mergeability: None,
-            rebase_required: None,
-            additions: None,
-            deletions: None,
+            ..Default::default()
         });
         let pr_ref = linked.or(synthetic.as_ref())?;
         let src = self.resolve_live_thread_pr_sources_in_env(Some(env_id), thr, pr_ref);
@@ -3755,39 +3829,9 @@ impl AppState {
                 if self.is_thread_running_for_hq(env, thr) {
                     return None;
                 }
-                let completed_ms = thr
-                    .latest_result_completed_at()
-                    .or(thr.latest_run_completed_at.as_deref())
-                    .and_then(parse_iso8601_utc_ms)
-                    .or_else(|| {
-                        thr.latest_visible_message
-                            .as_deref()
-                            .and_then(|m| parse_iso8601_utc_ms(&m.updated_at))
-                    })
-                    .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
-                    .or_else(|| parse_iso8601_utc_ms(&thr.created_at))
-                    .unwrap_or(now_ms);
+                let completed_ms = completed_ms_of(thr).unwrap_or(now_ms);
                 let run_id = thr.latest_run_id.as_deref();
-                let already = self.master_feed.entries.iter().any(|e| {
-                    if !e.dismissed || e.env_id != *env || e.thread_id != *tid {
-                        return false;
-                    }
-                    match &e.kind {
-                        MasterFeedKind::Finished { run_id: entry_run, .. }
-                        | MasterFeedKind::Failed { run_id: entry_run }
-                        | MasterFeedKind::PlanReady { run_id: entry_run } => {
-                            if let (Some(er), Some(tr)) = (entry_run.as_deref(), run_id) {
-                                er == tr
-                            } else {
-                                e.happened_ms >= completed_ms
-                            }
-                        }
-                        MasterFeedKind::PrChanged { .. } | MasterFeedKind::Woke { .. } => {
-                            e.happened_ms >= completed_ms
-                        }
-                        _ => false,
-                    }
-                });
+                let already = self.is_run_dismissed(env, tid, run_id, completed_ms);
                 (!already).then(|| (env.clone(), tid.clone(), run_id.map(str::to_owned), completed_ms))
             })
             .collect();
@@ -4085,6 +4129,18 @@ impl AppState {
         }
     }
 
+    /// The pointer came over a row, or left it. By the time it left, another one may have it.
+    pub fn hover_master_row(&mut self, env_id: &str, id: &str, over: bool) {
+        let is_hovered = self
+            .master_feed
+            .hovered_row_key
+            .as_ref()
+            .is_some_and(|(env, row_id)| env == env_id && row_id == id);
+        if over != is_hovered {
+            self.set_master_hovered_row(over.then(|| (env_id.to_owned(), id.to_owned())));
+        }
+    }
+
     pub fn set_master_stream_hovered(&mut self, hovered: bool) {
         if self.master_feed.stream_hover_frozen == hovered {
             return;
@@ -4299,60 +4355,64 @@ impl AppState {
         items: &[TimelineItem],
         shell_hint: Option<&ThreadShell>,
     ) {
-        let assistant = extract_assistant_takeaway_from_items(items);
-        let plan = extract_plan_takeaway_from_items(items);
-        if assistant.is_none() && plan.is_none() {
-            return;
-        }
         let env = norm_env_id(env_id);
-        let live_thr = self.thread_in_env(&env, thread_id);
-        let thr = live_thr.or(shell_hint);
-        let stamp = match thr {
-            Some(t) if t.is_working_or_waiting() => INCOMPLETE_TAKEAWAY_STAMP.to_owned(),
-            Some(t) => thread_preview_stamp(t),
-            None => INCOMPLETE_TAKEAWAY_STAMP.to_owned(),
-        };
-        if self.master_feed.store_takeaway(
-            &env,
-            thread_id,
-            CachedTakeaway {
-                stamp,
-                assistant,
-                plan,
-            },
-        ) {
+        let thread = self.thread_in_env(&env, thread_id).or(shell_hint);
+        let stamp = thread.filter(|t| !t.is_working_or_waiting()).map(thread_preview_stamp);
+        let takeaway = CachedTakeaway::from_items(items, stamp);
+        self.keep_takeaway(&env, thread_id, takeaway);
+    }
+
+    fn keep_takeaway(&mut self, env: &str, thread_id: &str, takeaway: Option<CachedTakeaway>) {
+        if let Some(takeaway) = takeaway
+            && self.master_feed.store_takeaway(env, thread_id, takeaway)
+        {
             self.master_feed.bump();
         }
+    }
+
+    /// Whether the user hid what a thread's run came to, or something of the thread after it.
+    fn is_run_dismissed(
+        &self,
+        env: &str,
+        thread_id: &str,
+        run_id: Option<&str>,
+        completed_ms: i64,
+    ) -> bool {
+        self.master_feed.entries.iter().any(|e| {
+            if !e.dismissed || e.env_id != env || e.thread_id != thread_id {
+                return false;
+            }
+            match &e.kind {
+                MasterFeedKind::Finished { run_id: entry_run, .. }
+                | MasterFeedKind::Failed { run_id: entry_run }
+                | MasterFeedKind::PlanReady { run_id: entry_run } => {
+                    if let (Some(er), Some(tr)) = (entry_run.as_deref(), run_id) {
+                        er == tr
+                    } else {
+                        e.happened_ms >= completed_ms
+                    }
+                }
+                MasterFeedKind::PrChanged { .. } | MasterFeedKind::Woke { .. } => {
+                    e.happened_ms >= completed_ms
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Snapshots `(env_id, thread_id)`'s current in-memory timeline or cached page into
     /// `takeaway_cache`, marking the stamp incomplete if the slice is stale or still running.
     pub(crate) fn record_thread_takeaway_from_env_slice(&mut self, env_id: &str, thread_id: &str) {
         let env = norm_env_id(env_id);
+        let stamp = self
+            .thread_in_env(&env, thread_id)
+            .filter(|t| {
+                !t.is_working_or_waiting() && !self.timeline_slice_is_stale_for_thread(&env, t)
+            })
+            .map(thread_preview_stamp);
         let slice = self.timeline_slice_in_env(&env, thread_id);
-        let assistant = extract_assistant_takeaway_from_items(slice);
-        let plan = extract_plan_takeaway_from_items(slice);
-        if assistant.is_none() && plan.is_none() {
-            return;
-        }
-        let stamp = match self.thread_in_env(&env, thread_id) {
-            Some(t) if t.is_working_or_waiting() || self.timeline_slice_is_stale_for_thread(&env, t) => {
-                INCOMPLETE_TAKEAWAY_STAMP.to_owned()
-            }
-            Some(t) => thread_preview_stamp(t),
-            None => INCOMPLETE_TAKEAWAY_STAMP.to_owned(),
-        };
-        if self.master_feed.store_takeaway(
-            &env,
-            thread_id,
-            CachedTakeaway {
-                stamp,
-                assistant,
-                plan,
-            },
-        ) {
-            self.master_feed.bump();
-        }
+        let takeaway = CachedTakeaway::from_items(slice, stamp);
+        self.keep_takeaway(&env, thread_id, takeaway);
     }
 
     /// Recomputes or clears `(env_id, thread_id)`'s cached takeaway after an item or run is
@@ -4396,14 +4456,7 @@ impl AppState {
         if let Some(thr) = self.thread_in_env(&env, thread_id)
             && let Some(linked) = thr.active_pull_requests().into_iter().next()
         {
-            let prs: &[PullRequestEntry] = if is_focused {
-                self.pull_requests.as_slice()
-            } else {
-                self.other_servers
-                    .get(&env)
-                    .map(|o| o.live.pull_requests.as_slice())
-                    .unwrap_or(&[])
-            };
+            let prs = self.pull_requests_in_env(&env);
             if let Some(pr) = prs.iter().find(|p| {
                 p.number == linked.number && p.repository.eq_ignore_ascii_case(&linked.repository)
             }) && (pr.additions > 0 || pr.deletions > 0)
@@ -5074,24 +5127,6 @@ impl AppState {
 
         // Consolidate stream entries strictly to 1 row per `(env_id, thread_id)`, separating
         // settled threads and merged PRs into receipts.
-        struct ThreadAcc {
-            env_id: String,
-            thread_id: String,
-            pr_flips: Vec<(String, u64, PrFlipKind)>,
-            decide_event_ms: Option<i64>,
-            finish_count: u32,
-            sort_ms: i64,
-            woke_at_ms: Option<i64>,
-            has_woke_entry: bool,
-            has_meaningful_ts: bool,
-            anchor: Option<String>,
-            is_seeded: bool,
-            primary_entry_id: String,
-            entry_ids: Vec<String>,
-            batch_group_id: Option<String>,
-            batch_group_name: Option<String>,
-        }
-
         let mut thread_accs: HashMap<(String, String), ThreadAcc> = HashMap::new();
         let mut raw_receipts: Vec<(HqReceiptItem, Option<String>, bool)> = Vec::new();
 
@@ -5167,21 +5202,11 @@ impl AppState {
             let is_seed = e.id.starts_with("seed/");
             let key = (env.clone(), e.thread_id.clone());
             let acc = thread_accs.entry(key).or_insert_with(|| ThreadAcc {
-                env_id: env.clone(),
-                thread_id: e.thread_id.clone(),
-                pr_flips: Vec::new(),
-                decide_event_ms: None,
-                finish_count: 0,
-                sort_ms: e.happened_ms,
-                woke_at_ms: None,
-                has_woke_entry: false,
                 has_meaningful_ts: !is_ready_only,
                 anchor: e.after_master_msg_id.clone(),
                 is_seeded: is_seed,
-                primary_entry_id: e.id.clone(),
                 entry_ids: Vec::new(),
-                batch_group_id: None,
-                batch_group_name: None,
+                ..ThreadAcc::new(&env, &e.thread_id, e.id.clone(), e.happened_ms)
             });
             acc.entry_ids.push(e.id.clone());
             if !is_seed {
@@ -5258,27 +5283,7 @@ impl AppState {
             if super::read_state::is_marked_unread(thr) {
                 return false;
             }
-            let run_id = thr.latest_run_id.as_deref();
-            self.master_feed.entries.iter().any(|e| {
-                if !e.dismissed || e.env_id != env || e.thread_id != thr.id {
-                    return false;
-                }
-                match &e.kind {
-                    MasterFeedKind::Finished { run_id: entry_run, .. }
-                    | MasterFeedKind::Failed { run_id: entry_run }
-                    | MasterFeedKind::PlanReady { run_id: entry_run } => {
-                        if let (Some(er), Some(tr)) = (entry_run.as_deref(), run_id) {
-                            er == tr
-                        } else {
-                            e.happened_ms >= completed_ms
-                        }
-                    }
-                    MasterFeedKind::PrChanged { .. } | MasterFeedKind::Woke { .. } => {
-                        e.happened_ms >= completed_ms
-                    }
-                    _ => false,
-                }
-            })
+            self.is_run_dismissed(env, &thr.id, thr.latest_run_id.as_deref(), completed_ms)
         };
 
         let is_wake_dismissed = |env: &str, thread_id: &str, woke_ms: i64| -> bool {
@@ -5316,151 +5321,95 @@ impl AppState {
 
         let wall_now_ms = crate::protocol::epoch_ms_now();
         let focused_env_norm = norm_env_id(&self.environment.environment_id);
-        let mut reconcile_thread =
-            |env: &str, thr: &ThreadShell, is_unread_live: bool, is_draft: bool| {
-                if thr.deleted_at.is_some()
-                    || !thr.is_listed()
-                    || !thr.is_in_inbox()
-                    || thr.is_settled()
-                    || thr.is_archived()
-                    || thr.is_snoozed()
-                    || self.is_master_on(env, &thr.id)
-                    || thr.is_waiting_on_user()
-                    || is_draft
-                {
-                    return;
-                }
-                let woke_ms = self.unseen_snooze_wake_ms_in_env_at(env, thr, wall_now_ms);
-                let key = (env.to_owned(), thr.id.clone());
-                let is_running = running_set.contains(&key);
-                if let Some(acc) = thread_accs.get_mut(&key) {
-                    if let Some(wms) = woke_ms {
-                        acc.woke_at_ms = Some(wms);
-                        if wms > acc.sort_ms {
-                            acc.sort_ms = wms;
-                            acc.has_meaningful_ts = true;
-                            acc.anchor = None;
-                            acc.is_seeded = false;
-                        }
-                    }
-                    return;
-                }
+        let mut reconcile_thread = |env: &str, thr: &ThreadShell, is_draft: bool| {
+            if thr.deleted_at.is_some()
+                || !thr.is_listed()
+                || !thr.is_in_inbox()
+                || thr.is_settled()
+                || thr.is_archived()
+                || thr.is_snoozed()
+                || self.is_master_on(env, &thr.id)
+                || thr.is_waiting_on_user()
+                || is_draft
+            {
+                return;
+            }
+            let woke_ms = self.unseen_snooze_wake_ms_in_env_at(env, thr, wall_now_ms);
+            let key = (env.to_owned(), thr.id.clone());
+            let is_running = running_set.contains(&key);
+            if let Some(acc) = thread_accs.get_mut(&key) {
                 if let Some(wms) = woke_ms {
-                    if !is_wake_dismissed(env, &thr.id, wms) {
-                        let wake_id = format!("woke/{env}/{}/{wms}", thr.id);
-                        thread_accs.insert(
-                            key,
-                            ThreadAcc {
-                                env_id: env.to_owned(),
-                                thread_id: thr.id.clone(),
-                                pr_flips: Vec::new(),
-                                decide_event_ms: None,
-                                finish_count: 0,
-                                sort_ms: wms,
-                                woke_at_ms: Some(wms),
-                                has_woke_entry: true,
-                                has_meaningful_ts: true,
-                                anchor: None,
-                                is_seeded: false,
-                                primary_entry_id: wake_id.clone(),
-                                entry_ids: vec![wake_id],
-                                batch_group_id: None,
-                                batch_group_name: None,
-                            },
-                        );
-                        return;
-                    }
-                    if !is_running {
-                        return;
+                    acc.woke_at_ms = Some(wms);
+                    if wms > acc.sort_ms {
+                        acc.sort_ms = wms;
+                        acc.has_meaningful_ts = true;
+                        acc.anchor = None;
+                        acc.is_seeded = false;
                     }
                 }
-                if is_running {
-                    let started_ms = running_sort_ms_for_thread(thr, now_ms);
-                    if is_running_dismissed(env, thr, started_ms) {
-                        return;
-                    }
-                    let run_entry_id = format!("run/{env}/{}/{started_ms}", thr.id);
+                return;
+            }
+            if let Some(wms) = woke_ms {
+                if !is_wake_dismissed(env, &thr.id, wms) {
+                    let wake_id = format!("woke/{env}/{}/{wms}", thr.id);
                     thread_accs.insert(
                         key,
                         ThreadAcc {
-                            env_id: env.to_owned(),
-                            thread_id: thr.id.clone(),
-                            pr_flips: Vec::new(),
-                            decide_event_ms: None,
-                            finish_count: 0,
-                            sort_ms: started_ms,
-                            woke_at_ms: None,
-                            has_woke_entry: false,
-                            has_meaningful_ts: true,
-                            anchor: None,
-                            is_seeded: false,
-                            primary_entry_id: run_entry_id.clone(),
-                            entry_ids: vec![run_entry_id],
-                            batch_group_id: None,
-                            batch_group_name: None,
+                            woke_at_ms: Some(wms),
+                            has_woke_entry: true,
+                            ..ThreadAcc::new(env, &thr.id, wake_id, wms)
                         },
                     );
                     return;
                 }
-                let is_actionable =
-                    thr.has_actionable_plan() || (thr.needs_attention() && !thr.is_busy());
-                let is_cancelled_or_stopped = matches!(
-                    thr.effective_runtime_status(),
-                    "interrupted" | "cancelled"
-                ) || thr.latest_run_stop_requested == Some(true);
-                let completed_at = thr
-                    .latest_result_completed_at()
-                    .or(thr.latest_run_completed_at.as_deref());
-                let has_completed_work = !is_cancelled_or_stopped
-                    && (completed_at.is_some()
-                        || thr.latest_visible_message.is_some()
-                        || thr.item_count > 0);
-                let has_live_pr =
-                    !has_completed_work && !self.thread_pr_facts_in_env(env, thr, &[]).is_empty();
-                let _ = is_unread_live;
-                if !is_actionable && !has_completed_work && !has_live_pr {
+                if !is_running {
                     return;
                 }
-                let completed_ms = completed_at
-                    .and_then(parse_iso8601_utc_ms)
-                    .or_else(|| {
-                        thr.latest_visible_message
-                            .as_deref()
-                            .and_then(|m| parse_iso8601_utc_ms(&m.updated_at))
-                    })
-                    .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
-                    .or_else(|| parse_iso8601_utc_ms(&thr.created_at))
-                    .unwrap_or(now_ms);
-                if is_dismissed_for(env, thr, completed_ms) {
+            }
+            if is_running {
+                let started_ms = running_sort_ms_for_thread(thr, now_ms);
+                if is_running_dismissed(env, thr, started_ms) {
                     return;
                 }
-                let live_id = format!("live/{env}/{}/{completed_ms}", thr.id);
-                thread_accs.insert(
-                    key,
-                    ThreadAcc {
-                        env_id: env.to_owned(),
-                        thread_id: thr.id.clone(),
-                        pr_flips: Vec::new(),
-                        decide_event_ms: None,
-                        finish_count: 1,
-                        sort_ms: completed_ms,
-                        woke_at_ms: None,
-                        has_woke_entry: false,
-                        has_meaningful_ts: true,
-                        anchor: None,
-                        is_seeded: true,
-                        primary_entry_id: live_id.clone(),
-                        entry_ids: vec![live_id],
-                        batch_group_id: None,
-                        batch_group_name: None,
-                    },
-                );
-            };
+                let run_entry_id = format!("run/{env}/{}/{started_ms}", thr.id);
+                thread_accs.insert(key, ThreadAcc::new(env, &thr.id, run_entry_id, started_ms));
+                return;
+            }
+            let is_actionable =
+                thr.has_actionable_plan() || (thr.needs_attention() && !thr.is_busy());
+            let is_cancelled_or_stopped = matches!(
+                thr.effective_runtime_status(),
+                "interrupted" | "cancelled"
+            ) || thr.latest_run_stop_requested == Some(true);
+            let completed_at = thr
+                .latest_result_completed_at()
+                .or(thr.latest_run_completed_at.as_deref());
+            let has_completed_work = !is_cancelled_or_stopped
+                && (completed_at.is_some()
+                    || thr.latest_visible_message.is_some()
+                    || thr.item_count > 0);
+            let has_live_pr =
+                !has_completed_work && !self.thread_pr_facts_in_env(env, thr, &[]).is_empty();
+            if !is_actionable && !has_completed_work && !has_live_pr {
+                return;
+            }
+            let completed_ms = completed_ms_of(thr).unwrap_or(now_ms);
+            if is_dismissed_for(env, thr, completed_ms) {
+                return;
+            }
+            let live_id = format!("live/{env}/{}/{completed_ms}", thr.id);
+            thread_accs.insert(
+                key,
+                ThreadAcc {
+                    finish_count: 1,
+                    is_seeded: true,
+                    ..ThreadAcc::new(env, &thr.id, live_id, completed_ms)
+                },
+            );
+        };
 
         for thr in self.threads.iter() {
-            let unread = self.is_thread_unread_in_env(&focused_env_norm, thr);
-            let is_draft = self.draft_threads.contains(&thr.id);
-            reconcile_thread(&focused_env_norm, thr, unread, is_draft);
+            reconcile_thread(&focused_env_norm, thr, self.draft_threads.contains(&thr.id));
         }
         for other in self.other_servers.list() {
             if matches!(other.reach, super::Reach::Refused(_)) {
@@ -5468,9 +5417,7 @@ impl AppState {
             }
             let env = norm_env_id(&other.id);
             for thr in other.threads.iter() {
-                let unread = self.is_thread_unread_in_env(&env, thr);
-                let is_draft = other.live.draft_threads.contains(&thr.id);
-                reconcile_thread(&env, thr, unread, is_draft);
+                reconcile_thread(&env, thr, other.live.draft_threads.contains(&thr.id));
             }
         }
 
@@ -6464,6 +6411,24 @@ impl AppState {
         }
     }
 
+    /// Changes the stack of sheets, and remembers where the user was, to go back there.
+    fn change_master_sheets(&mut self, change: impl FnOnce(&mut Self)) {
+        let prev_nav = self.current_nav_entry();
+        let prev_kinds = self.current_master_sheet_kinds();
+        change(self);
+        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
+        self.master_feed.bump();
+    }
+
+    /// Like [`Self::change_master_sheets`], for opening a sheet: puts away what hovers over Hub.
+    fn open_master_sheet(&mut self, open: impl FnOnce(&mut Self)) {
+        self.change_master_sheets(|s| {
+            s.master_feed.clear_needs_you_hover_freeze();
+            s.master_feed.working_popover_open = false;
+            open(s);
+        });
+    }
+
     /// Opens a thread as the primary Slide-Over Sheet on top of Master (Layer 1).
     pub fn master_peek_thread(&mut self, env_id: String, thread_id: String) {
         self.master_peek_thread_inner(env_id, thread_id, true);
@@ -6475,85 +6440,57 @@ impl AppState {
         thread_id: String,
         focus_composer: bool,
     ) {
-        let prev_nav = self.current_nav_entry();
-        let prev_kinds = self.current_master_sheet_kinds();
-        let env = norm_env_id(&env_id);
-        self.master_feed.clear_needs_you_hover_freeze();
-        self.master_feed.working_popover_open = false;
         self.master_feed.pr_picker = None;
-        if self.master_feed.focused_row_key.is_some() {
-            self.master_feed.focused_row_key = Some((env.clone(), thread_id.clone()));
-        }
-        if let Some(top) = self.master_feed.sheet_stack.last_mut()
-            && top.matches_thread(&env, &thread_id)
-        {
-            if let MasterSheetKind::Thread {
-                ref mut show_diff, ..
-            } = top.kind
-            {
-                *show_diff = false;
+        self.show_master_thread_sheet(&env_id, &thread_id, false, focus_composer);
+    }
+
+    /// Opens a thread's Diff view in a Slide-Over Sheet (or switches the current sheet to Diff).
+    pub fn master_peek_diff(&mut self, env_id: String, thread_id: String) {
+        self.show_master_thread_sheet(&env_id, &thread_id, true, false);
+    }
+
+    fn show_master_thread_sheet(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        show_diff: bool,
+        focus_composer: bool,
+    ) {
+        let env = norm_env_id(env_id);
+        self.open_master_sheet(|s| {
+            let feed = &mut s.master_feed;
+            if feed.focused_row_key.is_some() {
+                feed.focused_row_key = Some((env.clone(), thread_id.to_owned()));
             }
-        } else {
-            // Keep Layer 0's shell identity when stepping/switching laterally while a sheet is
-            // already open; allocate a fresh ID when opening from base Hub so it slides in cleanly.
-            let id = self
-                .master_feed
-                .sheet_stack
-                .first()
-                .map(|l| l.id)
-                .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
-            self.master_feed.sheet_stack.clear();
-            self.master_feed.sheet_stack.push(MasterSheetLayer::thread(
-                id,
-                env.clone(),
-                thread_id.clone(),
-                false,
-            ));
-        }
-        self.hydrate_master_sheet_target(&env, &thread_id, false, focus_composer);
-        self.queue_scroll_into_view(format!("master-row/{env}/{thread_id}"));
-        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
-        self.master_feed.bump();
+            match feed.sheet_stack.last_mut() {
+                Some(top) if top.matches_thread(&env, thread_id) => top.set_show_diff(show_diff),
+                _ => feed.replace_sheets(|id| {
+                    MasterSheetLayer::thread(id, env.clone(), thread_id.to_owned(), show_diff)
+                }),
+            }
+            s.hydrate_master_sheet_target(&env, thread_id, show_diff, focus_composer);
+            s.queue_scroll_into_view(format!("master-row/{env}/{thread_id}"));
+        });
     }
 
     /// Pushes a thread as the NEXT stacked Slide-Over Sheet layer on top of any already-open sheet
     /// (up to 4 layers deep; clicking an already-stacked thread brings it cleanly to the top).
     pub fn push_master_sheet_thread(&mut self, env_id: String, thread_id: String) {
-        let prev_nav = self.current_nav_entry();
-        let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
-        self.master_feed.clear_needs_you_hover_freeze();
-        self.master_feed.working_popover_open = false;
-        if let Some(pos) = self
-            .master_feed
-            .sheet_stack
-            .iter()
-            .position(|layer| layer.matches_thread(&env, &thread_id))
-        {
-            let mut existing = self.master_feed.sheet_stack.remove(pos);
-            if let MasterSheetKind::Thread {
-                ref mut show_diff, ..
-            } = existing.kind
-            {
-                *show_diff = false;
+        self.open_master_sheet(|s| {
+            let stack = &mut s.master_feed.sheet_stack;
+            if let Some(pos) = stack.iter().position(|l| l.matches_thread(&env, &thread_id)) {
+                let mut existing = stack.remove(pos);
+                existing.set_show_diff(false);
+                stack.push(existing);
+            } else {
+                s.master_feed.push_sheet(|id| {
+                    MasterSheetLayer::thread(id, env.clone(), thread_id.clone(), false)
+                });
             }
-            self.master_feed.sheet_stack.push(existing);
-        } else {
-            if self.master_feed.sheet_stack.len() >= 4 {
-                self.master_feed.sheet_stack.remove(0);
-            }
-            let id = self.master_feed.alloc_sheet_id();
-            self.master_feed.sheet_stack.push(MasterSheetLayer::thread(
-                id,
-                env.clone(),
-                thread_id.clone(),
-                false,
-            ));
-        }
-        self.hydrate_master_sheet_target(&env, &thread_id, false, true);
-        self.queue_scroll_into_view(format!("master-row/{env}/{thread_id}"));
-        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
-        self.master_feed.bump();
+            s.hydrate_master_sheet_target(&env, &thread_id, false, true);
+            s.queue_scroll_into_view(format!("master-row/{env}/{thread_id}"));
+        });
     }
 
     /// Pushes a Pull Request detail view as the next stacked Slide-Over Sheet layer on top of any
@@ -6576,140 +6513,69 @@ impl AppState {
         pr: crate::protocol::ResolvedThreadPr,
         source_event_id: Option<String>,
     ) {
-        let prev_nav = self.current_nav_entry();
-        let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
         let pr_key = pr.key();
-        self.master_feed.cache_sheet_pr(&env, &pr);
-        self.master_feed.clear_needs_you_hover_freeze();
-        self.master_feed.working_popover_open = false;
-        self.master_feed.snooze_menu_target = None;
-        self.master_feed.context_menu_target = None;
-        self.master_feed.close_pr_picker();
+        self.open_master_sheet(|s| {
+            let feed = &mut s.master_feed;
+            feed.cache_sheet_pr(&env, &pr);
+            feed.snooze_menu_target = None;
+            feed.context_menu_target = None;
+            feed.close_pr_picker();
 
-        if let Some(pos) = self
-            .master_feed
-            .sheet_stack
-            .iter()
-            .position(|layer| layer.matches_pr(&env, &pr_key))
-        {
-            self.master_feed.sheet_stack.truncate(pos + 1);
-            if let Some(top) = self.master_feed.sheet_stack.last_mut() {
-                top.pr = Some(Box::new(pr.clone()));
-                if let MasterSheetKind::PullRequest {
-                    thread_id: ref mut top_tid,
-                    source_event_id: ref mut top_ev,
-                    ..
-                } = top.kind
-                {
-                    *top_tid = thread_id.clone();
-                    *top_ev = source_event_id.clone();
+            let layer = |id| {
+                let (tid, event) = (thread_id.clone(), source_event_id.clone());
+                MasterSheetLayer::pull_request(id, env.clone(), tid, pr.clone(), event)
+            };
+            let stacked_at = feed.sheet_stack.iter().position(|l| l.matches_pr(&env, &pr_key));
+            if let Some(pos) = stacked_at {
+                feed.sheet_stack.truncate(pos + 1);
+            }
+            match feed.sheet_stack.last_mut() {
+                Some(top) if stacked_at.is_some() => {
+                    top.pr = Some(Box::new(pr.clone()));
+                    if let MasterSheetKind::PullRequest {
+                        thread_id: top_tid,
+                        source_event_id: top_ev,
+                        ..
+                    } = &mut top.kind
+                    {
+                        *top_tid = thread_id.clone();
+                        *top_ev = source_event_id.clone();
+                    }
                 }
+                Some(top)
+                    if matches!(
+                        &top.kind,
+                        MasterSheetKind::PullRequest {
+                            env_id: top_env,
+                            thread_id: top_tid,
+                            source_event_id: top_ev,
+                            ..
+                        } if norm_env_id(top_env) == env
+                            && ((top_tid == &thread_id && top_ev == &source_event_id)
+                                || (top_ev.is_some() && source_event_id.is_some()))
+                    ) =>
+                {
+                    *top = layer(top.id);
+                }
+                _ => feed.push_sheet(layer),
             }
-        } else if matches!(
-            self.master_feed.sheet_stack.last().map(|l| &l.kind),
-            Some(MasterSheetKind::PullRequest {
-                env_id: top_env,
-                thread_id: top_tid,
-                source_event_id: top_ev,
-                ..
-            }) if norm_env_id(top_env) == env
-                && ((top_tid == &thread_id && top_ev == &source_event_id)
-                    || (top_ev.is_some() && source_event_id.is_some()))
-        ) {
-            if let Some(top) = self.master_feed.sheet_stack.last_mut() {
-                let keep_id = top.id;
-                *top = MasterSheetLayer::pull_request(
-                    keep_id,
-                    env.clone(),
-                    thread_id.clone(),
-                    pr.clone(),
-                    source_event_id.clone(),
-                );
+            s.hydrate_master_sheet_pr(&env, thread_id.clone(), &pr);
+            if let Some(ref ev_id) = source_event_id {
+                s.queue_scroll_into_view(format!("master-custom-row/{ev_id}"));
             }
-        } else {
-            if self.master_feed.sheet_stack.len() >= 4 {
-                self.master_feed.sheet_stack.remove(0);
+            if let Some(ref tid) = thread_id {
+                s.queue_scroll_into_view(format!("master-row/{env}/{tid}"));
             }
-            let id = self.master_feed.alloc_sheet_id();
-            self.master_feed
-                .sheet_stack
-                .push(MasterSheetLayer::pull_request(
-                    id,
-                    env.clone(),
-                    thread_id.clone(),
-                    pr.clone(),
-                    source_event_id.clone(),
-                ));
-        }
-        self.hydrate_master_sheet_pr(&env, thread_id.clone(), &pr);
-        if let Some(ref ev_id) = source_event_id {
-            self.queue_scroll_into_view(format!("master-custom-row/{ev_id}"));
-        }
-        if let Some(ref tid) = thread_id {
-            self.queue_scroll_into_view(format!("master-row/{env}/{tid}"));
-        }
-        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
-        self.master_feed.bump();
-    }
-
-    /// Opens a thread's Diff view in a Slide-Over Sheet (or switches the current sheet to Diff).
-    pub fn master_peek_diff(&mut self, env_id: String, thread_id: String) {
-        let prev_nav = self.current_nav_entry();
-        let prev_kinds = self.current_master_sheet_kinds();
-        let env = norm_env_id(&env_id);
-        self.master_feed.clear_needs_you_hover_freeze();
-        self.master_feed.working_popover_open = false;
-        if self.master_feed.focused_row_key.is_some() {
-            self.master_feed.focused_row_key = Some((env.clone(), thread_id.clone()));
-        }
-        if let Some(top) = self.master_feed.sheet_stack.last_mut()
-            && top.matches_thread(&env, &thread_id)
-        {
-            if let MasterSheetKind::Thread {
-                ref mut show_diff, ..
-            } = top.kind
-            {
-                *show_diff = true;
-            }
-        } else {
-            let id = self
-                .master_feed
-                .sheet_stack
-                .first()
-                .map(|l| l.id)
-                .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
-            self.master_feed.sheet_stack.clear();
-            self.master_feed.sheet_stack.push(MasterSheetLayer::thread(
-                id,
-                env.clone(),
-                thread_id.clone(),
-                true,
-            ));
-        }
-        self.hydrate_master_sheet_target(&env, &thread_id, true, false);
-        self.queue_scroll_into_view(format!("master-row/{env}/{thread_id}"));
-        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
-        self.master_feed.bump();
+        });
     }
 
     /// Opens Morning Recap in a Slide-Over Sheet on top of Master.
     pub fn master_peek_recap(&mut self) {
-        let prev_nav = self.current_nav_entry();
-        let prev_kinds = self.current_master_sheet_kinds();
-        self.master_feed.clear_needs_you_hover_freeze();
-        self.master_feed.working_popover_open = false;
-        let id = self
-            .master_feed
-            .sheet_stack
-            .first()
-            .map(|l| l.id)
-            .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
-        self.master_feed.sheet_stack.clear();
-        self.master_feed.sheet_stack.push(MasterSheetLayer::recap(id));
-        self.focus_active_master_composer();
-        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
-        self.master_feed.bump();
+        self.open_master_sheet(|s| {
+            s.master_feed.replace_sheets(MasterSheetLayer::recap);
+            s.focus_active_master_composer();
+        });
     }
 
     pub fn custom_hub_event(&self, event_id: &str) -> Option<&HubCustomEvent> {
@@ -6721,27 +6587,17 @@ impl AppState {
         if self.custom_hub_event(event_id).is_none() {
             return;
         }
-        let prev_nav = self.current_nav_entry();
-        let prev_kinds = self.current_master_sheet_kinds();
-        self.mark_custom_hub_event_read(event_id);
-        self.master_feed.clear_needs_you_hover_freeze();
-        self.master_feed.working_popover_open = false;
-        self.master_feed.pr_picker = None;
-        if self.master_feed.focused_row_key.is_some() {
-            self.master_feed.focused_row_key =
-                Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.to_owned()));
-        }
-        let id = self
-            .master_feed
-            .sheet_stack
-            .first()
-            .map(|l| l.id)
-            .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
-        self.master_feed.sheet_stack = vec![MasterSheetLayer::custom_event(id, event_id.to_owned())];
-        self.queue_scroll_into_view(format!("master-custom-row/{event_id}"));
-        self.focus_active_master_composer();
-        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
-        self.master_feed.bump();
+        self.open_master_sheet(|s| {
+            s.mark_custom_hub_event_read(event_id);
+            let feed = &mut s.master_feed;
+            feed.pr_picker = None;
+            if feed.focused_row_key.is_some() {
+                feed.focused_row_key = Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.to_owned()));
+            }
+            feed.replace_sheets(|id| MasterSheetLayer::custom_event(id, event_id.to_owned()));
+            s.queue_scroll_into_view(format!("master-custom-row/{event_id}"));
+            s.focus_active_master_composer();
+        });
     }
 
     /// Closes the sheet about `event_id`, once it is settled there.
@@ -6927,35 +6783,23 @@ impl AppState {
     }
 
     fn pop_master_sheet_inner(&mut self, focus_composer: bool) -> bool {
-        let prev_nav = self.current_nav_entry();
-        let prev_kinds = self.current_master_sheet_kinds();
-        if self.master_feed.sheet_stack.pop().is_some() {
-            if self.master_feed.sheet_stack.is_empty() {
-                self.master_feed.hub_dock_resizing = false;
-                self.master_feed.hub_dock_drag_prev = None;
-            }
-            self.sync_top_master_sheet_native_thread_inner(focus_composer);
-            self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
-            self.master_feed.bump();
-            true
-        } else {
-            false
+        let open = self.master_feed.sheet_stack.len();
+        if open > 0 {
+            self.change_master_sheets(|s| {
+                s.master_feed.keep_sheets(open - 1);
+                s.sync_top_master_sheet_native_thread_inner(focus_composer);
+            });
         }
+        open > 0
     }
 
     /// Pops stacked sheets down to `keep_len` layers (`0` returns straight to base Master).
     pub fn pop_master_sheet_to(&mut self, keep_len: usize) {
         if self.master_feed.sheet_stack.len() > keep_len {
-            let prev_nav = self.current_nav_entry();
-            let prev_kinds = self.current_master_sheet_kinds();
-            self.master_feed.sheet_stack.truncate(keep_len);
-            if self.master_feed.sheet_stack.is_empty() {
-                self.master_feed.hub_dock_resizing = false;
-                self.master_feed.hub_dock_drag_prev = None;
-            }
-            self.sync_top_master_sheet_native_thread();
-            self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
-            self.master_feed.bump();
+            self.change_master_sheets(|s| {
+                s.master_feed.keep_sheets(keep_len);
+                s.sync_top_master_sheet_native_thread();
+            });
         }
     }
 
@@ -6967,18 +6811,14 @@ impl AppState {
 
     fn close_all_master_sheets_inner(&mut self, focus_composer: bool) {
         if !self.master_feed.sheet_stack.is_empty() {
-            let prev_nav = self.current_nav_entry();
-            let prev_kinds = self.current_master_sheet_kinds();
-            self.master_feed.sheet_stack.clear();
-            self.master_feed.hub_dock_resizing = false;
-            self.master_feed.hub_dock_drag_prev = None;
-            if focus_composer {
-                self.focus_active_master_composer();
-            } else {
-                self.blur_master_composers();
-            }
-            self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
-            self.master_feed.bump();
+            self.change_master_sheets(|s| {
+                s.master_feed.keep_sheets(0);
+                if focus_composer {
+                    s.focus_active_master_composer();
+                } else {
+                    s.blur_master_composers();
+                }
+            });
         }
     }
 
@@ -6986,9 +6826,7 @@ impl AppState {
     /// full thread or PR in another tab) without queueing HQ composer focus.
     pub(crate) fn clear_master_sheets_without_focus(&mut self) {
         if !self.master_feed.sheet_stack.is_empty() {
-            self.master_feed.sheet_stack.clear();
-            self.master_feed.hub_dock_resizing = false;
-            self.master_feed.hub_dock_drag_prev = None;
+            self.master_feed.keep_sheets(0);
             if !self.on_threads_page() {
                 self.composer.focused = false;
             }
@@ -7057,18 +6895,17 @@ impl AppState {
         else {
             return;
         };
-        let targets = self.master_triage_targets();
-        let cur_env = norm_env_id(&env);
-        let next_target = targets
-            .iter()
-            .position(|(e, t, _)| e == &cur_env && t == &tid)
-            .and_then(|idx| {
-                targets
-                    .get(idx + 1)
-                    .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
-            })
-            .map(|(e, t, key)| (e.clone(), t.clone(), key.clone()));
+        let next_target = self.next_master_triage_target(&norm_env_id(&env), &tid);
         self.settle_with_folded_events(&env, &tid);
+        self.advance_master_sheet(next_target, focus_composer);
+    }
+
+    /// Leaves the topmost sheet for the one under it, or for `next_target` if it was the only one.
+    fn advance_master_sheet(
+        &mut self,
+        next_target: Option<(String, String, String)>,
+        focus_composer: bool,
+    ) {
         if self.master_feed.sheet_stack.len() > 1 {
             let _ = self.pop_master_sheet_inner(focus_composer);
             if !focus_composer || self.master_feed.focused_row_key.is_some() {
@@ -7127,60 +6964,13 @@ impl AppState {
         let top_matches = self
             .master_top_sheet_thread()
             .is_some_and(|(e, t)| norm_env_id(e) == env && t == thread_id);
-        let targets = if top_matches {
-            self.master_triage_targets()
-        } else {
-            Vec::new()
-        };
-        let next_target = if top_matches {
-            targets
-                .iter()
-                .position(|(e, t, _)| e == &env && t == thread_id)
-                .and_then(|idx| {
-                    targets
-                        .get(idx + 1)
-                        .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
-                })
-                .map(|(e, t, key)| (e.clone(), t.clone(), key.clone()))
-        } else {
-            None
-        };
+        let next_target =
+            top_matches.then(|| self.next_master_triage_target(&env, thread_id)).flatten();
         let ok = self.snooze_from_master(&env, thread_id, snoozed_until, label);
         if !ok || !top_matches {
             return ok;
         }
-        if self.master_feed.sheet_stack.len() > 1 {
-            let _ = self.pop_master_sheet_inner(focus_composer);
-            if !focus_composer || self.master_feed.focused_row_key.is_some() {
-                if let Some((top_env, top_tid)) = self.master_top_sheet_thread() {
-                    self.master_feed.focused_row_key =
-                        Some((norm_env_id(top_env), top_tid.to_owned()));
-                } else if let Some(MasterSheetKind::CustomEvent { event_id }) =
-                    self.master_feed.sheet_stack.last().map(|l| &l.kind)
-                {
-                    self.master_feed.focused_row_key =
-                        Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.clone()));
-                }
-            }
-        } else if let Some((ne, nt, row_key)) = next_target {
-            if !focus_composer || self.master_feed.focused_row_key.is_some() {
-                self.master_feed.focused_row_key = Some((ne.clone(), nt.clone()));
-            }
-            if ne == CUSTOM_EVENT_ROW_ENV {
-                self.master_peek_custom_event(&nt);
-                if !focus_composer {
-                    self.blur_master_composers();
-                }
-            } else {
-                self.master_peek_thread_inner(ne, nt, focus_composer);
-            }
-            if !focus_composer {
-                self.pending_scroll_into_view.push(row_key);
-            }
-        } else {
-            self.master_feed.focused_row_key = None;
-            self.close_all_master_sheets_inner(focus_composer);
-        }
+        self.advance_master_sheet(next_target, focus_composer);
         true
     }
 
@@ -7282,7 +7072,7 @@ impl AppState {
         self.sidebar_thread_menu = None;
         self.sidebar_snooze_menu_thread = None;
         self.draft_hero_project_menu_open = false;
-        self.draft_hero_base_menu_open = false;
+        self.draft_hero_base.open = false;
         self.draft_hero_env_menu_open = false;
         self.thread_card_menu = None;
         self.new_task.close_menus();
@@ -7450,10 +7240,7 @@ impl AppState {
     }
 
     pub fn is_project_scratch_in_env(&self, env_id: &str, project: &ProjectShell) -> bool {
-        self.scratch_workspace_root_in_env(env_id).is_some_and(|root| {
-            let root = root.trim_end_matches(['/', '\\']);
-            !root.is_empty() && root == project.workspace_root.trim_end_matches(['/', '\\'])
-        })
+        super::pr_projects::is_scratch_root(self.scratch_workspace_root_in_env(env_id), project)
     }
 
     pub fn master_new_work_env_id(&self) -> String {
@@ -7753,170 +7540,30 @@ impl AppState {
     }
 
     pub fn master_new_work_base_ref_candidates(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut push_unique = |val: &str| {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
-                out.push(trimmed.to_owned());
-            }
-        };
-        let cur = self.master_new_work_resolved_base_ref();
-        push_unique(&cur);
-        let refs = self.master_new_work_vcs_refs();
-        for r in refs {
-            if r.is_default {
-                push_unique(&r.name);
-            }
-        }
-        for r in refs {
-            push_unique(&r.name);
-        }
-        let env = self.master_new_work_env_id();
-        if let Some(proj) = self.master_new_work_project() {
-            let prs: &[PullRequestEntry] = if norm_env_id(&self.environment.environment_id) == env {
-                self.pull_requests.as_slice()
-            } else {
-                self.other_servers
-                    .get(&env)
-                    .map(|o| o.live.pull_requests.as_slice())
-                    .unwrap_or(&[])
-            };
-            for pr in prs {
-                if pr.project_id == proj.id {
-                    push_unique(&pr.base_branch);
-                }
-            }
-        }
-        push_unique("main");
-        out
+        let project = self.master_new_work_project().map(|p| p.id);
+        let prs = self
+            .pull_requests_in_env(&self.master_new_work_env_id())
+            .iter()
+            .filter(|pr| Some(&pr.project_id) == project.as_ref());
+        base_ref_candidates(
+            &self.master_new_work_resolved_base_ref(),
+            self.master_new_work_vcs_refs(),
+            prs.map(|pr| pr.base_branch.as_str()),
+        )
     }
 
-    pub fn master_new_work_base_pr_matches(
-        &self,
-        query: &str,
-    ) -> Vec<(u64, String, String, String, String, bool)> {
-        let env = self.master_new_work_env_id();
+    pub fn master_new_work_base_pr_matches(&self, query: &str) -> Vec<BasePr> {
         let Some(proj) = self.master_new_work_project() else {
             return Vec::new();
         };
-        let q_raw = query.trim().to_ascii_lowercase();
-        let q_num = q_raw
-            .strip_prefix("pr")
-            .map(str::trim)
-            .unwrap_or(&q_raw)
-            .trim_start_matches('#')
-            .trim();
-        let num_query_digits = !q_num.is_empty() && q_num.bytes().all(|b| b.is_ascii_digit());
-        let refs = self.master_new_work_vcs_refs();
-        let resolve_head = |head: &str| {
-            let head = head.trim();
-            if refs.iter().any(|r| r.name == head) {
-                return head.to_owned();
-            }
-            let remote = format!("origin/{head}");
-            if refs.iter().any(|r| r.name == remote) {
-                return remote;
-            }
-            head.to_owned()
-        };
-
-        let mut seen = HashSet::new();
-        let mut matches: Vec<(u8, u64, String, String, String, String, bool)> = Vec::new();
-        let mut consider = |number: u64,
-                            title: &str,
-                            head_branch: &str,
-                            state: &str,
-                            is_draft: bool| {
-            let head = head_branch.trim();
-            if number == 0 || head.is_empty() || !seen.insert(number) {
-                return;
-            }
-            let num_s = number.to_string();
-            let rank = if q_raw.is_empty() {
-                if state.eq_ignore_ascii_case("open") && !is_draft {
-                    1
-                } else if state.eq_ignore_ascii_case("open") {
-                    2
-                } else {
-                    return;
-                }
-            } else if num_query_digits && num_s == q_num {
-                0
-            } else if num_query_digits && num_s.starts_with(q_num) {
-                1
-            } else if num_query_digits && num_s.contains(q_num) {
-                2
-            } else if head.to_ascii_lowercase().contains(&q_raw)
-                || title.to_ascii_lowercase().contains(&q_raw)
-                || format!("#{num_s}").contains(&q_raw)
-            {
-                3
-            } else {
-                return;
-            };
-            let base_ref = resolve_head(head);
-            matches.push((
-                rank,
-                number,
-                title.trim().to_owned(),
-                head.to_owned(),
-                base_ref,
-                state.to_owned(),
-                is_draft,
-            ));
-        };
-
-        let is_focused = norm_env_id(&self.environment.environment_id) == env;
-        let prs: &[PullRequestEntry] = if is_focused {
-            self.pull_requests.as_slice()
-        } else {
-            self.other_servers
-                .get(&env)
-                .map(|o| o.live.pull_requests.as_slice())
-                .unwrap_or(&[])
-        };
-        for pr in prs {
-            if pr.project_id == proj.id {
-                consider(pr.number, &pr.title, &pr.head_branch, &pr.state, pr.is_draft);
-            }
-        }
-        let threads: &[ThreadShell] = if is_focused {
-            self.threads.as_slice()
-        } else {
-            self.other_servers
-                .get(&env)
-                .map(|o| o.threads.as_slice())
-                .unwrap_or(&[])
-        };
-        for thr in threads {
-            if thr.project_id != proj.id {
-                continue;
-            }
-            for pr in thr.active_pull_requests() {
-                if let Some(head) = pr.head_branch.as_deref() {
-                    consider(
-                        pr.number,
-                        pr.title.as_deref().unwrap_or(""),
-                        head,
-                        pr.state.as_deref().unwrap_or("open"),
-                        pr.is_draft,
-                    );
-                }
-            }
-        }
-
-        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-        if q_raw.is_empty() && matches.len() > 8 {
-            matches.truncate(8);
-        } else if matches.len() > 16 {
-            matches.truncate(16);
-        }
-        matches
-            .into_iter()
-            .map(|(_, num, title, head, base_ref, state, is_draft)| {
-                (num, title, head, base_ref, state, is_draft)
-            })
-            .collect()
+        let env = self.master_new_work_env_id();
+        base_pr_matches(
+            query,
+            self.master_new_work_vcs_refs(),
+            self.pull_requests_in_env(&env).iter().filter(|pr| pr.project_id == proj.id),
+            self.threads_in_env(&env).iter().filter(|t| t.project_id == proj.id),
+            &BasePrList { unsearched: 8, searched: 16, open_first: false },
+        )
     }
 
     pub fn request_focus_master_new_work_input(&mut self) {
@@ -7936,7 +7583,7 @@ impl AppState {
     /// Changing the destination leaves staged uploads on their original server until Send.
     pub fn set_master_new_work_env(&mut self, env_id: &str) {
         self.master_feed.new_work.env_menu_open = false;
-        self.master_feed.new_work.base_menu_open = false;
+        self.master_feed.new_work.base.open = false;
         self.master_feed.new_work.project_menu_open = false;
         if self.is_master_new_work_model_picker_open() {
             self.side_chat_model_picker_thread = None;
@@ -8076,7 +7723,7 @@ impl AppState {
 
     pub fn set_master_new_work_project(&mut self, project_id: Option<String>) {
         self.master_feed.new_work.project_menu_open = false;
-        self.master_feed.new_work.base_menu_open = false;
+        self.master_feed.new_work.base.open = false;
         let env = self.master_new_work_env_id();
         let projects = self.projects_in_env(&env);
         match project_id {
@@ -8181,7 +7828,7 @@ impl AppState {
     }
 
     pub fn set_master_new_work_worktree(&mut self, use_worktree: bool) {
-        self.master_feed.new_work.base_menu_open = false;
+        self.master_feed.new_work.base.open = false;
         if self.master_new_work_is_no_project() {
             return;
         }
@@ -8212,27 +7859,18 @@ impl AppState {
             self.model_picker_search.focused = false;
             self.model_picker_permissions_open = false;
         }
-        let next = !self.master_feed.new_work.base_menu_open;
-        self.master_feed.new_work.base_menu_open = next;
-        self.master_feed.new_work.base_search = rune::TextEdit::new("");
-        self.master_feed.new_work.base_cursor = 0;
-        if next {
+        if self.master_feed.new_work.base.toggle() {
             self.ensure_master_new_work_vcs_refs();
-            self.master_feed.new_work.base_search.focused = true;
             self.pending_focus_key = Some("master-launch-base-search".to_owned());
-            self.apply_pending_layout_effects(tx);
         } else {
-            self.master_feed.new_work.base_search.focused = false;
             self.request_focus_master_new_work_input();
-            self.apply_pending_layout_effects(tx);
         }
+        self.apply_pending_layout_effects(tx);
         self.master_feed.bump();
     }
 
     pub fn set_master_new_work_base_ref(&mut self, base_ref: String) {
-        self.master_feed.new_work.base_menu_open = false;
-        self.master_feed.new_work.base_search = rune::TextEdit::new("");
-        self.master_feed.new_work.base_cursor = 0;
+        self.master_feed.new_work.base.close();
         let cleaned = base_ref.trim().to_owned();
         if !cleaned.is_empty()
             && let MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode
@@ -8245,7 +7883,7 @@ impl AppState {
 
     pub fn toggle_master_new_work_env_menu(&mut self) {
         self.master_feed.new_work.project_menu_open = false;
-        self.master_feed.new_work.base_menu_open = false;
+        self.master_feed.new_work.base.open = false;
         if self.is_master_new_work_model_picker_open() {
             self.side_chat_model_picker_thread = None;
             self.model_picker_search.focused = false;
@@ -8408,7 +8046,7 @@ impl AppState {
     /// Detects an active composer trigger token (`/`, `$`, `:`, `#`, `@`) at the current caret
     /// position in the New Work popup composer.
     pub fn detect_master_new_work_trigger(&self) -> Option<ComposerTrigger> {
-        super::composer_state::detect_trigger_in_edit(
+        detect_trigger_in_edit(
             &self.master_feed.new_work.input,
             self.master_feed.new_work.menu_dismissed_text.as_deref(),
         )
@@ -8455,255 +8093,48 @@ impl AppState {
     }
 
     pub fn master_new_work_menu_items(&self) -> Option<(ComposerTrigger, Vec<ComposerMenuItem>)> {
-        let trigger = self.detect_master_new_work_trigger()?;
-        let q = trigger.query.trim().to_ascii_lowercase();
+        let mut menu = ComposerMenu::new(self.detect_master_new_work_trigger()?);
         let env = self.master_new_work_env_id();
-        let active_provider = self.master_new_work_provider();
-        let active_cwd = self.master_new_work_cwd().unwrap_or_default();
-
-        let mut items: Vec<ComposerMenuItem> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-
-        match trigger.kind {
+        let provider = self.master_new_work_provider();
+        let cwd = self.master_new_work_cwd().unwrap_or_default();
+        match menu.kind() {
             ComposerTriggerKind::SlashCommand => {
-                let core_builtins: &[(&str, &str)] =
-                    &[("model", "Switch response model for this thread")];
-                for &(name, desc) in core_builtins {
-                    if q.is_empty()
-                        || name.contains(&q)
-                        || desc.to_ascii_lowercase().contains(&q)
-                    {
-                        items.push(ComposerMenuItem {
-                            id: format!("builtin/{name}"),
-                            label: format!("/{name}"),
-                            description: desc.to_owned(),
-                            badge: None,
-                            action: ComposerMenuAction::Builtin(name.to_owned()),
-                        });
-                    }
-                }
-
-                if let Some(prov) = active_provider {
-                    let prov_label = prov.label().to_owned();
-                    for cmd in prov.slash_commands_for_cwd(&active_cwd) {
-                        let clean = cmd.name.trim().trim_start_matches('/');
-                        if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
-                            continue;
-                        }
-                        let desc = cmd
-                            .description
-                            .clone()
-                            .filter(|d| !d.trim().is_empty())
-                            .or_else(|| {
-                                cmd.input
-                                    .as_ref()
-                                    .filter(|i| !i.hint.trim().is_empty())
-                                    .map(|i| format!("Args: {}", i.hint))
-                            })
-                            .unwrap_or_else(|| format!("Run /{clean}"));
-                        if q.is_empty()
-                            || clean.to_ascii_lowercase().contains(&q)
-                            || desc.to_ascii_lowercase().contains(&q)
-                        {
-                            items.push(ComposerMenuItem {
-                                id: format!("prov-cmd/{clean}"),
-                                label: format!("/{clean}"),
-                                description: desc,
-                                badge: Some(prov_label.clone()),
-                                action: ComposerMenuAction::InsertText(format!("/{clean} ")),
-                            });
-                        }
-                    }
-
-                    super::composer_state::push_matching_skill_items(
-                        prov.skills_for_cwd(&active_cwd),
-                        &q,
-                        true,
-                        &mut seen,
-                        &mut items,
-                    );
-                }
-
-                let app_shortcuts: &[(&str, &str)] = &[
-                    ("plan", "Switch new thread to Plan mode"),
-                    ("build", "Switch new thread to Build mode"),
+                let core = [AppCommand::now("model", "Switch response model for this thread")];
+                let shortcuts = [
+                    AppCommand::now("plan", "Switch new thread to Plan mode"),
+                    AppCommand::now("build", "Switch new thread to Build mode"),
                 ];
-                for &(name, desc) in app_shortcuts {
-                    if !seen.insert(name.to_owned()) {
-                        continue;
-                    }
-                    if q.is_empty()
-                        || name.contains(&q)
-                        || desc.to_ascii_lowercase().contains(&q)
-                    {
-                        items.push(ComposerMenuItem {
-                            id: format!("builtin/{name}"),
-                            label: format!("/{name}"),
-                            description: desc.to_owned(),
-                            badge: Some("App".to_owned()),
-                            action: ComposerMenuAction::Builtin(name.to_owned()),
-                        });
-                    }
-                }
+                menu.push_slash_commands(&core, provider, &cwd, &shortcuts);
             }
             ComposerTriggerKind::Skill => {
-                if let Some(prov) = active_provider {
-                    super::composer_state::push_matching_skill_items(
-                        prov.skills_for_cwd(&active_cwd),
-                        &q,
-                        false,
-                        &mut seen,
-                        &mut items,
-                    );
-                } else {
-                    for prov in self.providers_for_env(&env) {
-                        super::composer_state::push_matching_skill_items(
-                            prov.skills_for_cwd(&active_cwd),
-                            &q,
-                            false,
-                            &mut seen,
-                            &mut items,
-                        );
-                    }
-                }
+                menu.push_provider_skills(provider, self.providers_for_env(&env), &cwd);
             }
             ComposerTriggerKind::PullRequest => {
-                let is_focused = norm_env_id(&self.environment.environment_id) == env;
-                let selected_pid = self.master_new_work_project().map(|p| p.id);
-                let prs: &[PullRequestEntry] = if is_focused {
-                    self.pull_requests.as_slice()
-                } else {
-                    self.other_servers
-                        .get(&env)
-                        .map(|o| o.live.pull_requests.as_slice())
-                        .unwrap_or(&[])
-                };
-                let threads: &[ThreadShell] = if is_focused {
-                    self.threads.as_slice()
-                } else {
-                    self.other_servers
-                        .get(&env)
-                        .map(|o| o.threads.as_slice())
-                        .unwrap_or(&[])
-                };
-
-                let push_entry = |entry: &PullRequestEntry,
-                                  seen: &mut HashSet<String>,
-                                  items: &mut Vec<ComposerMenuItem>| {
-                    let key = format!("{}#{}", entry.repository, entry.number);
-                    if !seen.insert(key) {
-                        return;
-                    }
-                    let num_str = entry.number.to_string();
-                    if q.is_empty()
-                        || num_str.contains(&q)
-                        || entry.title.to_ascii_lowercase().contains(&q)
-                    {
-                        let resolved = crate::ui::prs_issues_view::make_resolved_pr_link(entry);
-                        let id = if entry.repository.is_empty() {
-                            format!("pr/{}", entry.number)
-                        } else {
-                            format!("pr/{}/{}", entry.repository, entry.number)
-                        };
-                        items.push(ComposerMenuItem {
-                            id,
-                            label: format!("#{}", entry.number),
-                            description: entry.title.clone(),
-                            badge: Some(entry.state.clone()),
-                            action: ComposerMenuAction::InsertPr(Box::new(resolved)),
-                        });
-                    }
-                };
-
-                if let Some(pid) = selected_pid.as_deref() {
+                let prs = self.pull_requests_in_env(&env);
+                // Those of the project the work is for come first.
+                if let Some(pid) = self.master_new_work_project().map(|p| p.id) {
                     for entry in prs.iter().filter(|e| e.project_id == pid) {
-                        push_entry(entry, &mut seen, &mut items);
+                        menu.push_pr_entry(entry);
                     }
-                    for thr in threads.iter().filter(|t| t.project_id == pid) {
-                        for pr in thr.active_pull_requests() {
-                            let key = format!("{}#{}", pr.repository, pr.number);
-                            if !seen.insert(key) {
-                                continue;
-                            }
-                            let title = pr
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| format!("Pull Request #{}", pr.number));
-                            let num_str = pr.number.to_string();
-                            if q.is_empty()
-                                || num_str.contains(&q)
-                                || title.to_ascii_lowercase().contains(&q)
-                            {
-                                let id = if pr.repository.is_empty() {
-                                    format!("pr/{}", pr.number)
-                                } else {
-                                    format!("pr/{}/{}", pr.repository, pr.number)
-                                };
-                                items.push(ComposerMenuItem {
-                                    id,
-                                    label: format!("#{}", pr.number),
-                                    description: title,
-                                    badge: pr.state.clone(),
-                                    action: ComposerMenuAction::InsertPr(Box::new(pr)),
-                                });
-                            }
-                        }
+                    let threads = self.threads_in_env(&env).iter().filter(|t| t.project_id == pid);
+                    for pr in threads.flat_map(ThreadShell::active_pull_requests) {
+                        menu.push_linked_pr(pr);
                     }
                 }
                 for entry in prs {
-                    push_entry(entry, &mut seen, &mut items);
+                    menu.push_pr_entry(entry);
                 }
             }
             ComposerTriggerKind::Path => {
-                let entries: &[ProjectEntry] = self.master_new_work_file_entries().unwrap_or(&[]);
-                for entry in super::composer_state::matching_paths(entries, &q) {
-                    items.push(ComposerMenuItem {
-                        id: format!("path/{}", entry.path),
-                        label: format!("@{}", entry.path),
-                        description: if entry.kind == "directory" {
-                            "Folder".to_owned()
-                        } else {
-                            "File".to_owned()
-                        },
-                        badge: None,
-                        action: ComposerMenuAction::InsertText(format!("@{} ", entry.path)),
-                    });
-                }
+                menu.push_paths(self.master_new_work_file_entries().unwrap_or(&[]));
             }
         }
-
-        if !q.is_empty() && trigger.kind != ComposerTriggerKind::Path {
-            let match_rank = |item: &ComposerMenuItem| -> u8 {
-                let lbl = item.label.to_ascii_lowercase();
-                let bare = lbl.trim_start_matches(['/', '$', ':', '#', '@']);
-                if bare == q {
-                    0
-                } else if bare.starts_with(&q) {
-                    1
-                } else if bare.contains(&q) {
-                    2
-                } else {
-                    3
-                }
-            };
-            items.sort_by_key(|it| match_rank(it));
-        }
-
-        if items.len() > 48 {
-            items.truncate(48);
-        }
-        Some((trigger, items))
+        Some(menu.finish())
     }
 
     fn master_new_work_provider_offers_command(&self, name: &str) -> bool {
-        let Some(provider) = self.master_new_work_provider() else {
-            return false;
-        };
         let cwd = self.master_new_work_cwd().unwrap_or_default();
-        provider
-            .slash_commands_for_cwd(&cwd)
-            .iter()
-            .any(|c| c.name.trim().trim_start_matches('/').eq_ignore_ascii_case(name))
+        self.master_new_work_provider().is_some_and(|p| p.offers_command(&cwd, name))
     }
 
     fn is_master_new_work_app_command(&self, name: &str) -> bool {
@@ -8758,35 +8189,16 @@ impl AppState {
             return false;
         }
         let item = &items[idx.min(items.len() - 1)];
-        match &item.action {
-            ComposerMenuAction::Builtin(name) => {
-                let name = name.clone();
-                self.replace_master_new_work_trigger(&trigger, "");
-                self.execute_master_new_work_builtin(&name, tx)
-            }
-            ComposerMenuAction::InsertText(replacement) => {
-                if trigger.kind == ComposerTriggerKind::SlashCommand {
-                    let name = replacement.trim().trim_start_matches('/').to_ascii_lowercase();
-                    self.master_feed.new_work.picked_command =
-                        Some((name, item.id.starts_with("builtin/")));
-                }
-                self.replace_master_new_work_trigger(&trigger, replacement);
-                tx.focus(super::MASTER_NEW_WORK_INPUT_KEY, false);
-                self.master_feed.bump();
-                true
-            }
-            ComposerMenuAction::InsertPr(pr) => {
-                let replacement = if !pr.url.is_empty() {
-                    format!("{} ", pr.url)
-                } else {
-                    format!("#{} ", pr.number)
-                };
-                self.replace_master_new_work_trigger(&trigger, &replacement);
-                tx.focus(super::MASTER_NEW_WORK_INPUT_KEY, false);
-                self.master_feed.bump();
-                true
-            }
+        self.replace_master_new_work_trigger(&trigger, &item.inserted_text());
+        if let ComposerMenuAction::Builtin(name) = &item.action {
+            return self.execute_master_new_work_builtin(name, tx);
         }
+        if trigger.kind == ComposerTriggerKind::SlashCommand {
+            self.master_feed.new_work.picked_command = Some(item.slash_command());
+        }
+        tx.focus(super::MASTER_NEW_WORK_INPUT_KEY, false);
+        self.master_feed.bump();
+        true
     }
 
     pub fn toggle_master_new_work_model_picker(&mut self) {
@@ -8930,6 +8342,23 @@ impl AppState {
     /// top-to-bottom visual order in `master_virtual_stream`.
     pub fn master_triage_targets(&self) -> Vec<(String, String, String)> {
         crate::ui::master_home::visible_master_triage_targets(self)
+    }
+
+    /// The row that takes the place of `(env, thread_id)` once it leaves Hub: the one after it, or
+    /// the one before when it was the last. `env` is normalized.
+    fn next_master_triage_target(
+        &self,
+        env: &str,
+        thread_id: &str,
+    ) -> Option<(String, String, String)> {
+        let mut targets = self.master_triage_targets();
+        let at = targets.iter().position(|(e, t, _)| e == env && t == thread_id)?;
+        let next = if at + 1 < targets.len() { at + 1 } else { at.checked_sub(1)? };
+        Some(targets.swap_remove(next))
+    }
+
+    pub(super) fn next_master_row_focus(&self, env: &str, thread_id: &str) -> Option<(String, String)> {
+        self.next_master_triage_target(env, thread_id).map(|(e, t, _)| (e, t))
     }
 
     /// Steps the topmost Slide-Over Sheet to the previous (`-1`) or next (`+1`) visible stream card
@@ -9087,16 +8516,8 @@ impl AppState {
                     if let Some(MasterSheetKind::CustomEvent { event_id }) =
                         self.master_feed.sheet_stack.last().map(|layer| layer.kind.clone())
                     {
-                        let targets = self.master_triage_targets();
-                        let next_focus = targets
-                            .iter()
-                            .position(|(e, t, _)| e == CUSTOM_EVENT_ROW_ENV && t == &event_id)
-                            .and_then(|idx| {
-                                targets
-                                    .get(idx + 1)
-                                    .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
-                            })
-                            .map(|(e, t, _)| (e.clone(), t.clone()));
+                        let next_focus =
+                            self.next_master_row_focus(CUSTOM_EVENT_ROW_ENV, &event_id);
                         self.resolve_custom_hub_event(&event_id);
                         self.master_feed.focused_row_key = next_focus;
                         if self
@@ -9250,15 +8671,7 @@ impl AppState {
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
                 if let Some((env, tid)) = focused_pair {
-                    let next_focus = targets
-                        .iter()
-                        .position(|(e, t, _)| e == &env && t == &tid)
-                        .and_then(|idx| {
-                            targets
-                                .get(idx + 1)
-                                .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
-                        })
-                        .map(|(e, t, _)| (e.clone(), t.clone()));
+                    let next_focus = self.next_master_row_focus(&env, &tid);
                     if env == CUSTOM_EVENT_ROW_ENV {
                         self.resolve_custom_hub_event(&tid);
                     } else {
@@ -9288,15 +8701,7 @@ impl AppState {
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "x" => {
                 if let Some((env, tid)) = focused_pair {
-                    let next_focus = targets
-                        .iter()
-                        .position(|(e, t, _)| e == &env && t == &tid)
-                        .and_then(|idx| {
-                            targets
-                                .get(idx + 1)
-                                .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
-                        })
-                        .map(|(e, t, _)| (e.clone(), t.clone()));
+                    let next_focus = self.next_master_row_focus(&env, &tid);
                     if env == CUSTOM_EVENT_ROW_ENV {
                         self.dismiss_custom_hub_event(&tid);
                     } else {

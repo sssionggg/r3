@@ -16,18 +16,13 @@ pub struct VcsWorkingFile {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct VcsWorkingTree {
-    #[serde(default)]
     pub files: Vec<VcsWorkingFile>,
     /// There are too many files for the server to list.
-    #[serde(default)]
     pub files_omitted: Option<bool>,
-    #[serde(default)]
     pub file_count: Option<usize>,
-    #[serde(default)]
     pub insertions: usize,
-    #[serde(default)]
     pub deletions: usize,
 }
 
@@ -42,39 +37,26 @@ pub struct VcsPrSummary {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct VcsBranchChanges {
-    #[serde(default)]
     pub base_ref: Option<String>,
-    #[serde(default)]
     pub insertions: usize,
-    #[serde(default)]
     pub deletions: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct VcsStatus {
-    #[serde(default)]
     pub is_repo: bool,
     /// The branch, or `None` when a commit is checked out without one.
-    #[serde(default)]
     pub ref_name: Option<String>,
-    #[serde(default)]
     pub is_default_ref: Option<bool>,
-    #[serde(default)]
     pub has_working_tree_changes: bool,
-    #[serde(default)]
     pub working_tree: VcsWorkingTree,
-    #[serde(default)]
     pub branch_changes: Option<VcsBranchChanges>,
-    #[serde(default)]
     pub ahead_count: usize,
-    #[serde(default)]
     pub behind_count: usize,
-    #[serde(default)]
     pub ahead_of_default_count: usize,
-    #[serde(default)]
     pub pr: Option<VcsPrSummary>,
 }
 
@@ -86,16 +68,12 @@ pub struct VcsRef {
     pub current: bool,
     #[serde(default)]
     pub is_default: bool,
-    #[serde(default)]
-    pub is_remote: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct VcsListRefsResult {
-    #[serde(default)]
     pub refs: Vec<VcsRef>,
-    #[serde(default)]
     pub branches: Vec<VcsRef>,
 }
 
@@ -184,11 +162,9 @@ pub struct ProjectEntry {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ProjectEntriesResult {
-    #[serde(default)]
     pub entries: Vec<ProjectEntry>,
-    #[serde(default)]
     pub truncated: bool,
 }
 
@@ -226,35 +202,26 @@ pub struct ProjectContentMatch {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ProjectSearchContentsResult {
-    #[serde(default)]
     pub matches: Vec<ProjectContentMatch>,
-    #[serde(default)]
     pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadTurnRepositoryDiff {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub repository_path: String,
-    #[serde(default)]
     pub relative_path: String,
-    #[serde(default)]
     pub diff: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadDiffResponse {
-    #[serde(default)]
     pub thread_id: String,
-    #[serde(default)]
     pub diff: String,
-    #[serde(default)]
     pub repositories: Vec<ThreadTurnRepositoryDiff>,
 }
 
@@ -277,15 +244,11 @@ pub struct AuthSessionState {
     #[serde(default)]
     pub authenticated: bool,
     #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
     pub session_method: Option<String>,
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
     #[serde(default)]
     pub permissions: Option<Vec<String>>,
-    #[serde(default)]
-    pub expires_at: Option<String>,
     /// True when the server's `/api/auth/session` probe failed so client-side `can()` fails closed
     /// instead of assuming an open unauthenticated server.
     #[serde(skip)]
@@ -338,17 +301,12 @@ impl AuthSessionState {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AuthClientMetadata {
-    #[serde(default)]
     pub label: Option<String>,
-    #[serde(default)]
     pub ip_address: Option<String>,
-    #[serde(default)]
     pub device_type: String,
-    #[serde(default)]
     pub os: Option<String>,
-    #[serde(default)]
     pub browser: Option<String>,
 }
 
@@ -365,15 +323,7 @@ pub struct AuthConnectDeviceRequest {
 pub struct AuthPairingLink {
     pub id: String,
     #[serde(default)]
-    pub subject: String,
-    #[serde(default)]
     pub label: Option<String>,
-    #[serde(default)]
-    pub scopes: Vec<String>,
-    #[serde(default)]
-    pub created_at: String,
-    #[serde(default)]
-    pub expires_at: String,
     #[serde(default)]
     pub connect_device_request: Option<AuthConnectDeviceRequest>,
 }
@@ -385,8 +335,6 @@ pub struct AuthConnectDevice {
     pub verification_code: String,
     #[serde(default)]
     pub client: Option<AuthClientMetadata>,
-    #[serde(default)]
-    pub approved_at: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -396,13 +344,7 @@ pub struct AuthClientSession {
     #[serde(default)]
     pub subject: String,
     #[serde(default)]
-    pub method: String,
-    #[serde(default)]
     pub client: AuthClientMetadata,
-    #[serde(default)]
-    pub issued_at: String,
-    #[serde(default)]
-    pub expires_at: String,
     #[serde(default)]
     pub connected: bool,
     #[serde(default)]
@@ -414,25 +356,17 @@ pub struct AuthClientSession {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AuthAccessSnapshot {
-    #[serde(default)]
     pub pairing_links: Vec<AuthPairingLink>,
-    #[serde(default)]
     pub client_sessions: Vec<AuthClientSession>,
-    #[serde(default)]
     pub connect_devices: Vec<AuthConnectDevice>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthPairingCredentialResult {
-    pub id: String,
     pub credential: String,
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub expires_at: String,
     #[serde(default)]
     pub purpose: Option<String>,
     #[serde(default)]
@@ -621,15 +555,11 @@ pub struct GuestShareResult {
 
 /// One active guest share returned by `guestShare.list` (`packages/contracts/src/guestShare.ts`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct GuestShareListEntry {
-    #[serde(default)]
     pub thread_id: String,
-    #[serde(default)]
     pub share_id: String,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub guest_name: Option<String>,
 }
 
@@ -702,15 +632,12 @@ pub struct PullRequestStackHead {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestMergeCapabilities {
-    #[serde(default)]
     pub merge: bool,
-    #[serde(default)]
     pub squash: bool,
-    #[serde(default)]
     pub rebase: bool,
-    #[serde(default, rename = "fast-forward")]
+    #[serde(rename = "fast-forward")]
     pub fast_forward: Option<bool>,
 }
 
@@ -727,11 +654,9 @@ impl PullRequestMergeCapabilities {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestMergeQueueEntry {
-    #[serde(default)]
     pub state: String,
-    #[serde(default)]
     pub position: usize,
 }
 
@@ -770,13 +695,10 @@ impl PullRequestMergeQueueEntry {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestMergeQueueRemoval {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub removed_at: String,
-    #[serde(default)]
     pub reason: Option<String>,
 }
 
@@ -927,28 +849,20 @@ pub fn pr_mergeability_is_known(mergeability: Option<&str>) -> bool {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestListProjectError {
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub project_title: String,
-    #[serde(default)]
     pub message: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestListResult {
-    #[serde(default)]
     pub viewers: std::collections::HashMap<String, String>,
-    #[serde(default)]
     pub entries: Vec<PullRequestEntry>,
-    #[serde(default)]
     pub errors: Vec<PullRequestListProjectError>,
-    #[serde(default)]
     pub truncated: bool,
-    #[serde(default)]
     pub next_cursors: std::collections::HashMap<String, String>,
 }
 
@@ -1034,121 +948,81 @@ impl PullRequestCheck {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestComment {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub author: Option<PullRequestActor>,
-    #[serde(default)]
     pub body: String,
-    #[serde(default)]
     pub created_at: String,
-    #[serde(default)]
     pub path: Option<String>,
-    #[serde(default)]
     pub review_state: Option<String>,
-    #[serde(default)]
     pub url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestCommit {
-    #[serde(default)]
     pub sha: String,
-    #[serde(default)]
     pub message_headline: String,
-    #[serde(default)]
     pub author_name: Option<String>,
-    #[serde(default)]
     pub committed_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestCapabilities {
-    #[serde(default)]
     pub actions: Vec<String>,
-    #[serde(default)]
     pub merge_methods: Vec<String>,
-    #[serde(default)]
     pub review: Option<PullRequestReviewCapabilities>,
-    #[serde(default)]
     pub stacks: Option<bool>,
-    #[serde(default)]
     pub stack_actions: Option<bool>,
-    #[serde(default)]
     pub stack_auto_merge: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestReviewCapabilities {
     /// Whether a comment can go on a line of the diff.
-    #[serde(default)]
     pub inline_comment: bool,
     /// Whether it can go on several lines.
-    #[serde(default)]
     pub range_comment: Option<bool>,
-    #[serde(default)]
     pub verdicts: Vec<String>,
-    #[serde(default)]
     pub reply: bool,
-    #[serde(default)]
     pub resolve: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestViewerPermissions {
-    #[serde(default)]
     pub actions: Vec<String>,
-    #[serde(default)]
     pub verdicts: Vec<String>,
-    #[serde(default)]
     pub comment: Option<bool>,
-    #[serde(default)]
     pub resolve: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestPreview {
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub repository: String,
-    #[serde(default)]
     pub number: u64,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub url: String,
-    #[serde(default)]
     pub author: Option<PullRequestActor>,
-    #[serde(default)]
     pub state: String,
-    #[serde(default)]
     pub is_draft: bool,
-    #[serde(default)]
     pub created_at: String,
-    #[serde(default)]
     pub updated_at: Option<String>,
 }
 
 /// The part of the pull request a `pullRequests.runAction` answers with that says what the action
 /// led to. A merge that succeeded can have only queued the pull request, or turned on auto-merge.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestActionSummary {
-    #[serde(default)]
     pub state: String,
-    #[serde(default)]
     pub auto_merge_enabled: Option<bool>,
-    #[serde(default)]
     pub merge_queue: Option<PullRequestMergeQueueEntry>,
 }
 
@@ -1197,87 +1071,48 @@ impl MergeOutcome {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestDetail {
-    #[serde(default)]
     pub provider: String,
     /// When the host said so, in milliseconds.
-    #[serde(default)]
     pub observed_at: Option<f64>,
-    #[serde(default)]
     pub capabilities: Option<PullRequestCapabilities>,
-    #[serde(default)]
     pub merge_capabilities: Option<PullRequestMergeCapabilities>,
-    #[serde(default)]
     pub viewer_permissions: Option<PullRequestViewerPermissions>,
-    #[serde(default)]
     pub stack: Option<PullRequestStackMembership>,
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub project_title: String,
-    #[serde(default)]
     pub repository: String,
-    #[serde(default)]
     pub number: u64,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub body: String,
-    #[serde(default)]
     pub url: String,
-    #[serde(default)]
     pub author: Option<PullRequestActor>,
-    #[serde(default)]
     pub state: String,
-    #[serde(default)]
     pub is_draft: bool,
-    #[serde(default)]
     pub mergeability: String,
-    #[serde(default)]
     pub rebase_required: Option<bool>,
-    #[serde(default)]
     pub base_comparison: Option<String>,
-    #[serde(default)]
     pub merge_state_status: Option<String>,
-    #[serde(default)]
     pub additions: usize,
-    #[serde(default)]
     pub deletions: usize,
-    #[serde(default)]
     pub changed_files: usize,
-    #[serde(default)]
     pub head_branch: String,
-    #[serde(default)]
     pub head_sha: Option<String>,
-    #[serde(default)]
     pub base_branch: String,
-    #[serde(default)]
     pub created_at: String,
-    #[serde(default)]
     pub updated_at: String,
-    #[serde(default)]
     pub merged_at: Option<String>,
-    #[serde(default)]
     pub closed_at: Option<String>,
-    #[serde(default)]
     pub reviewers: Vec<PullRequestActor>,
-    #[serde(default)]
     pub labels: Vec<PullRequestLabel>,
-    #[serde(default)]
     pub checks: Vec<PullRequestCheck>,
-    #[serde(default)]
     pub review_decision: Option<String>,
-    #[serde(default)]
     pub auto_merge_enabled: Option<bool>,
-    #[serde(default)]
     pub auto_merge_method: Option<String>,
     /// The host refuses an immediate merge until every thread is resolved; auto-merge can still be armed.
-    #[serde(default)]
     pub unresolved_threads_block_merge: Option<bool>,
-    #[serde(default)]
     pub merge_queue: Option<PullRequestMergeQueueEntry>,
-    #[serde(default)]
     pub merge_queue_removal: Option<PullRequestMergeQueueRemoval>,
 }
 
@@ -1292,15 +1127,11 @@ impl PullRequestDetail {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestActivity {
-    #[serde(default)]
     pub comments: Vec<PullRequestComment>,
-    #[serde(default)]
     pub comment_count: usize,
-    #[serde(default)]
     pub review_threads: Vec<PullRequestReviewThread>,
-    #[serde(default)]
     pub commits: Vec<PullRequestCommit>,
 }
 
@@ -1328,75 +1159,56 @@ pub struct PullRequestReviewThread {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestDiffResult {
-    #[serde(default)]
     pub patch: String,
-    #[serde(default)]
     pub truncated: bool,
-    #[serde(default)]
     pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestFileViewed {
-    #[serde(default)]
     pub path: String,
-    #[serde(default)]
     pub state: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestFilesViewedResult {
-    #[serde(default)]
     pub files: Vec<PullRequestFileViewed>,
-    #[serde(default)]
     pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestReviewGuideAttention {
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub note: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestReviewGuideFile {
-    #[serde(default)]
     pub path: String,
-    #[serde(default)]
     pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestReviewGuideStop {
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub summary: String,
-    #[serde(default)]
     pub attention: Option<PullRequestReviewGuideAttention>,
-    #[serde(default)]
     pub files: Vec<PullRequestReviewGuideFile>,
-    #[serde(default)]
     pub questions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestReviewGuide {
-    #[serde(default)]
     pub head_sha: String,
-    #[serde(default)]
     pub generated_at: String,
-    #[serde(default)]
     pub stops: Vec<PullRequestReviewGuideStop>,
 }
 
@@ -1422,50 +1234,36 @@ pub enum PullRequestReviewGuideRun {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestReviewGuideResult {
-    #[serde(default)]
     pub guide: Option<PullRequestReviewGuide>,
-    #[serde(default)]
     pub run: Option<PullRequestReviewGuideRun>,
-    #[serde(default)]
     pub current_head_sha: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestArtifactItem {
-    #[serde(default)]
     pub number: u64,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub author: Option<String>,
-    #[serde(default)]
     pub commit_sha: Option<String>,
-    #[serde(default)]
     pub markdown: Option<String>,
-    #[serde(default)]
     pub html_updated_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestArtifacts {
-    #[serde(default)]
     pub items: Vec<PullRequestArtifactItem>,
-    #[serde(default)]
     pub has_next_page: bool,
-    #[serde(default)]
     pub html: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct IssueState {
-    #[serde(default)]
     pub category: String,
-    #[serde(default)]
     pub name: String,
 }
 
@@ -1510,47 +1308,32 @@ pub struct IssueListResult {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct IssueCapabilities {
-    #[serde(default)]
     pub create: bool,
-    #[serde(default)]
     pub edit: bool,
-    #[serde(default)]
     pub comment: bool,
-    #[serde(default)]
     pub labels: bool,
-    #[serde(default)]
     pub assignees: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct IssueViewerPermissions {
-    #[serde(default)]
     pub set_state: bool,
-    #[serde(default)]
     pub comment: bool,
-    #[serde(default)]
     pub edit: bool,
-    #[serde(default)]
     pub labels: bool,
-    #[serde(default)]
     pub assignees: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct IssueLinkedThread {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub archived_at: Option<String>,
-    #[serde(default)]
     pub settled: bool,
 }
 
@@ -1631,16 +1414,6 @@ pub struct IssueLinkedPullRequest {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkflowSummary {
-    pub name: String,
-    #[serde(default)]
-    pub version: u64,
-    #[serde(default)]
-    pub triggers: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct WorkflowRun {
     pub run_id: String,
     pub workflow: String,
@@ -1650,10 +1423,6 @@ pub struct WorkflowRun {
     pub status: String,
     #[serde(default)]
     pub detail: Option<String>,
-    #[serde(default)]
-    pub started_at: String,
-    #[serde(default)]
-    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1663,8 +1432,6 @@ pub struct WorkflowQuestion {
     pub name: String,
     #[serde(default)]
     pub request: Value,
-    #[serde(default)]
-    pub asked_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1729,101 +1496,70 @@ impl WorkflowQuestion {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WorkflowDefinitionProblem {
-    #[serde(default)]
     pub message: String,
-    #[serde(default)]
     pub file: Option<String>,
-    #[serde(default)]
     pub line: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WorkflowDefinitionFile {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub source: String,
-    #[serde(default)]
     pub workflows: Vec<String>,
-    #[serde(default)]
     pub problems: Vec<WorkflowDefinitionProblem>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WorkflowDefinitionFiles {
-    #[serde(default)]
     pub directory: String,
-    #[serde(default)]
     pub single: bool,
-    #[serde(default)]
     pub files: Vec<WorkflowDefinitionFile>,
-    #[serde(default)]
     pub problems: Vec<WorkflowDefinitionProblem>,
-    #[serde(default)]
     pub revision: u64,
-    #[serde(default)]
     pub problem: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WorkflowDefinitionChangeResult {
-    #[serde(default)]
     pub changed: bool,
-    #[serde(default)]
     pub problems: Vec<WorkflowDefinitionProblem>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WorkflowRunsSnapshot {
-    #[serde(default)]
-    pub workflows: Vec<WorkflowSummary>,
-    #[serde(default)]
+    /// The workflows of the server, which are only counted.
+    pub workflows: Vec<serde::de::IgnoredAny>,
     pub runs: Vec<WorkflowRun>,
-    #[serde(default)]
     pub questions: Vec<WorkflowQuestion>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ScheduledTaskWebhookEndpoint {
-    #[serde(default)]
     pub path: String,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub has_secret: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ScheduledTaskWebhookDeliverySummary {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub task_id: String,
-    #[serde(default)]
     pub received_at: String,
-    #[serde(default)]
     pub method: String,
-    #[serde(default)]
     pub content_type: Option<String>,
-    #[serde(default)]
     pub body_bytes: u64,
-    #[serde(default)]
     pub outcome: String,
-    #[serde(default)]
     pub signature_verified: bool,
-    #[serde(default)]
     pub pending_window: Option<bool>,
-    #[serde(default)]
     pub missing_fields: Vec<String>,
-    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -1884,15 +1620,11 @@ pub struct ScheduledTaskSummary {
     #[serde(default)]
     pub next_run_at: Option<String>,
     #[serde(default)]
-    pub last_run_at: Option<String>,
-    #[serde(default)]
     pub last_run_status: Option<String>,
     #[serde(default)]
     pub last_run_error: Option<String>,
     #[serde(default)]
     pub last_run_queued: Option<bool>,
-    #[serde(default)]
-    pub last_run_in_progress: Option<bool>,
     #[serde(default)]
     pub run_count: usize,
     #[serde(default)]
@@ -1999,26 +1731,19 @@ impl ScheduledTaskSummary {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ScheduledTaskListResult {
-    #[serde(default)]
     pub tasks: Vec<ScheduledTaskSummary>,
-    #[serde(default)]
     pub time_zone: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct UsageTokenTotals {
-    #[serde(default)]
     pub uncached_input_tokens: u64,
-    #[serde(default)]
     pub cached_input_tokens: u64,
-    #[serde(default)]
     pub cache_creation_tokens: u64,
-    #[serde(default)]
     pub output_tokens: u64,
-    #[serde(default)]
     pub reasoning_tokens: u64,
 }
 
@@ -2033,91 +1758,57 @@ impl UsageTokenTotals {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct UsageCategoryCost {
-    #[serde(default)]
     pub input: f64,
-    #[serde(default)]
     pub cache_read: f64,
-    #[serde(default)]
     pub cache_write: f64,
-    #[serde(default)]
     pub output: f64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct UsageBucket {
-    #[serde(default)]
     pub day: String,
-    #[serde(default)]
     pub hour_start: Option<String>,
-    #[serde(default)]
     pub provider: String,
-    #[serde(default)]
     pub model: String,
-    #[serde(default)]
     pub source_path: Option<String>,
-    #[serde(default)]
     pub totals: UsageTokenTotals,
-    #[serde(default)]
     pub cost_usd: f64,
     /// The part of `cost_usd` from sessions T3 Code is known to have run. Absent when there is none.
-    #[serde(default)]
     pub t3_cost_usd: Option<f64>,
-    #[serde(default)]
     pub cache_savings_usd: f64,
-    #[serde(default)]
     pub category_cost_usd: Option<UsageCategoryCost>,
-    #[serde(default)]
     pub fast_cost_usd: Option<f64>,
-    #[serde(default)]
     pub ultrafast_cost_usd: Option<f64>,
-    #[serde(default)]
     pub speed_premium_usd: Option<f64>,
-    #[serde(default)]
     pub cost_source: Option<String>,
-    #[serde(default)]
     pub records: u64,
-    #[serde(default)]
     pub unpriced_records: u64,
-    #[serde(default)]
     pub unpriced_tokens: Option<u64>,
-    #[serde(default)]
     pub sessions: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct UsageSourceFingerprint {
-    #[serde(default)]
     pub host_id: String,
-    #[serde(default)]
     pub provider: String,
-    #[serde(default)]
     pub resolved_home_path: String,
-    #[serde(default)]
     pub volume_id: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct UsageSource {
-    #[serde(default)]
     pub fingerprint: UsageSourceFingerprint,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub scanned_files: u64,
-    #[serde(default)]
     pub skipped_files: u64,
-    #[serde(default)]
     pub malformed_records: u64,
-    #[serde(default)]
     pub distinct_sessions: u64,
-    #[serde(default)]
     pub message: Option<String>,
-    #[serde(default)]
     pub refreshing: Option<bool>,
 }
 
@@ -2125,27 +1816,17 @@ pub struct UsageSource {
 pub struct UsagePricing {}
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct UsageSummary {
-    #[serde(default)]
     pub contract_version: u32,
-    #[serde(default)]
     pub read_at: String,
-    #[serde(default)]
     pub time_zone: String,
-    #[serde(default)]
     pub since_day: String,
-    #[serde(default)]
     pub until_day: String,
-    #[serde(default)]
     pub buckets: Vec<UsageBucket>,
-    #[serde(default)]
     pub sources: Vec<UsageSource>,
-    #[serde(default)]
     pub access_requests: Vec<serde::de::IgnoredAny>,
-    #[serde(default)]
     pub pricing: Option<UsagePricing>,
-    #[serde(default)]
     pub scan_duration_ms: u64,
 }
 
