@@ -2428,6 +2428,7 @@ impl AppState {
                         && !t.is_archived()
                         && (home_env != self.master_env_key() || !self.draft_threads.contains(&t.id))
                         && master_id != Some(t.id.as_str())
+                        && (t.needs_attention() || !self.is_hub_feeder_automation_thread(&home_env, t))
                 })
                 .collect();
             threads.sort_by(|a, b| {

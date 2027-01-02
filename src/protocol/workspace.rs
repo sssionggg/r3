@@ -1674,6 +1674,143 @@ impl ScheduledTaskSummary {
             self.thread_id.as_deref().filter(|id| !id.is_empty())
         }
     }
+
+    /// Whether this scheduled task exists to feed structured `r3-hub` events into Hub (via fenced
+    /// `` ```r3-hub `` reply blocks or `r3 hub push/emit/resolve/dismiss`) without opting into
+    /// keeping its own thread row (`keep_thread_row: true` / `--keep-thread-row`).
+    pub fn suppresses_hub_thread_row(&self) -> bool {
+        let gate = self.gate_script.as_deref().unwrap_or("");
+        let emits_hub = has_fenced_r3_hub_marker(&self.prompt)
+            || has_json_bool_setting(&self.prompt, &["keep_thread_row", "keepThreadRow"], false)
+            || has_json_bool_setting(&self.prompt, &["suppress_thread", "suppressThread"], true)
+            || has_r3_hub_cli_command(&self.prompt)
+            || has_r3_hub_cli_command(gate);
+        if !emits_hub {
+            return false;
+        }
+        let keeps_row = has_flag_token(&self.prompt, "--keep-thread-row")
+            || has_flag_token(gate, "--keep-thread-row")
+            || has_json_bool_setting(&self.prompt, &["keep_thread_row", "keepThreadRow"], true)
+            || has_json_bool_setting(&self.prompt, &["suppress_thread", "suppressThread"], false)
+            || has_json_bool_setting(gate, &["keep_thread_row", "keepThreadRow"], true)
+            || has_json_bool_setting(gate, &["suppress_thread", "suppressThread"], false);
+        !keeps_row
+    }
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn is_flag_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+fn has_flag_token(text: &str, flag: &str) -> bool {
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(flag) {
+        let start = offset + rel;
+        let end = start + flag.len();
+        let prev_ok = text[..start].chars().next_back().is_none_or(|c| !is_flag_char(c));
+        let next_ok = text[end..].chars().next().is_none_or(|c| !is_flag_char(c));
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn has_json_bool_setting(text: &str, keys: &[&str], expected: bool) -> bool {
+    let literal = if expected { "true" } else { "false" };
+    for key in keys {
+        let mut offset = 0;
+        while let Some(rel) = text[offset..].find(key) {
+            let start = offset + rel;
+            let end = start + key.len();
+            offset = end;
+            let prev_ok = text[..start].chars().next_back().is_none_or(|c| !is_ident_char(c));
+            if !prev_ok {
+                continue;
+            }
+            let after = &text[end..];
+            let after = after
+                .strip_prefix('"')
+                .or_else(|| after.strip_prefix('\''))
+                .unwrap_or(after);
+            let Some(after_colon) = after.trim_start().strip_prefix(':') else {
+                continue;
+            };
+            let val = after_colon.trim_start();
+            if val
+                .strip_prefix(literal)
+                .is_some_and(|rest| rest.chars().next().is_none_or(|c| !is_ident_char(c)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_fenced_r3_hub_marker(text: &str) -> bool {
+    for fence in ["```", "~~~"] {
+        let fence_char = fence.as_bytes()[0] as char;
+        let mut offset = 0;
+        while let Some(rel) = text[offset..].find(fence) {
+            let end = offset + rel + fence.len();
+            let rest = text[end..]
+                .trim_start_matches(fence_char)
+                .trim_start_matches([' ', '\t']);
+            if rest.len() >= 6 && rest.as_bytes()[..6].eq_ignore_ascii_case(b"r3-hub") {
+                let next_ok = rest[6..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_flag_char(c));
+                if next_ok {
+                    return true;
+                }
+            }
+            offset = end;
+        }
+    }
+    false
+}
+
+fn has_r3_hub_cli_command(text: &str) -> bool {
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find("r3") {
+        let start = offset + rel;
+        let end = start + 2;
+        offset = end;
+        let prev_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_flag_char(c));
+        if !prev_ok {
+            continue;
+        }
+        let rest = &text[end..];
+        let trimmed1 = rest.trim_start_matches([' ', '\t']);
+        if trimmed1.len() == rest.len() {
+            continue;
+        }
+        let Some(after_hub) = trimmed1.strip_prefix("hub") else {
+            continue;
+        };
+        let trimmed2 = after_hub.trim_start_matches([' ', '\t']);
+        if trimmed2.len() == after_hub.len() {
+            continue;
+        }
+        for subcmd in ["push", "emit", "resolve", "dismiss"] {
+            if let Some(after_sub) = trimmed2.strip_prefix(subcmd)
+                && after_sub.chars().next().is_none_or(|c| !is_flag_char(c))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Names the days a task runs on, from their numbers with Sunday as `0`. No days means every day.

@@ -937,3 +937,81 @@ fn remote_open_url_and_ssh_command_builders_match_upstream() {
         ])
     );
 }
+
+#[test]
+fn scheduled_task_suppresses_hub_thread_row_matches_r3_hub_feeders_only() {
+    let task = |prompt: &str, gate: Option<&str>| ScheduledTaskSummary {
+        id: "task-1".to_owned(),
+        title: "Test task".to_owned(),
+        prompt: prompt.to_owned(),
+        gate_script: gate.map(str::to_owned),
+        enabled: true,
+        ..ScheduledTaskSummary::default()
+    };
+
+    // Standard fenced ```r3-hub / ~~~r3-hub and explicit keep_thread_row:false tasks suppress.
+    assert!(
+        task(
+            "Poll repos.\n```r3-hub\n{\"title\":\"PR ready\",\"keep_thread_row\":false}\n```\nIf empty reply No new Hub events.",
+            None
+        )
+        .suppresses_hub_thread_row()
+    );
+    assert!(task("Emit ~~~R3-HUB block when alerts fire.", None).suppresses_hub_thread_row());
+    assert!(
+        task("Emit JSON events with \"keep_thread_row\": false.", None)
+            .suppresses_hub_thread_row()
+    );
+    assert!(
+        task("Emit JSON events with \"suppressThread\": true.", None)
+            .suppresses_hub_thread_row()
+    );
+    assert!(
+        task("Run check.", Some("/usr/local/bin/r3 hub push --title 'Deploy ok'"))
+            .suppresses_hub_thread_row()
+    );
+    assert!(task("Run `r3 hub resolve gh:acme/api#1` when merged.", None).suppresses_hub_thread_row());
+
+    // Explicit opt-ins keep the thread row in Hub.
+    assert!(
+        !task(
+            "Emit:\n```r3-hub\n{\"title\":\"Deploy\",\"keep_thread_row\": true}\n```",
+            None
+        )
+        .suppresses_hub_thread_row()
+    );
+    assert!(
+        !task(
+            "Emit:\n```r3-hub\n{\"title\":\"Deploy\",\"keepThreadRow\":true}\n```",
+            None
+        )
+        .suppresses_hub_thread_row()
+    );
+    assert!(
+        !task(
+            "Emit:\n```r3-hub\n{\"title\":\"Deploy\",\"suppress_thread\": false}\n```",
+            None
+        )
+        .suppresses_hub_thread_row()
+    );
+    assert!(
+        !task("Run `r3 hub push --keep-thread-row --title 'Note'`", None)
+            .suppresses_hub_thread_row()
+    );
+    assert!(
+        !task("Check.", Some("r3 hub push --keep-thread-row --title 'Note'"))
+            .suppresses_hub_thread_row()
+    );
+
+    // Non-Hub monitoring/coding automations must NEVER be suppressed.
+    assert!(
+        !task("Run the 12-hour Metis performance, anomaly, and regression check from Grafana.", None)
+            .suppresses_hub_thread_row()
+    );
+    assert!(
+        !task("Audit src/hub_events.rs and check the r3-hub parser for edge cases.", None)
+            .suppresses_hub_thread_row()
+    );
+    assert!(!task("Run `r3 hub guide` and summarize the docs.", None).suppresses_hub_thread_row());
+    assert!(!task("Run `foo-r3 hub push` in the mock harness.", None).suppresses_hub_thread_row());
+}

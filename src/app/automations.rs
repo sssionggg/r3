@@ -1017,6 +1017,9 @@ impl AppState {
         {
             self.edit_scheduled_task(&pending_id);
         }
+        self.master_feed.bump();
+        self.dock_badge_cache_key = None;
+        self.sync_dock_badge();
     }
 
     /// Answers a workflow's question. A choice that needs a reason asks for one first.

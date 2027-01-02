@@ -15133,3 +15133,345 @@ fn hub_row_hover_and_steppers_preload_focused_and_remote_threads() {
     );
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_feeder_automation_stays_hidden_on_noop_and_running_but_surfaces_errors_and_manual_turns() {
+    use crate::protocol::{
+        LatestVisibleMessage, ScheduledTaskListResult, ScheduledTaskSummary, epoch_ms_now,
+        iso8601_utc_from_epoch_ms,
+    };
+
+    let (mut state, rx_home) = live();
+    let now_ms = epoch_ms_now();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.persisted.alert_when = AlertWhen::Always;
+    state.window_focused = false;
+    state.scheduled_tasks.clear();
+    state.scheduled_tasks_subscribed = false;
+
+    // 1. Bound GitHub -> Hub poll automation that finished with "No new Hub events." (no ```r3-hub block).
+    let mut poll_thr = test_thread(
+        "t-gh-poll",
+        "proj-t3code",
+        "GitHub Hub: Non-Admin Repos Poll (sssionggg)",
+    );
+    poll_thr.latest_run_id = Some("run-poll-1".into());
+    poll_thr.latest_run_requested_at = Some(iso8601_utc_from_epoch_ms(now_ms - 65_000).into());
+    poll_thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 60_000).into());
+    poll_thr.latest_user_message_at = Some(iso8601_utc_from_epoch_ms(now_ms - 65_000).into());
+    poll_thr.latest_user_authored_message_at = None;
+    poll_thr.updated_at = iso8601_utc_from_epoch_ms(now_ms - 60_000);
+    poll_thr.latest_visible_message = Some(Box::new(LatestVisibleMessage {
+        role: "assistant".to_owned(),
+        text: "No new Hub events.".to_owned(),
+        updated_at: iso8601_utc_from_epoch_ms(now_ms - 60_000),
+    }));
+
+    // 2. Unbound `new_thread` GitHub -> Hub automation whose first run finished with no block.
+    let mut new_thr_auto = test_thread(
+        "t-gh-new-run",
+        "proj-t3code",
+        "GitHub Hub: Review Requests (sssionggg)",
+    );
+    new_thr_auto.latest_run_id = Some("run-new-1".into());
+    new_thr_auto.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 55_000).into());
+    new_thr_auto.latest_user_authored_message_at = None;
+    new_thr_auto.updated_at = iso8601_utc_from_epoch_ms(now_ms - 55_000);
+    new_thr_auto.latest_visible_message = Some(Box::new(LatestVisibleMessage {
+        role: "assistant".to_owned(),
+        text: "No new Hub events.".to_owned(),
+        updated_at: iso8601_utc_from_epoch_ms(now_ms - 55_000),
+    }));
+
+    // 3. Regular non-Hub monitoring automation (METIS Monitoring) must stay visible in Hub.
+    let mut metis_thr = test_thread("t-metis", "proj-t3code", "METIS Monitoring");
+    metis_thr.latest_run_id = Some("run-metis-1".into());
+    metis_thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 50_000).into());
+    metis_thr.updated_at = iso8601_utc_from_epoch_ms(now_ms - 50_000);
+    metis_thr.latest_visible_message = Some(Box::new(LatestVisibleMessage {
+        role: "assistant".to_owned(),
+        text: "Metis 12h check: DEGRADED (5 WARN).".to_owned(),
+        updated_at: iso8601_utc_from_epoch_ms(now_ms - 50_000),
+    }));
+
+    // 4. Native server quiet scheduled check (`latest_run_quiet == true`, no prior result).
+    let mut quiet_thr = test_thread("t-quiet-check", "proj-t3code", "Quiet Health Check");
+    quiet_thr.latest_run_id = Some("run-quiet-1".into());
+    quiet_thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 45_000).into());
+    quiet_thr.latest_run_quiet = Some(true);
+    quiet_thr.last_result_at = None;
+    quiet_thr.item_count = 3;
+    quiet_thr.updated_at = iso8601_utc_from_epoch_ms(now_ms - 45_000);
+
+    state.threads = vec![poll_thr, new_thr_auto, metis_thr, quiet_thr].into();
+    // Simulate a previously persisted Finished entry for `t-gh-poll` in master-stream.json too.
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "persisted-gh-poll".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-gh-poll".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-poll-1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.thread_completed_unseen.insert("t-gh-poll".to_owned());
+
+    // Add a live pooled remote server with its own no-op Hub-feeder automation.
+    let (remote_bridge, rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Remote".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(remote_bridge);
+    let mut rem_poll = test_thread("t-rem-poll", "proj-rem", "GitHub Hub: Remote Poll");
+    rem_poll.latest_run_id = Some("rem-poll-1".into());
+    rem_poll.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 40_000).into());
+    rem_poll.updated_at = iso8601_utc_from_epoch_ms(now_ms - 40_000);
+    rem_poll.latest_visible_message = Some(Box::new(LatestVisibleMessage {
+        role: "assistant".to_owned(),
+        text: "No new Hub events.".to_owned(),
+        updated_at: iso8601_utc_from_epoch_ms(now_ms - 40_000),
+    }));
+    remote.threads.push(rem_poll);
+    remote.live.thread_completed_unseen.insert("t-rem-poll".to_owned());
+    state.other_servers.list_mut().push(remote);
+
+    while rx_home.try_recv().is_ok() {}
+    while rx_remote.try_recv().is_ok() {}
+
+    // Switching to Hub subscribes scheduled tasks on both focused and live pooled servers.
+    state.switch_tab(WorkspaceTab::Master);
+    assert!(
+        super::harness::commands(&rx_home)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SubscribeScheduledTasks)),
+        "opening Hub must subscribe to scheduled tasks on the focused server"
+    );
+    assert!(
+        super::harness::commands(&rx_remote)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SubscribeScheduledTasks)),
+        "opening Hub must subscribe to scheduled tasks on live pooled servers"
+    );
+
+    // Deliver scheduled tasks for focused and remote servers.
+    state.apply_event(ClientEvent::ScheduledTasksLoaded(ScheduledTaskListResult {
+        tasks: vec![
+            ScheduledTaskSummary {
+                id: "sched-gh-poll".to_owned(),
+                title: "GitHub Hub: Non-Admin Repos Poll (sssionggg)".to_owned(),
+                prompt: "Poll repos. Emit:\n```r3-hub\n{\"key\":\"gh:a/b#1\",\"title\":\"x\",\"keep_thread_row\":false}\n```\nOtherwise reply No new Hub events.".to_owned(),
+                enabled: true,
+                project_id: "proj-t3code".to_owned(),
+                thread_id: Some("t-gh-poll".to_owned()),
+                thread_mode: Some("fresh_session".to_owned()),
+                ..ScheduledTaskSummary::default()
+            },
+            ScheduledTaskSummary {
+                id: "sched-gh-new".to_owned(),
+                title: "GitHub Hub: Review Requests (sssionggg)".to_owned(),
+                prompt: "Emit ```r3-hub with \"keep_thread_row\":false.".to_owned(),
+                enabled: true,
+                project_id: "proj-t3code".to_owned(),
+                thread_id: None,
+                thread_mode: Some("new_thread".to_owned()),
+                ..ScheduledTaskSummary::default()
+            },
+            ScheduledTaskSummary {
+                id: "sched-metis".to_owned(),
+                title: "Metis Monitor (12h)".to_owned(),
+                prompt: "Run 12h Grafana check.".to_owned(),
+                enabled: true,
+                project_id: "proj-t3code".to_owned(),
+                thread_id: Some("t-metis".to_owned()),
+                thread_mode: Some("fresh_session".to_owned()),
+                ..ScheduledTaskSummary::default()
+            },
+        ],
+        time_zone: None,
+    }));
+    state.hear_other_server(
+        "env-remote",
+        ClientEvent::ScheduledTasksLoaded(ScheduledTaskListResult {
+            tasks: vec![ScheduledTaskSummary {
+                id: "sched-rem-poll".to_owned(),
+                title: "GitHub Hub: Remote Poll".to_owned(),
+                prompt: "Emit ```r3-hub block with \"keep_thread_row\": false.".to_owned(),
+                enabled: true,
+                project_id: "proj-rem".to_owned(),
+                thread_id: Some("t-rem-poll".to_owned()),
+                thread_mode: Some("fresh_session".to_owned()),
+                ..ScheduledTaskSummary::default()
+            }],
+            time_zone: None,
+        }),
+    );
+
+    let visible_ids = |s: &AppState| -> Vec<String> {
+        s.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|b| b.rows.into_iter().map(|r| r.thread_id))
+            .collect()
+    };
+
+    // Only METIS Monitoring appears; both focused & remote Hub-feeder automations and quiet check stay hidden.
+    let ids = visible_ids(&state);
+    assert!(ids.iter().any(|id| id == "t-metis"), "non-Hub monitoring automation must stay visible: {ids:?}");
+    assert!(!ids.iter().any(|id| id == "t-gh-poll"), "bound Hub-feeder no-op automation must stay hidden: {ids:?}");
+    assert!(!ids.iter().any(|id| id == "t-gh-new-run"), "unbound new_thread Hub-feeder automation must stay hidden: {ids:?}");
+    assert!(!ids.iter().any(|id| id == "t-rem-poll"), "pooled remote Hub-feeder automation must stay hidden: {ids:?}");
+    assert!(!ids.iter().any(|id| id == "t-quiet-check"), "native quiet scheduled check without prior result must stay hidden: {ids:?}");
+    assert!(
+        !state.is_thread_unread_in_env("env-home", state.thread_by_id("t-quiet-check").unwrap()),
+        "native quiet scheduled check without prior result must not count as unread"
+    );
+    assert_eq!(
+        state.dock_badge_count(),
+        0,
+        "Hub-feeder automations must not inflate the Dock badge on normal completion"
+    );
+
+    // Running poll does not flash in LIVE bar or Hub stream, and completing quietly posts no OS alert.
+    let t0 = Instant::now();
+    state.note_thread_news(None, t0);
+    state.alerts.posted.clear();
+    {
+        let thr = state.thread_by_id_mut("t-gh-poll").unwrap();
+        thr.status = "running".to_owned();
+        thr.active_run_id = Some("run-poll-2".into());
+        thr.latest_run_id = Some("run-poll-2".into());
+        thr.latest_run_requested_at = Some(iso8601_utc_from_epoch_ms(now_ms - 10_000).into());
+        thr.latest_user_message_at = Some(iso8601_utc_from_epoch_ms(now_ms - 10_000).into());
+    }
+    assert!(
+        !state.is_thread_running_for_hq("env-home", state.thread_by_id("t-gh-poll").unwrap()),
+        "running Hub-feeder poll must not surface in Hub LIVE bar"
+    );
+    assert!(!visible_ids(&state).iter().any(|id| id == "t-gh-poll"));
+    assert!(state.master_live_items().iter().all(|i| i.thread_id != "t-gh-poll"));
+
+    {
+        let thr = state.thread_by_id_mut("t-gh-poll").unwrap();
+        thr.status = "completed".to_owned();
+        thr.active_run_id = None;
+        thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 5_000).into());
+        thr.updated_at = iso8601_utc_from_epoch_ms(now_ms - 5_000);
+    }
+    state.note_finished_run("t-gh-poll");
+    state.note_thread_news(Some("t-gh-poll"), t0 + std::time::Duration::from_secs(5));
+    assert!(
+        !visible_ids(&state).iter().any(|id| id == "t-gh-poll"),
+        "quiet no-op completion of Hub-feeder automation must stay hidden"
+    );
+    assert!(
+        state.alerts.posted.is_empty(),
+        "quiet no-op completion of Hub-feeder automation must not post a generic Finished alert: {:?}",
+        state.alerts.posted
+    );
+
+    // Waiting on approval MUST still surface in Needs you and Dock badge.
+    {
+        let thr = state.thread_by_id_mut("t-gh-poll").unwrap();
+        thr.status = "waiting".to_owned();
+        thr.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+            request_id: "req-poll-1".to_owned(),
+            request_kind: Some("command".to_owned()),
+            created_at: Some(iso8601_utc_from_epoch_ms(now_ms - 3_000).into()),
+        }));
+    }
+    assert!(
+        state.attention_items().iter().any(|a| a.thread_id == "t-gh-poll"),
+        "Hub-feeder automation asking for approval must still appear in Needs you"
+    );
+    assert_eq!(state.dock_badge_count(), 1);
+
+    // Failure MUST still surface in Hub stream immediately.
+    {
+        let thr = state.thread_by_id_mut("t-gh-poll").unwrap();
+        thr.pending_runtime_request = None;
+        thr.status = "failed".to_owned();
+        thr.last_error = Some("gh auth expired".into());
+        thr.latest_run_id = Some("run-poll-3".into());
+        thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 2_000).into());
+    }
+    assert!(
+        state
+            .project_hq_stream()
+            .bands
+            .iter()
+            .flat_map(|b| &b.rows)
+            .any(|r| r.thread_id == "t-gh-poll" && r.decide_reason == Some(HqDecideReason::Failed)),
+        "failed Hub-feeder automation must surface in Hub"
+    );
+
+    // Manual user follow-up turn surfaces normally; a subsequent scheduled run suppresses again
+    // even if the older manual timeline slice is still cached (stale).
+    {
+        let thr = state.thread_by_id_mut("t-gh-poll").unwrap();
+        thr.status = "completed".to_owned();
+        thr.last_error = None;
+        thr.latest_run_id = Some("run-manual-1".into());
+        thr.latest_user_authored_message_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_500).into());
+        thr.latest_user_message_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_500).into());
+        thr.latest_run_requested_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_500).into());
+        thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_000).into());
+    }
+    state.timelines.insert(
+        "t-gh-poll".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "u-manual".to_owned(),
+            message_id: "m-manual".to_owned(),
+            text: "Why was repo X skipped?".to_owned(),
+            attachments: Vec::new(),
+            timestamp: iso8601_utc_from_epoch_ms(now_ms - 1_500),
+            automation: None,
+        }],
+    );
+    state.timeline_run_ids.insert(
+        "t-gh-poll".to_owned(),
+        [("u-manual".to_owned(), "run-manual-1".to_owned())]
+            .into_iter()
+            .collect(),
+    );
+    assert!(
+        visible_ids(&state).iter().any(|id| id == "t-gh-poll"),
+        "manual user-authored turn in a bound Hub-feeder thread must surface in Hub"
+    );
+
+    // Next scheduled run arrives after the user's message while cached timeline is still stale.
+    {
+        let thr = state.thread_by_id_mut("t-gh-poll").unwrap();
+        thr.latest_run_id = Some("run-poll-4".into());
+        thr.latest_user_message_at = Some(iso8601_utc_from_epoch_ms(now_ms).into());
+        thr.latest_run_requested_at = Some(iso8601_utc_from_epoch_ms(now_ms).into());
+        thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms + 500).into());
+    }
+    assert!(
+        !visible_ids(&state).iter().any(|id| id == "t-gh-poll"),
+        "subsequent scheduled run after a manual turn must suppress again even with stale cached timeline"
+    );
+
+    // Explicit `"keep_thread_row": true` on a specific run opts that run back into Hub.
+    {
+        let thr = state.thread_by_id_mut("t-gh-poll").unwrap();
+        thr.latest_run_id = Some("run-keep-5".into());
+        thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms + 1_000).into());
+        thr.latest_visible_message = Some(Box::new(LatestVisibleMessage {
+            role: "assistant".to_owned(),
+            text: "```r3-hub\n{\"key\":\"gh:a/b#9\",\"title\":\"Manual note\",\"keep_thread_row\":true}\n```".to_owned(),
+            updated_at: iso8601_utc_from_epoch_ms(now_ms + 1_000),
+        }));
+    }
+    state.scan_thread_preview_or_prefetch_hub_events("env-home", "t-gh-poll", false, true);
+    assert!(
+        visible_ids(&state).iter().any(|id| id == "t-gh-poll"),
+        "explicit keep_thread_row:true in a reply must override task-level Hub suppression for that run"
+    );
+}
