@@ -2779,7 +2779,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !s.active_queued_runs().is_empty()
     {
         if !tx.key_repeat() && s.steer_first_queued_run() {
-            tx.scroll_to_bottom(s.active_timeline_scroll_key());
+            s.request_timeline_scroll_to_bottom(tx);
         }
         return true;
     }

@@ -1109,6 +1109,7 @@ impl AppState {
             self.pending_scroll_to_bottom_instant = false;
             self.pending_restore_scroll = None;
             *self.scroll_restore_guard.borrow_mut() = None;
+            *self.scroll_bottom_glide_guard.borrow_mut() = None;
             let row = turn.map_or_else(
                 || "timeline-orphan-lead".to_owned(),
                 |turn_id| format!("turn/{turn_id}"),
@@ -1499,18 +1500,27 @@ impl AppState {
         let env = super::master_feed::norm_env_id(env_id);
         let focused = super::master_feed::norm_env_id(&self.environment.environment_id);
         if env_id.is_empty() || env == focused {
-            self.connection.is_live()
-                && (self.active_tab != WorkspaceTab::Chat
-                    || self.selected_thread.as_deref() != Some(thread_id))
-                && !self.draft_threads.contains(thread_id)
-                && !self.loading_threads.contains(thread_id)
-                && !self.timelines.contains_key(thread_id)
-                && !self.cached_thread_pages.contains_key(thread_id)
-                && !self.in_flight_idle_prefetches.contains(thread_id)
-                && !self
+            if !self.connection.is_live()
+                || (self.active_tab == WorkspaceTab::Chat
+                    && self.selected_thread.as_deref() == Some(thread_id))
+                || self.draft_threads.contains(thread_id)
+                || self.loading_threads.contains(thread_id)
+                || self.in_flight_idle_prefetches.contains(thread_id)
+                || self
                     .master_feed
                     .prefetch_in_flight
-                    .contains(&(focused, thread_id.to_owned()))
+                    .contains(&(focused.clone(), thread_id.to_owned()))
+            {
+                return false;
+            }
+            let uncached = !self.timelines.contains_key(thread_id)
+                && !self.cached_thread_pages.contains_key(thread_id);
+            uncached
+                || self.focused_stale_timelines.contains(thread_id)
+                || self.thread_by_id(thread_id).is_some_and(|t| {
+                    t.is_working_or_waiting()
+                        || self.timeline_slice_is_stale_for_thread(&focused, t)
+                })
         } else {
             let Some(other) = self.other_servers.get(&env) else {
                 return false;

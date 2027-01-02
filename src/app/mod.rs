@@ -844,6 +844,12 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub thread_sequences: HashMap<String, u64>,
     /// Thread IDs currently queued for background HTTP `/bounded` prefetch.
     pub in_flight_idle_prefetches: HashSet<String>,
+    /// Non-open focused-server threads whose cached `timelines` / `cached_thread_pages` are
+    /// known to lag behind a newer shell update, so hover/press preloading refreshes them.
+    pub(super) focused_stale_timelines: HashSet<String>,
+    /// One-shot trigger set for already-idle off-screen threads that received a same-run update
+    /// while cached; drained by `detect_and_prefetch_idle_threads` so failed fetches never loop.
+    pub(super) focused_stale_idle_due: HashSet<String>,
     /// Hover-intent prefetch target waiting on the 150ms dwell timer (mirrors Electron `useThreadIntentPrefetch`).
     pub thread_hover_prefetch_pending: Option<String>,
     /// Environment ID owning `thread_hover_prefetch_pending` (`None` means the focused environment).
@@ -955,6 +961,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// so remounting `virtual_rows` restores saved scroll offsets without height-estimate drift.
     pub active_timeline_row_height_hint: f32 = 260.0,
     pub scroll_restore_guard: Rc<RefCell<Option<String>>>,
+    /// Thread ID whose timeline is actively gliding to the bottom via `Tx::scroll_to_bottom`.
+    /// Prevents mid-glide intermediate offsets from overwriting `at_bottom` or triggering
+    /// `Scroll to end` if the user switches threads before the glide settles.
+    pub scroll_bottom_glide_guard: Rc<RefCell<Option<String>>>,
     pub scroll_offset_rev: Rc<std::cell::Cell<u64>>,
     pub(super) last_scroll_anchor_rev: u64,
     pub thread_scroll_positions: Rc<RefCell<HashMap<String, SavedThreadScroll>>>,
@@ -1958,7 +1968,47 @@ impl AppState {
                 self.pending_scroll_to_bottom_instant = true;
             }
         }
+        self.pending_scroll_to_bottom = false;
+        *self.scroll_bottom_glide_guard.borrow_mut() = None;
         *self.scroll_restore_guard.borrow_mut() = Some(thread_id.to_owned());
+    }
+
+    /// Marks the active thread as anchored at the bottom and arms `scroll_bottom_glide_guard`
+    /// so an in-flight programmatic glide never persists a mid-glide `at_bottom: false` offset
+    /// if the user switches threads before the glide settles.
+    pub(crate) fn arm_timeline_bottom_glide(&mut self) {
+        self.timeline_away_from_bottom = false;
+        self.timeline_at_bottom = true;
+        self.pending_restore_scroll = None;
+        self.pending_scroll_to_bottom_instant = false;
+        *self.scroll_restore_guard.borrow_mut() = None;
+        if let Some(tid) = self.selected_thread.clone().filter(|t| !t.is_empty()) {
+            let mut map = self.thread_scroll_positions.borrow_mut();
+            if let Some(entry) = map.get_mut(&tid) {
+                entry.offset_y = entry.max_y;
+                entry.at_bottom = true;
+                entry.anchors.clear();
+            }
+            *self.scroll_bottom_glide_guard.borrow_mut() = Some(tid);
+        } else {
+            *self.scroll_bottom_glide_guard.borrow_mut() = None;
+        }
+    }
+
+    /// Schedules a smooth programmatic glide to the bottom of the active thread on the next
+    /// layout effect pass (for state-only callers without a `Tx`).
+    pub(crate) fn queue_timeline_scroll_to_bottom(&mut self) {
+        self.arm_timeline_bottom_glide();
+        self.pending_scroll_to_bottom = true;
+    }
+
+    /// Immediately starts a smooth programmatic glide to the bottom of the active thread on `tx`,
+    /// clearing any duplicate `pending_scroll_to_bottom` flag so the next `poll()` never snaps
+    /// the glide mid-flight.
+    pub(crate) fn request_timeline_scroll_to_bottom(&mut self, tx: &mut rune::Tx) {
+        self.arm_timeline_bottom_glide();
+        self.pending_scroll_to_bottom = false;
+        tx.scroll_to_bottom(self.active_timeline_scroll_key());
     }
 
     /// Applies an authoritative bounded timeline snapshot into live `AppState` while preserving
@@ -2224,6 +2274,8 @@ impl AppState {
                 self.background_side_sub_threads.remove(&evict);
                 if !self.cached_thread_pages.contains_key(&evict) {
                     self.thread_sequences.remove(&evict);
+                    self.focused_stale_timelines.remove(&evict);
+                    self.focused_stale_idle_due.remove(&evict);
                 }
                 evicted.push(evict);
             }
@@ -2455,6 +2507,8 @@ impl AppState {
         self.thread_sequences.clear();
         self.background_side_sub_threads.clear();
         self.in_flight_idle_prefetches.clear();
+        self.focused_stale_timelines.clear();
+        self.focused_stale_idle_due.clear();
         let reset_env = self.environment.environment_id.clone();
         self.clear_master_prefetches_for_env(&reset_env);
         self.thread_hover_prefetch_pending = None;
@@ -2465,8 +2519,10 @@ impl AppState {
         self.reset_runtime_requests();
         self.thread_scroll_positions.borrow_mut().clear();
         self.pending_restore_scroll = None;
+        self.pending_scroll_to_bottom = false;
         self.pending_scroll_to_bottom_instant = false;
         *self.scroll_restore_guard.borrow_mut() = None;
+        *self.scroll_bottom_glide_guard.borrow_mut() = None;
         self.thread_diffs.clear();
         self.thread_diff_order.clear();
         self.reset_panel_searches();
@@ -2881,6 +2937,10 @@ impl AppState {
         self.cached_thread_page_order.clear();
         self.thread_sequences
             .retain(|tid, _| self.timelines.contains_key(tid));
+        self.focused_stale_timelines
+            .retain(|tid| self.timelines.contains_key(tid));
+        self.focused_stale_idle_due
+            .retain(|tid| self.timelines.contains_key(tid));
 
         // Drop unbacked off-screen HTML artifacts and non-essential preview/metadata caches.
         self.prune_html_views(None, 0, 0);
@@ -3757,8 +3817,9 @@ impl AppState {
         self.sync_dock_badge();
     }
 
-    /// Detects listed threads that stopped working while off-screen and queues background HTTP
-    /// `/bounded` fetches (never WS subscriptions) so they open instantaneously from a saved copy.
+    /// Detects listed threads that stopped working (or received same-run idle updates) while
+    /// off-screen and queues background HTTP `/bounded` fetches (never WS subscriptions) so they
+    /// open instantaneously with up-to-date messages.
     pub fn detect_and_prefetch_idle_threads(&mut self) {
         let mut excluded: HashSet<String> = HashSet::new();
         if let Some(ref sel) = self.selected_thread {
@@ -3770,14 +3831,57 @@ impl AppState {
         for tid in self.popout_threads.keys() {
             excluded.insert(tid.clone());
         }
-        let idle = threads_that_went_idle(&mut self.seen_thread_runs, &self.threads, &excluded);
-        if idle.is_empty() || !self.connection.is_live() {
+        if self.is_master_surface_visible()
+            && let Some(mtid) = self.master_thread_id()
+        {
+            excluded.insert(mtid.to_owned());
+        }
+        for panel in self.right_panel_by_thread.values() {
+            for surface in &panel.surfaces {
+                if let RightPanelSurfaceKind::SideChat { thread_id, .. }
+                | RightPanelSurfaceKind::Subagent { thread_id, .. } = &surface.kind
+                {
+                    excluded.insert(thread_id.clone());
+                }
+            }
+        }
+        let mut candidates =
+            threads_that_went_idle(&mut self.seen_thread_runs, &self.threads, &excluded);
+        let due_stale = std::mem::take(&mut self.focused_stale_idle_due);
+        if !due_stale.is_empty() {
+            let mut extra: Vec<&ThreadShell> = self
+                .threads
+                .iter()
+                .filter(|t| {
+                    due_stale.contains(&t.id)
+                        && t.is_listed()
+                        && !t.is_archived()
+                        && !t.is_settled()
+                        && !t.is_snoozed()
+                        && !t.is_working_or_waiting()
+                        && !excluded.contains(&t.id)
+                        && (self.timelines.contains_key(&t.id)
+                            || self.cached_thread_pages.contains_key(&t.id))
+                        && !candidates.iter().any(|existing| existing == &t.id)
+                })
+                .collect();
+            extra.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            for thr in extra {
+                if candidates.len() >= idle_cache::MAX_IDLE_PAGES_PER_UPDATE {
+                    break;
+                }
+                candidates.push(thr.id.clone());
+            }
+        }
+        if candidates.is_empty() || !self.connection.is_live() {
             return;
         }
-        let to_fetch: Vec<String> = idle
+        let to_fetch: Vec<String> = candidates
             .into_iter()
             .filter(|tid| {
-                !self.timelines.contains_key(tid) && !self.in_flight_idle_prefetches.contains(tid)
+                !self.draft_threads.contains(tid)
+                    && !self.loading_threads.contains(tid)
+                    && !self.in_flight_idle_prefetches.contains(tid)
             })
             .collect();
         if to_fetch.is_empty() {

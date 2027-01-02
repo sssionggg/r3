@@ -293,9 +293,11 @@ impl AppState {
     /// (bottom when pinned, or the currently visible turn when scrolled up) so toggling
     /// the right panel never bounces messages up and down across spring reflow frames.
     pub fn preserve_timeline_scroll_on_layout_change(&mut self) {
+        self.pending_scroll_to_bottom = false;
         self.pending_scroll_to_bottom_instant = false;
         self.pending_restore_scroll = None;
         *self.scroll_restore_guard.borrow_mut() = None;
+        *self.scroll_bottom_glide_guard.borrow_mut() = None;
         self.pending_instant_layout = true;
         if self.active_tab != WorkspaceTab::Chat {
             return;
@@ -319,7 +321,7 @@ impl AppState {
                 self.pending_keep_on_screen = Some(key);
             }
         } else {
-            self.pending_scroll_to_bottom = true;
+            self.queue_timeline_scroll_to_bottom();
         }
     }
 
@@ -327,6 +329,25 @@ impl AppState {
         match self.selected_thread.as_deref() {
             Some(tid) if !tid.is_empty() => format!("timeline-scroll/{tid}"),
             _ => "timeline-scroll".to_owned(),
+        }
+    }
+
+    /// Whether the main `timeline-scroll/{tid}` viewport is mounted in the current `view()` pass
+    /// (either on the Threads page without a maximized right panel, or inside the active focused
+    /// Hub Slide-Over Sheet in chat mode).
+    pub(super) fn is_main_timeline_mounted(&self) -> bool {
+        if self.needs_connection()
+            || (self.threads.is_empty()
+                && self.active_thread().is_none()
+                && !self.has_active_project())
+            || (self.is_active_thread_draft_hero() && self.can_draft_composer())
+        {
+            return false;
+        }
+        if self.on_threads_page() {
+            !self.is_right_panel_maximized()
+        } else {
+            self.is_master_focused_thread_chat_sheet_open()
         }
     }
 
@@ -370,8 +391,10 @@ impl AppState {
             tx.keep_on_screen(&anchor_key);
             dirty = true;
         }
+        let timeline_mounted = self.is_main_timeline_mounted();
         let has_items = !self.active_timeline().is_empty();
-        if has_items
+        if timeline_mounted
+            && has_items
             && self
                 .pending_restore_scroll
                 .as_ref()
@@ -405,7 +428,10 @@ impl AppState {
             self.pending_scroll_to_bottom_instant = false;
             *self.scroll_restore_guard.borrow_mut() = None;
             dirty = true;
-        } else if has_items && std::mem::take(&mut self.pending_scroll_to_bottom_instant) {
+        } else if timeline_mounted
+            && has_items
+            && std::mem::take(&mut self.pending_scroll_to_bottom_instant)
+        {
             tx.scroll_to_bottom_instant(&scroll_key);
             *self.scroll_restore_guard.borrow_mut() = None;
             dirty = true;
@@ -413,7 +439,7 @@ impl AppState {
         let cur_scroll_rev = self.scroll_offset_rev.get();
         if cur_scroll_rev != self.last_scroll_anchor_rev {
             self.last_scroll_anchor_rev = cur_scroll_rev;
-            if self.active_tab == WorkspaceTab::Chat
+            if timeline_mounted
                 && has_items
                 && self.pending_restore_scroll.is_none()
                 && !self.pending_scroll_to_bottom_instant
@@ -437,9 +463,9 @@ impl AppState {
                 });
             }
         }
-        if std::mem::take(&mut self.pending_scroll_to_bottom) {
+        if timeline_mounted && std::mem::take(&mut self.pending_scroll_to_bottom) {
+            self.arm_timeline_bottom_glide();
             tx.scroll_to_bottom(&scroll_key);
-            *self.scroll_restore_guard.borrow_mut() = None;
             dirty = true;
         }
         if let Some((subtab, offset_y)) = self.pending_restore_prs_scroll
@@ -4198,6 +4224,7 @@ impl AppState {
             return;
         }
         let prev_nav = self.current_nav_entry();
+        let prev_on_threads = self.on_threads_page();
         if self.active_tab == WorkspaceTab::Chat && tab != WorkspaceTab::Chat {
             self.minimap_hovered_turn = None;
             self.minimap_rail_hovered = false;
@@ -4273,6 +4300,9 @@ impl AppState {
             WorkspaceTab::Chat => {
                 if let Some(tid) = self.selected_thread.clone() {
                     self.mark_thread_opened(&tid);
+                    if !prev_on_threads {
+                        self.restore_thread_scroll(&tid);
+                    }
                 }
                 self.request_focus_composer();
             }
@@ -4287,6 +4317,9 @@ impl AppState {
             WorkspaceTab::Panel => {}
         }
         self.sync_right_panel_pane();
+        if !prev_on_threads && self.on_threads_page() {
+            self.pending_instant_layout = true;
+        }
     }
 
     /// Scrolls the list that comes back on screen to where it was left.
@@ -6644,6 +6677,8 @@ impl AppState {
 
     pub fn jump_to_minimap_turn(&mut self, tx: &mut Tx, turn_id: String, is_last_turn: bool) {
         *self.scroll_restore_guard.borrow_mut() = None;
+        *self.scroll_bottom_glide_guard.borrow_mut() = None;
+        self.pending_scroll_to_bottom = false;
         self.pending_scroll_to_bottom_instant = false;
         self.pending_restore_scroll = None;
         self.minimap_active_turn_id = Some(turn_id.clone());

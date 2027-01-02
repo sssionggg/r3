@@ -1411,7 +1411,7 @@ impl AppState {
         match target {
             CitationTarget::MainComposer => {
                 if self.submit_composer() {
-                    tx.scroll_to_bottom(self.active_timeline_scroll_key());
+                    self.request_timeline_scroll_to_bottom(tx);
                     return true;
                 }
                 false
@@ -1541,6 +1541,7 @@ impl AppState {
                 self.pending_scroll_to_bottom = false;
                 self.pending_scroll_to_bottom_instant = false;
                 *self.scroll_restore_guard.borrow_mut() = None;
+                *self.scroll_bottom_glide_guard.borrow_mut() = None;
                 self.pending_scroll_to_key = Some((format!("turn/{turn_id}"), 48.0));
                 self.pending_scroll_to_subkey = Some(format!("item/{}", item.id()));
                 return;
@@ -1787,6 +1788,7 @@ impl AppState {
         self.pending_scroll_to_bottom = false;
         self.pending_scroll_to_bottom_instant = false;
         *self.scroll_restore_guard.borrow_mut() = None;
+        *self.scroll_bottom_glide_guard.borrow_mut() = None;
         self.pending_scroll_to_key = Some((row_key, THREAD_FIND_MATCH_TOP));
         self.pending_scroll_to_find_match = true;
         true
@@ -1928,6 +1930,7 @@ impl AppState {
         self.pending_scroll_to_bottom = false;
         self.pending_scroll_to_bottom_instant = false;
         *self.scroll_restore_guard.borrow_mut() = None;
+        *self.scroll_bottom_glide_guard.borrow_mut() = None;
         self.pending_scroll_to_key = Some((m.row_key.clone(), THREAD_FIND_MATCH_TOP));
         self.pending_scroll_to_find_match = true;
     }
@@ -3368,8 +3371,7 @@ impl AppState {
         self.model_picker_open = false;
         self.model_picker_permissions_open = false;
         self.clear_error_banner();
-        self.timeline_away_from_bottom = false;
-        self.pending_scroll_to_bottom = true;
+        self.queue_timeline_scroll_to_bottom();
         self.minimap_active_turn_id = None;
 
         if self.connection.is_live() {

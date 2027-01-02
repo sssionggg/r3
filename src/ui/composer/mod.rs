@@ -1382,7 +1382,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                         && (cfg!(target_os = "macos") || s.composer_is_empty())))
             {
                 if !tx.key_repeat() && s.steer_first_queued_run() {
-                    tx.scroll_to_bottom(s.active_timeline_scroll_key());
+                    s.request_timeline_scroll_to_bottom(tx);
                 }
                 return true;
             }
@@ -1397,7 +1397,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                     s.submit_composer()
                 };
                 if sent {
-                    tx.scroll_to_bottom(s.active_timeline_scroll_key());
+                    s.request_timeline_scroll_to_bottom(tx);
                 }
                 return true;
             }
@@ -1441,7 +1441,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 return;
             }
             if s.submit_composer() {
-                tx.scroll_to_bottom(s.active_timeline_scroll_key());
+                s.request_timeline_scroll_to_bottom(tx);
             }
         })
         .build(&input_k);
@@ -1540,7 +1540,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 if stop_only {
                     s.stop_active_thread();
                 } else if s.submit_composer() {
-                    tx.scroll_to_bottom(s.active_timeline_scroll_key());
+                    s.request_timeline_scroll_to_bottom(tx);
                     tx.focus("composer-input", false);
                 }
             },
