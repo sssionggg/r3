@@ -1753,7 +1753,7 @@ fn pull_request_summary_disables_stale_cache_and_preserves_host_identity_key() {
     client.send(ClientCommand::LoadPullRequestSummary {
         project_id: "proj-1".to_owned(),
         host: Some("github.com".to_owned()),
-        repository: "acme/rtse-api".to_owned(),
+        repository: "acme/orders-api".to_owned(),
         number: 229,
     });
     let (key_gh, state_gh) = client.wait(|ev| match ev {
@@ -1762,13 +1762,13 @@ fn pull_request_summary_disables_stale_cache_and_preserves_host_identity_key() {
         }
         _ => None,
     });
-    assert_eq!(key_gh, "acme/rtse-api#229");
+    assert_eq!(key_gh, "acme/orders-api#229");
     assert_eq!(state_gh, "merged");
 
     client.send(ClientCommand::LoadPullRequestSummary {
         project_id: "proj-1".to_owned(),
         host: Some("GHE.CORP.COM".to_owned()),
-        repository: "acme/rtse-api".to_owned(),
+        repository: "acme/orders-api".to_owned(),
         number: 230,
     });
     let key_ghe = client.wait(|ev| match ev {
@@ -1777,7 +1777,7 @@ fn pull_request_summary_disables_stale_cache_and_preserves_host_identity_key() {
         }
         _ => None,
     });
-    assert_eq!(key_ghe, "ghe.corp.com/acme/rtse-api#230");
+    assert_eq!(key_ghe, "ghe.corp.com/acme/orders-api#230");
 
     let payloads = seen_payloads.lock().unwrap();
     assert_eq!(payloads.len(), 2);

@@ -30,9 +30,10 @@ const MAX_FIT_HEIGHT: f32 = 20_000.0;
 /// [`NO_WEBRTC_JS`] covers the ones that don't.
 const ARTIFACT_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; webrtc 'block';";
 
-/// Takes WebRTC away from a page for good. ICE and TURN reach any host without a request that a
-/// Content-Security-Policy or a content rule list would see.
-const NO_WEBRTC_JS: &str = "(function(){['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCIceCandidate','RTCSessionDescription','RTCDataChannel'].forEach(function(name){try{Object.defineProperty(globalThis,name,{value:undefined,writable:false,enumerable:false,configurable:false});}catch(_){}});})();";
+/// Takes WebRTC and media capture away from a page for good, and blocks `about:blank` iframe
+/// window recovery as defense-in-depth when opened externally. ICE and TURN reach any host without
+/// a request that a Content-Security-Policy or a content rule list would see.
+const NO_WEBRTC_JS: &str = "(function(){['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCIceCandidate','RTCSessionDescription','RTCDataChannel'].forEach(function(name){try{Object.defineProperty(globalThis,name,{value:undefined,writable:false,enumerable:false,configurable:false});}catch(_){}});try{var lock=function(obj,prop){if(!obj)return;try{Object.defineProperty(obj,prop,{value:undefined,writable:false,enumerable:false,configurable:false});}catch(_){}};if(typeof MediaDevices!=='undefined'&&MediaDevices.prototype){['getUserMedia','getDisplayMedia','enumerateDevices'].forEach(function(m){lock(MediaDevices.prototype,m);});}if(typeof Navigator!=='undefined'&&Navigator.prototype){['mediaDevices','getUserMedia','webkitGetUserMedia','mozGetUserMedia'].forEach(function(m){lock(Navigator.prototype,m);});}if(typeof navigator!=='undefined'){['mediaDevices','getUserMedia','webkitGetUserMedia','mozGetUserMedia'].forEach(function(m){lock(navigator,m);});}}catch(_){}try{if(typeof HTMLIFrameElement!=='undefined'&&HTMLIFrameElement.prototype){['contentWindow','contentDocument'].forEach(function(p){try{Object.defineProperty(HTMLIFrameElement.prototype,p,{get:function(){return null;},enumerable:false,configurable:false});}catch(_){}});}}catch(_){}})();";
 
 /// WebKit's own refusal of every remote load an inline artifact tries, whatever the page's policy
 /// says. The artifact itself comes from a string or a `file://` URL, which this leaves alone.
@@ -690,7 +691,7 @@ mod macos {
     ) {
         const WK_POLICY_CANCEL: NSInteger = 0;
         const WK_POLICY_ALLOW: NSInteger = 1;
-        const GESTURE_WINDOW_MS: u64 = 1_500;
+        const GESTURE_WINDOW_MS: u64 = 500;
 
         let decide = |policy: NSInteger| {
             if decision_handler.is_null() {

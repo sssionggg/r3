@@ -87,6 +87,39 @@ fn ask(id: &str, kind: &str) -> Value {
 }
 
 #[test]
+fn custom_hub_alerts_only_show_bounded_redacted_single_lines() {
+    use crate::hub_events::{CustomEventInput, CustomEventLevel};
+
+    let mut state = away();
+    state.push_hub_custom_events(
+        vec![
+            CustomEventInput {
+                level: CustomEventLevel::Decide,
+                badge: Some("CI\u{202e}\n token=badge-secret".into()),
+                title: Some("Build\u{0007}\t failed\nBearer title-secret".into()),
+                summary: Some("Private deployment log".into()),
+                ..Default::default()
+            },
+            CustomEventInput {
+                level: CustomEventLevel::Decide,
+                source: Some(format!("secret=hidden-source \u{2067}{}", "日".repeat(200))),
+                title: Some("日".repeat(200)),
+                ..Default::default()
+            },
+        ],
+        None,
+    );
+    let [first, second] = state.alerts.posted.as_slice() else { panic!("two alerts") };
+    assert_eq!(first.title, "Hub · CI token=[REDACTED]");
+    assert_eq!(first.body, "Build failed Bearer [REDACTED]");
+    assert!(second.title.starts_with("Hub · secret=[REDACTED]"));
+    assert!(second.title.chars().count() <= 38);
+    assert_eq!(second.body.chars().count(), 72);
+    assert!(second.body.ends_with('…'));
+    assert!(!second.title.contains('\u{2067}'));
+}
+
+#[test]
 fn a_finished_thread_is_told_once() {
     let mut state = away();
     start(&mut state, B, 2);

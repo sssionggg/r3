@@ -302,6 +302,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub(crate) pending_additive_bridge: Option<ServerBridge>,
     pub(crate) pending_additive_status: Option<String>,
     pub(crate) pending_additive_request: Option<ConnectRequest>,
+    pub(crate) pending_additive_ssh_tunnel: Option<crate::ssh::ActiveSshTunnelInfo>,
     pub(super) last_connected_env_id: Option<String>,
     pub persisted: PersistedState,
     pub connection: ConnectionState,
@@ -461,6 +462,11 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub connect_tab: ConnectModalTab,
     pub server_url: TextEdit,
     pub credential: TextEdit,
+    /// The origin `credential` is for. With another one in `server_url`, it is cleared instead of
+    /// sent there. `None` while it was typed before any address.
+    pub(super) credential_origin: Option<String>,
+    /// r3 filled in `credential`, from a link or the command line. It goes when it doesn't work.
+    pub(super) credential_filled_in: bool,
     pub credential_visible: bool,
     pub auth_mode: AuthMode = AuthMode::BearerToken,
     /// The token or code typed for an SSH server. A direct server's never goes to one of these.
@@ -1268,6 +1274,18 @@ pub fn is_headless_cli_invocation() -> bool {
     })
 }
 
+fn ssh_scope_key(env_id: &str, destination: &str, ssh_port: Option<u16>, remote_port: u16) -> String {
+    format!("{env_id}@ssh:{destination}:{}:{remote_port}", ssh_port.unwrap_or(22))
+}
+
+/// How `ActiveSshTunnelInfo` names this server: `user@host`, or `host`.
+fn ssh_destination(ssh: &crate::storage::SavedSshTarget) -> String {
+    match ssh.user.as_deref() {
+        Some(user) if !user.is_empty() => format!("{user}@{}", ssh.host),
+        _ => ssh.host.clone(),
+    }
+}
+
 impl AppState {
     pub fn new(with_bridge: bool) -> Self {
         let is_headless_snap = is_headless_cli_invocation();
@@ -1490,7 +1508,9 @@ impl AppState {
         state.pr_sort_order = pr_sort_order;
         state.connect_tab = default_connect_tab;
         state.server_url = TextEdit::new(default_url);
-        state.credential = TextEdit::new(default_cred);
+        if !default_cred.is_empty() {
+            state.fill_in_credential(default_cred);
+        }
         state.auth_mode = auth_mode;
         state.dpop_key = dpop_key;
         state.cloud_environments = initial_cloud_environments;
@@ -1694,7 +1714,7 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// Environment-scoped storage key for unsent drafts and attachment files.
+    /// Environment-scoped storage key for unsent drafts, attachment files, and cached thread pages.
     /// - T3 Connect (both Relay and learned LAN/Tailscale routes) binds to `{env_id}@connect:{acct}`
     ///   so route upgrades preserve drafts while different cloud accounts remain strictly isolated.
     /// - Loopback binds to `{env_id}` (ports rotate across restarts).
@@ -1702,67 +1722,132 @@ impl AppState {
     ///   route's credentials, its parent manual route's origin) so route upgrades share drafts while
     ///   unrelated untrusted origins advertising the same `environment_id` never inherit drafts.
     pub(super) fn draft_server_key(&self) -> Option<String> {
-        let env_id = self.environment.environment_id.trim();
+        Self::server_scope_key(
+            &self.persisted,
+            &self.environment.environment_id,
+            self.connected_via_t3_connect,
+            self.active_ssh_tunnel.as_ref(),
+            &self.connection,
+        )
+    }
+
+    /// `draft_server_key` for any server, so one followed in the background gets the same key it
+    /// has while it is the open one.
+    pub(super) fn server_scope_key(
+        persisted: &PersistedState,
+        env_id: &str,
+        via_t3_connect: bool,
+        ssh_tunnel: Option<&crate::ssh::ActiveSshTunnelInfo>,
+        connection: &ConnectionState,
+    ) -> Option<String> {
+        let env_id = env_id.trim();
         if env_id.is_empty() {
             return None;
         }
-        if self.connected_via_t3_connect {
-            let acct = self
-                .cloud_account()
-                .map(|a| a.account_id.as_str())
-                .filter(|id| !id.is_empty())
-                .unwrap_or("unknown");
-            return Some(format!("{env_id}@connect:{acct}"));
+        if via_t3_connect {
+            return Some(Self::connect_scope_key(persisted, env_id));
         }
-        if let Some(tunnel) = self.active_ssh_tunnel.as_ref() {
-            let port = tunnel.ssh_port.unwrap_or(22);
-            return Some(format!(
-                "{env_id}@ssh:{}:{port}:{}",
-                tunnel.destination, tunnel.remote_port
+        if let Some(tunnel) = ssh_tunnel {
+            return Some(ssh_scope_key(
+                env_id,
+                &tunnel.destination,
+                tunnel.ssh_port,
+                tunnel.remote_port,
             ));
         }
-        let base_url = match &self.connection {
-            ConnectionState::Connected { base_url, .. }
-            | ConnectionState::Connecting(base_url) => Some(base_url.as_str()),
-            _ => None,
-        };
-        if let Some(url) = base_url {
-            if Self::is_loopback_origin(url) {
-                return Some(env_id.to_owned());
+        match connection {
+            ConnectionState::Connected { base_url, .. } | ConnectionState::Connecting(base_url) => {
+                Some(Self::direct_scope_key(persisted, env_id, base_url))
             }
-            // If connected over a learned route borrowing another manual route's token, anchor to
-            // the parent route's verified origin so upgrading/failing over preserves drafts without
-            // relaxing cross-origin isolation for unrelated servers.
-            let norm = env_catalog::normalize_origin(url)
-                .unwrap_or_else(|| url.trim_end_matches('/').to_owned());
-            if let Some(cat) = self
-                .persisted
-                .environment_catalog
-                .iter()
-                .find(|c| c.environment_id == env_id)
-                && let Some(matched) = cat.routes.iter().find(|r| {
+            _ => Some(env_id.to_owned()),
+        }
+    }
+
+    fn connect_scope_key(persisted: &PersistedState, env_id: &str) -> String {
+        let acct = persisted
+            .cloud_account
+            .as_ref()
+            .filter(|a| a.is_signed_in())
+            .map(|a| a.account_id.as_str())
+            .filter(|id| !id.is_empty())
+            .unwrap_or("unknown");
+        format!("{env_id}@connect:{acct}")
+    }
+
+    fn direct_scope_key(persisted: &PersistedState, env_id: &str, url: &str) -> String {
+        if Self::is_loopback_origin(url) {
+            return env_id.to_owned();
+        }
+        // If connected over a learned route borrowing another manual route's token, anchor to
+        // the parent route's verified origin so upgrading/failing over preserves drafts without
+        // relaxing cross-origin isolation for unrelated servers.
+        let norm = env_catalog::normalize_origin(url)
+            .unwrap_or_else(|| url.trim_end_matches('/').to_owned());
+        let parent_url = persisted
+            .environment_catalog
+            .iter()
+            .find(|c| c.environment_id == env_id)
+            .and_then(|cat| {
+                let matched = cat.routes.iter().find(|r| {
                     r.learned
                         && r.base_url
                             .as_deref()
                             .and_then(env_catalog::normalize_origin)
                             .as_deref()
                             == Some(norm.as_str())
-                })
-                && let crate::storage::RouteAuth::Bearer {
+                })?;
+                let crate::storage::RouteAuth::Bearer {
                     shared_from_route_id: Some(parent_id),
                     ..
                 } = &matched.auth
-                && let Some(parent_url) = cat
-                    .routes
+                else {
+                    return None;
+                };
+                cat.routes
                     .iter()
                     .find(|r| r.id == *parent_id)
                     .and_then(|r| r.base_url.as_deref())
-            {
-                return Some(format!("{env_id}@direct:{}", parent_url.trim_end_matches('/')));
-            }
-            return Some(format!("{env_id}@direct:{}", url.trim_end_matches('/')));
+            });
+        format!("{env_id}@direct:{}", parent_url.unwrap_or(url).trim_end_matches('/'))
+    }
+
+    /// Every key `env_id` can have over the ways to it that are saved. Empty when none is.
+    pub(super) fn saved_scope_keys(persisted: &PersistedState, env_id: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        if env_id.is_empty() {
+            return keys;
         }
-        Some(env_id.to_owned())
+        let ssh_key = |ssh: &crate::storage::SavedSshTarget| {
+            ssh_scope_key(env_id, &ssh_destination(ssh), ssh.ssh_port, ssh.remote_port)
+        };
+        let catalog = persisted.environment_catalog.iter().filter(|c| c.environment_id == env_id);
+        for route in catalog.flat_map(|c| &c.routes) {
+            if route.kind == crate::storage::RouteKind::Relay
+                || matches!(route.auth, crate::storage::RouteAuth::T3Connect)
+            {
+                keys.push(Self::connect_scope_key(persisted, env_id));
+            } else if let Some(ssh) = route.ssh_target.as_ref() {
+                keys.push(ssh_key(ssh));
+            } else if let Some(url) = route.base_url.as_deref() {
+                keys.push(Self::direct_scope_key(persisted, env_id, url));
+            }
+        }
+        for saved in persisted.saved_environments.iter().filter(|e| e.id == env_id) {
+            keys.push(Self::direct_scope_key(persisted, env_id, &saved.base_url));
+        }
+        for ssh in &persisted.saved_ssh_targets {
+            if ssh.environment_id.as_deref() == Some(env_id) {
+                keys.push(ssh_key(ssh));
+            }
+        }
+        if persisted.opened_connect_servers.contains_key(env_id)
+            || persisted.last_connect_environment_id.as_deref() == Some(env_id)
+        {
+            keys.push(Self::connect_scope_key(persisted, env_id));
+        }
+        keys.sort();
+        keys.dedup();
+        keys
     }
 
     pub(super) fn legacy_draft_server_key(&self) -> Option<String> {
@@ -3073,7 +3158,29 @@ impl AppState {
         if expected_env_id.is_empty() {
             return;
         }
-        let store = load_cached_thread_pages(expected_env_id);
+        let store = load_cached_thread_pages(expected_env_id, &self.thread_page_scopes(expected_env_id));
+        self.show_cached_thread_pages(expected_env_id, store);
+    }
+
+    /// The keys cached pages of `env_id` may be shown under. With a server that answered, only its
+    /// own: another one that says it has the same ID must not put its threads here. Before that,
+    /// any way to it the user saved.
+    pub(super) fn thread_page_scopes(&self, env_id: &str) -> Vec<String> {
+        if self.environment.environment_id == env_id
+            && let Some(key) = self.draft_server_key()
+            && (key != env_id || matches!(self.connection, ConnectionState::Connected { .. }))
+        {
+            return vec![key];
+        }
+        let saved = Self::saved_scope_keys(&self.persisted, env_id);
+        if saved.is_empty() { vec![env_id.to_owned()] } else { saved }
+    }
+
+    pub(super) fn show_cached_thread_pages(
+        &mut self,
+        expected_env_id: &str,
+        store: crate::storage::CachedThreadPages,
+    ) {
         let mut entries: Vec<(String, u64, Arc<CachedThreadPage>)> = store
             .pages
             .into_iter()
@@ -3357,7 +3464,7 @@ impl AppState {
         // before transmitting a pairing code or switching servers.
         if let Some((base_url, code)) = crate::client::parse_pairing_url(trimmed) {
             self.server_url = TextEdit::new(base_url);
-            self.credential = TextEdit::new(code);
+            self.fill_in_credential(code);
             self.auth_mode = AuthMode::PairingCode;
             self.connect_tab = ConnectModalTab::Direct;
             self.open_modal(ActiveModal::Connect);

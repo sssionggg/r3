@@ -146,8 +146,81 @@ pub fn dock(s: &AppState, slot: Slot, taken: &Taken, top: f32, k: &Kit) -> Optio
     )
 }
 
+/// Maximum rendered dimensions for floating panels so they cannot blanket the viewport.
+const MAX_FLOAT_WIDTH: f32 = 480.0;
+const MAX_FLOAT_HEIGHT: f32 = 560.0;
+
+fn timeline_has_pending_request(items: &[crate::protocol::TimelineItem]) -> bool {
+    use crate::protocol::{TimelineItem, is_runtime_request_pending};
+    items.iter().any(|item| match item {
+        TimelineItem::ApprovalRequest(req) => is_runtime_request_pending(&req.status),
+        TimelineItem::UserInputRequest { status, .. } => is_runtime_request_pending(status),
+        TimelineItem::SecretRequest(req) => is_runtime_request_pending(&req.status),
+        _ => false,
+    })
+}
+
+/// Returns `true` while a blocking modal or protected inline approval, question, workflow prompt,
+/// or secret card is on screen so floating custom panels cannot overlap or obscure user decisions.
+fn has_visible_protected_decision(s: &AppState) -> bool {
+    if s.has_blocking_modal() {
+        return true;
+    }
+    match s.active_tab {
+        WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
+            if let Some(tid) = s.selected_thread.as_deref()
+                && s.timelines
+                    .get(tid)
+                    .is_some_and(|items| timeline_has_pending_request(items))
+            {
+                return true;
+            }
+            if let Some(tid) = s.active_right_panel_side_chat_id()
+                && s.timelines
+                    .get(tid)
+                    .is_some_and(|items| timeline_has_pending_request(items))
+            {
+                return true;
+            }
+            false
+        }
+        WorkspaceTab::Master => {
+            s.threads.iter().any(|t| t.is_waiting_on_user())
+                || s.other_servers
+                    .list()
+                    .iter()
+                    .any(|o| o.threads.iter().any(|t| t.is_waiting_on_user()))
+        }
+        WorkspaceTab::Automations => !s.workflows.questions.is_empty(),
+        _ => false,
+    }
+}
+
+/// Re-enforces floating-panel geometry caps after customization rules run so a rule targeting
+/// `panel/<id>` or `float-*` cannot expand a floating panel past `MAX_FLOAT_WIDTH × MAX_FLOAT_HEIGHT`.
+pub fn clamp_floating(layers: &mut [El]) {
+    for layer in layers.iter_mut() {
+        let is_float = matches!(
+            layer.key.as_deref(),
+            Some("float-top-right" | "float-bottom-right" | "float-bottom-left")
+        );
+        if !is_float {
+            continue;
+        }
+        layer.set_max_w(MAX_FLOAT_WIDTH);
+        layer.set_max_h(MAX_FLOAT_HEIGHT);
+        for child in &mut layer.children {
+            child.set_max_w(MAX_FLOAT_WIDTH);
+            child.set_max_h(MAX_FLOAT_HEIGHT);
+        }
+    }
+}
+
 /// The panels floating over the page.
 pub fn floating(s: &AppState, taken: &Taken, k: &Kit, layer: &mut Vec<El>) {
+    if has_visible_protected_decision(s) {
+        return;
+    }
     let c = &k.c;
     let rail = super::super::rail::sides(s);
     let bottom = 16.0 + taken.bottom;
@@ -168,8 +241,11 @@ pub fn floating(s: &AppState, taken: &Taken, k: &Kit, layer: &mut Vec<El>) {
                 .pin(left, top, right, bottom)
                 .gap(8.0)
                 .children(panels.map(|(id, panel)| {
-                    let width = Some(panel.width.unwrap_or(260.0));
-                    frame(s, id, &Panel { width, ..panel.clone() }, k)
+                    let width = Some(panel.width.unwrap_or(260.0).min(MAX_FLOAT_WIDTH));
+                    let height = panel.height.map(|h| h.min(MAX_FLOAT_HEIGHT));
+                    frame(s, id, &Panel { width, height, ..panel.clone() }, k)
+                        .max_w(MAX_FLOAT_WIDTH)
+                        .max_h(MAX_FLOAT_HEIGHT)
                         .fill(c.layer_01)
                         .border(1.0, c.border_base)
                         .radius(k.radius.lg)

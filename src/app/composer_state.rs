@@ -2630,13 +2630,23 @@ impl AppState {
             self.set_error_banner(super::ATTACHMENT_FILE_GONE);
             return false;
         };
+        let is_hub_attachment = self
+            .master
+            .attachments
+            .iter()
+            .chain(self.master_feed.new_work.attachments.iter())
+            .any(|a| a.local_id == local_id);
         let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
-        let remote_target = self
-            .master_feed
-            .attachment_envs
-            .get(local_id)
-            .cloned()
-            .filter(|env| env != &focused_env);
+        let owner_env = self.master_feed.attachment_envs.get(local_id).cloned();
+        if is_hub_attachment && owner_env.is_none() {
+            if let Some(att) = self.draft_attachment_mut(local_id) {
+                att.status =
+                    ComposerAttachmentStatus::Failed(super::ATTACHMENT_REATTACH_ON_ENV.to_owned());
+            }
+            self.set_error_banner(super::ATTACHMENT_REATTACH_ON_ENV);
+            return false;
+        }
+        let remote_target = owner_env.filter(|env| env != &focused_env);
         if remote_target.is_none() && self.is_connection_offline() && self.bridge.is_some() {
             self.set_error_banner("Server is offline — reconnect before retrying the upload.");
             return false;

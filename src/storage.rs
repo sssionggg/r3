@@ -742,16 +742,36 @@ pub struct CachedThreadPageEntry {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CachedThreadPages {
     pub environment_id: String,
+    /// The `AppState::draft_server_key` the pages were read under. An `environment_id` is only what
+    /// a server says about itself, so pages belong to the origin, SSH host, or account they came
+    /// from. Empty in files from before this was kept, which counts as the bare environment ID.
+    #[serde(default)]
+    pub scope: String,
     #[serde(default)]
     pub pages: HashMap<String, CachedThreadPageEntry>,
 }
 
+impl CachedThreadPages {
+    fn is_from(&self, env_id: &str, scope: &str) -> bool {
+        !self.scope.is_empty() && self.environment_id == env_id && self.scope == scope
+    }
+}
+
 pub const MAX_CACHED_THREAD_PAGES: usize = 24;
+
+struct ThreadPageUpsert {
+    env_id: String,
+    scope: String,
+    thread_id: String,
+    page: std::sync::Arc<CachedThreadPage>,
+    saved_at_epoch_ms: u64,
+}
 
 #[derive(Default)]
 struct ThreadPagesPending {
-    store: Option<CachedThreadPages>,
-    dirty: bool,
+    queued: Vec<ThreadPageUpsert>,
+    /// Goes up whenever pages are forgotten, so a write under way doesn't bring them back.
+    forgotten: u64,
 }
 
 struct ThreadPagesWriter {
@@ -769,54 +789,88 @@ fn thread_pages_writer() -> &'static ThreadPagesWriter {
         if !cfg!(test) {
             let _ = std::thread::Builder::new()
                 .name("r3-thread-pages".to_owned())
-                .spawn(|| {
-                    let w = thread_pages_writer();
-                    loop {
-                        let snapshot = {
-                            let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                            while !guard.dirty {
-                                if guard.store.is_some() {
-                                    let (next, wait) = w
-                                        .wake
-                                        .wait_timeout(guard, std::time::Duration::from_secs(5))
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    guard = next;
-                                    if wait.timed_out() && !guard.dirty {
-                                        // Release the in-memory duplicate once idle after flushing.
-                                        guard.store = None;
-                                    }
-                                } else {
-                                    guard = w.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
-                                }
-                            }
-                            guard.dirty = false;
-                            guard.store.clone()
-                        };
-                        if let Some(store) = snapshot
-                            && let Some(path) = app_file_path("thread-pages.json")
-                            && let Ok(json) = serde_json::to_vec(&store)
-                        {
-                            let _ = write_private_atomic(&path, &json);
-                        }
-                    }
-                });
+                .spawn(|| write_thread_pages(thread_pages_writer()));
         }
         writer
     })
 }
 
+fn write_thread_pages(w: &ThreadPagesWriter) {
+    let mut store: Option<CachedThreadPages> = None;
+    let mut seen_forgotten = 0;
+    loop {
+        let queued = {
+            let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.queued.is_empty() {
+                if store.is_some() {
+                    let (next, wait) = w
+                        .wake
+                        .wait_timeout(guard, std::time::Duration::from_secs(5))
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next;
+                    if wait.timed_out() && guard.queued.is_empty() {
+                        // Release the in-memory duplicate once idle after flushing.
+                        store = None;
+                    }
+                } else {
+                    guard = w.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            if guard.forgotten != seen_forgotten {
+                seen_forgotten = guard.forgotten;
+                store = None;
+            }
+            std::mem::take(&mut guard.queued)
+        };
+        let Some(path) = app_file_path("thread-pages.json") else { continue };
+        let pages = store
+            .get_or_insert_with(|| load_json_from::<CachedThreadPages>(&path).unwrap_or_default());
+        let mut changed = false;
+        for new in queued {
+            changed |= apply_thread_page_upsert(
+                pages,
+                &new.env_id,
+                &new.scope,
+                &new.thread_id,
+                new.page,
+                new.saved_at_epoch_ms,
+                false,
+            );
+        }
+        if changed && let Ok(json) = serde_json::to_vec(pages) {
+            let _ = write_private_atomic(&path, &json);
+        }
+        let guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.forgotten != seen_forgotten {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Lets go of pages that are queued or held in memory. The caller removes the file.
+fn forget_queued_thread_pages(env_id: Option<&str>) {
+    let mut guard = thread_pages_writer()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.queued.retain(|q| env_id.is_some_and(|id| q.env_id != id));
+    guard.forgotten += 1;
+}
+
 fn apply_thread_page_upsert(
     store: &mut CachedThreadPages,
     env_id: &str,
+    scope: &str,
     thread_id: &str,
     page: std::sync::Arc<CachedThreadPage>,
     saved_at_epoch_ms: u64,
     force_replace: bool,
 ) -> bool {
-    if store.environment_id != env_id {
+    if !store.is_from(env_id, scope) {
         store.environment_id = env_id.to_owned();
         store.pages.clear();
     }
+    store.scope = scope.to_owned();
     if !force_replace
         && let Some(existing) = store.pages.get(thread_id)
         && existing.page.snapshot_sequence >= page.snapshot_sequence
@@ -1133,80 +1187,70 @@ pub fn save_cached_server_config(env_id: &str, raw_config: &Value) {
     w.wake.notify_one();
 }
 
-pub fn load_cached_thread_pages(expected_env_id: &str) -> CachedThreadPages {
+/// The pages kept for `expected_env_id`, if they were read under one of `scopes`.
+pub fn load_cached_thread_pages(expected_env_id: &str, scopes: &[String]) -> CachedThreadPages {
     if expected_env_id.is_empty() {
         return CachedThreadPages::default();
     }
     let Some(path) = app_file_path("thread-pages.json") else {
         return CachedThreadPages::default();
     };
-    load_cached_thread_pages_from(&path, expected_env_id)
+    load_cached_thread_pages_from(&path, expected_env_id, scopes)
 }
 
-pub fn load_cached_thread_pages_from(path: &Path, expected_env_id: &str) -> CachedThreadPages {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return CachedThreadPages::default();
-    };
-    match serde_json::from_str::<CachedThreadPages>(&raw) {
-        Ok(pages) if pages.environment_id == expected_env_id => pages,
-        _ => CachedThreadPages {
-            environment_id: expected_env_id.to_owned(),
-            pages: HashMap::new(),
-        },
-    }
+pub fn load_cached_thread_pages_from(
+    path: &Path,
+    expected_env_id: &str,
+    scopes: &[String],
+) -> CachedThreadPages {
+    load_json_from::<CachedThreadPages>(path)
+        .filter(|pages| scopes.iter().any(|scope| pages.is_from(expected_env_id, scope)))
+        .unwrap_or_default()
 }
 
 /// Enqueues a compact bounded thread page into `thread-pages.json` only if no entry exists or
 /// the new `snapshot_sequence` is strictly newer (monotonic guard, matching `09_connection-runtime.md`).
-/// Writes coalesce off-thread so the network worker never stalls on full-cache JSON re-reads/fsyncs.
+/// Reads and writes of the file happen off-thread, so neither the window nor a network worker
+/// stalls on them.
 pub fn upsert_cached_thread_page(
     env_id: &str,
+    scope: &str,
     thread_id: &str,
     page: std::sync::Arc<CachedThreadPage>,
     saved_at_epoch_ms: u64,
-    force_replace: bool,
-) -> bool {
-    if cfg!(test) || env_id.is_empty() || thread_id.is_empty() {
-        return false;
+) {
+    if cfg!(test) || env_id.is_empty() || scope.is_empty() || thread_id.is_empty() {
+        return;
     }
     let w = thread_pages_writer();
-    let updated = {
-        let mut guard = w.state.lock().unwrap_or_else(|e| e.into_inner());
-        let store = guard
-            .store
-            .get_or_insert_with(|| load_cached_thread_pages(env_id));
-        let changed = apply_thread_page_upsert(
-            store,
-            env_id,
-            thread_id,
+    w.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queued
+        .push(ThreadPageUpsert {
+            env_id: env_id.to_owned(),
+            scope: scope.to_owned(),
+            thread_id: thread_id.to_owned(),
             page,
             saved_at_epoch_ms,
-            force_replace,
-        );
-        if changed {
-            guard.dirty = true;
-        }
-        changed
-    };
-    if updated {
-        w.wake.notify_one();
-    }
-    updated
+        });
+    w.wake.notify_one();
 }
 
 #[cfg(test)]
 pub fn upsert_cached_thread_page_at(
     path: &Path,
-    env_id: &str,
+    (env_id, scope): (&str, &str),
     thread_id: &str,
     page: std::sync::Arc<CachedThreadPage>,
     saved_at_epoch_ms: u64,
     force_replace: bool,
 ) -> bool {
-    let mut store = load_cached_thread_pages_from(path, env_id);
+    let mut store = load_json_from::<CachedThreadPages>(path).unwrap_or_default();
     if !apply_thread_page_upsert(
         &mut store,
         env_id,
+        scope,
         thread_id,
         page,
         saved_at_epoch_ms,
@@ -1221,14 +1265,7 @@ pub fn upsert_cached_thread_page_at(
 }
 
 pub fn clear_warm_cache() {
-    {
-        let mut guard = thread_pages_writer()
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.store = None;
-        guard.dirty = false;
-    }
+    forget_queued_thread_pages(None);
     {
         let mut guard = warm_cache_writer()
             .state
@@ -1259,20 +1296,7 @@ pub fn clear_warm_cache_for_env(env_id: &str) {
     if env_id.is_empty() {
         return;
     }
-    {
-        let mut guard = thread_pages_writer()
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard
-            .store
-            .as_ref()
-            .is_some_and(|s| s.environment_id == env_id)
-        {
-            guard.store = None;
-            guard.dirty = false;
-        }
-    }
+    forget_queued_thread_pages(Some(env_id));
     {
         let mut guard = warm_cache_writer()
             .state
@@ -1615,27 +1639,57 @@ fn ensure_vault_writer() -> mpsc::Sender<VaultJob> {
                         let _ = save_state_to(&path, &state);
                     }
                     VaultJob::Save {
-                        bytes,
-                        public_path,
-                        public_state,
-                        fallback_state,
+                        mut bytes,
+                        mut public_path,
+                        mut public_state,
+                        mut fallback_state,
                     } => {
-                        let creds = creds.get_or_insert_with(Credentials::system);
-                        match write_vault_sync(creds, bytes.as_deref()) {
-                            Ok(()) => {
-                                if let Ok(mut last) = last_vault_hash().lock() {
-                                    *last = Some(vault_bytes_hash(bytes.as_deref()));
+                        // Coalesce queued vault saves so rapid add-then-forget sequences always
+                        // persist the newest secret state without skipping vault deletion.
+                        while let Ok(more) = rx.try_recv() {
+                            match more {
+                                VaultJob::Save {
+                                    bytes: next_bytes,
+                                    public_path: next_path,
+                                    public_state: next_public,
+                                    fallback_state: next_fallback,
+                                } if next_path == public_path => {
+                                    bytes = next_bytes;
+                                    public_path = next_path;
+                                    public_state = next_public;
+                                    fallback_state = next_fallback;
                                 }
-                                let _ = save_state_to(&public_path, &public_state);
+                                other => {
+                                    pending_next = Some(other);
+                                    break;
+                                }
                             }
-                            Err(CredentialError::Unsupported) => {
-                                VAULT_UNSUPPORTED.store(true, Ordering::Release);
-                                let _ = save_state_to(&public_path, &fallback_state);
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "[r3] Failed to update OS credential store ({err}); keeping prior vault snapshot and leaving state.json free of plaintext secrets."
-                                );
+                        }
+                        let next_hash = vault_bytes_hash(bytes.as_deref());
+                        let unchanged = last_vault_hash()
+                            .lock()
+                            .map(|last| last.as_ref() == Some(&next_hash))
+                            .unwrap_or(false);
+                        if unchanged {
+                            let _ = save_state_to(&public_path, &public_state);
+                        } else {
+                            let creds = creds.get_or_insert_with(Credentials::system);
+                            match write_vault_sync(creds, bytes.as_deref()) {
+                                Ok(()) => {
+                                    if let Ok(mut last) = last_vault_hash().lock() {
+                                        *last = Some(next_hash);
+                                    }
+                                    let _ = save_state_to(&public_path, &public_state);
+                                }
+                                Err(CredentialError::Unsupported) => {
+                                    VAULT_UNSUPPORTED.store(true, Ordering::Release);
+                                    let _ = save_state_to(&public_path, &fallback_state);
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[r3] Failed to update OS credential store ({err}); keeping prior vault snapshot and leaving state.json free of plaintext secrets."
+                                    );
+                                }
                             }
                         }
                     }
@@ -1833,24 +1887,22 @@ pub fn save_state(state: &PersistedState) {
     } else {
         serde_json::to_vec(&vault).ok()
     };
-    let vault_hash = vault_bytes_hash(vault_bytes.as_deref());
-    let changed = {
-        let last = last_vault_hash().lock().unwrap_or_else(|e| e.into_inner());
-        last.as_ref() != Some(&vault_hash)
-    };
-    if !changed {
-        let _ = tx.send(VaultJob::SavePublic {
-            path,
-            state: Box::new(public_state),
-        });
-        return;
-    }
     let _ = tx.send(VaultJob::Save {
         bytes: vault_bytes,
         public_path: path,
         public_state: Box::new(public_state),
         fallback_state: Box::new(state.clone()),
     });
+}
+
+/// Everything secret in an explicit `Credentials` store, for tests to look through.
+#[cfg(test)]
+pub(crate) fn vault_contents(creds: &Credentials) -> String {
+    creds
+        .read_account(VAULT_SERVICE, VAULT_ACCOUNT)
+        .expect("the store can be read")
+        .map(|found| String::from_utf8_lossy(found.secret()).into_owned())
+        .unwrap_or_default()
 }
 
 /// Synchronously persists `state` using an explicit `Credentials` store (used by unit tests to
@@ -2216,12 +2268,13 @@ mod tests {
             })
         };
 
-        assert!(upsert_cached_thread_page_at(&path, "env-1", "t-1", mk_page(10, "v10"), 100, false));
+        let scopes = |key: &str| vec![key.to_owned()];
+        assert!(upsert_cached_thread_page_at(&path, ("env-1", "env-1"), "t-1", mk_page(10, "v10"), 100, false));
         // Stale sequence is ignored unless force_replace is true.
-        assert!(!upsert_cached_thread_page_at(&path, "env-1", "t-1", mk_page(5, "v5"), 101, false));
-        assert!(upsert_cached_thread_page_at(&path, "env-1", "t-1", mk_page(5, "v5"), 102, true));
+        assert!(!upsert_cached_thread_page_at(&path, ("env-1", "env-1"), "t-1", mk_page(5, "v5"), 101, false));
+        assert!(upsert_cached_thread_page_at(&path, ("env-1", "env-1"), "t-1", mk_page(5, "v5"), 102, true));
 
-        let loaded = load_cached_thread_pages_from(&path, "env-1");
+        let loaded = load_cached_thread_pages_from(&path, "env-1", &scopes("env-1"));
         assert_eq!(loaded.pages["t-1"].page.snapshot_sequence, 5);
         assert_eq!(loaded.pages["t-1"].page.items.len(), 1);
         assert_eq!(loaded.pages["t-1"].page.run_ids.get("r1").map(String::as_str), Some("m-1"));
@@ -2230,22 +2283,58 @@ mod tests {
         for i in 0..30u64 {
             assert!(upsert_cached_thread_page_at(
                 &path,
-                "env-1",
+                ("env-1", "env-1"),
                 &format!("thr-{i}"),
                 mk_page(i + 1, "msg"),
                 1_000 + i,
                 false,
             ));
         }
-        let bounded = load_cached_thread_pages_from(&path, "env-1");
+        let bounded = load_cached_thread_pages_from(&path, "env-1", &scopes("env-1"));
         assert_eq!(bounded.pages.len(), MAX_CACHED_THREAD_PAGES);
         assert!(!bounded.pages.contains_key("t-1"));
         assert!(!bounded.pages.contains_key("thr-0"));
         assert!(bounded.pages.contains_key("thr-29"));
 
         // Mismatched environment starts empty.
-        let other = load_cached_thread_pages_from(&path, "env-other");
+        let other = load_cached_thread_pages_from(&path, "env-other", &scopes("env-other"));
         assert!(other.pages.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_thread_pages_stay_with_the_origin_they_came_from() {
+        use crate::protocol::CachedThreadPage;
+
+        let dir = std::env::temp_dir().join(format!("r3-thread-pages-scope-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("thread-pages.json");
+        let page = |seq| {
+            std::sync::Arc::new(CachedThreadPage {
+                snapshot_sequence: seq,
+                ..CachedThreadPage::default()
+            })
+        };
+        let studio = "env-1@direct:https://studio.example";
+        let other = "env-1@direct:https://other.example";
+        let load = |scope: &str| load_cached_thread_pages_from(&path, "env-1", &[scope.to_owned()]);
+
+        assert!(upsert_cached_thread_page_at(&path, ("env-1", studio), "t-1", page(9), 1, false));
+        assert!(load(studio).pages.contains_key("t-1"));
+        assert!(load(other).pages.is_empty(), "the same ID from another origin is another server");
+        assert!(load("env-1").pages.is_empty(), "a loopback server with that ID is another one too");
+
+        // The other origin's first page replaces the file instead of joining it, at any sequence.
+        assert!(upsert_cached_thread_page_at(&path, ("env-1", other), "t-2", page(1), 2, false));
+        assert!(load(studio).pages.is_empty());
+        assert_eq!(load(other).pages.keys().collect::<Vec<_>>(), ["t-2"]);
+
+        // A file from before scopes were kept says nothing about its origin and is rejected.
+        fs::write(&path, r#"{"environment_id":"env-1","pages":{}}"#).unwrap();
+        let old = load_json_from::<CachedThreadPages>(&path).unwrap();
+        assert!(!old.is_from("env-1", "env-1"));
+        assert!(!old.is_from("env-1", studio));
 
         let _ = fs::remove_dir_all(&dir);
     }

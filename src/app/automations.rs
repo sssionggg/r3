@@ -706,7 +706,7 @@ impl AppState {
                 self.apply_pending_layout_effects(tx);
                 tx.scroll_into_view("sched-new-form");
             } else {
-                tx.scroll_into_view(format!("sched-{id}"));
+                tx.scroll_into_view(format!("sched/{id}"));
             }
         } else if self.scheduled_tasks_feed != FeedState::Ready {
             self.refresh_automations();

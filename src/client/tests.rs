@@ -11,12 +11,12 @@ use url::Url;
 
 use crate::protocol::{ACCESS_TOKEN_TYPE, TimelineItem};
 use crate::storage::PersistedConnectHostSession;
-use crate::t3_connect::{CachedRelayDpopToken, make_relay_http_agent};
+use crate::t3_connect::{CachedRelayDpopToken, make_relay_http_agent, relay_exchange_dpop_token};
 
 use super::dispatch::extract_rpc_failure_detail;
 use super::http::{
-    ConnectOutcome, DpopExchangeError, connect_t3_connect_session, normalize_base_url,
-    normalize_ws_base_url, now_epoch_ms,
+    ConnectOutcome, DpopExchangeError, connect_t3_connect_session, exchange_dpop_bootstrap,
+    normalize_base_url, normalize_ws_base_url, now_epoch_ms,
 };
 use super::*;
 
@@ -316,6 +316,42 @@ fn spawn_bootstrap_server(
         },
     );
     (format!("http://127.0.0.1:{port}"), handle)
+}
+
+/// A lifetime too long to add to the clock used to take the worker down with it.
+#[test]
+fn a_token_said_to_last_forever_is_kept_for_a_day() {
+    const DAY: Duration = Duration::from_secs(86_400);
+    let (port, server) = spawn_mock_server(
+        2,
+        |_, _, _| {},
+        |_, _, stream| {
+            respond_ok(
+                stream,
+                &json!({
+                    "access_token": "tok",
+                    "token_type": "DPoP",
+                    "issued_token_type": ACCESS_TOKEN_TYPE,
+                    "expires_in": u64::MAX,
+                    "scope": "environment:connect",
+                }),
+            );
+        },
+    );
+    let url = format!("http://127.0.0.1:{port}");
+    let agent = ureq::AgentBuilder::new().build();
+    let key = DpopKeyPair::generate().expect("a key");
+
+    let Ok((token, ttl)) = exchange_dpop_bootstrap(&agent, &url, "one-time", &key) else {
+        panic!("the host's answer is taken");
+    };
+    assert_eq!((token.as_str(), ttl), ("tok", DAY));
+
+    let relay = relay_exchange_dpop_token(&agent, &url, "jwt", "environment:connect", &key)
+        .expect("the relay's answer is taken");
+    assert!(relay.expires_at > Instant::now());
+    assert!(relay.expires_at <= Instant::now() + DAY);
+    server.join().expect("both were asked");
 }
 
 fn bearer_connect_config(base_url: String, credential: &str) -> ConnectConfig {

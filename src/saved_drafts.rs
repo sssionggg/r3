@@ -114,8 +114,14 @@ impl ServerDrafts {
 
 /// Work for the thread that writes, as syncing to disk would hold up typing.
 enum Job {
-    /// The drafts, and the attached files they name.
-    Drafts { dir: PathBuf, json: Vec<u8>, claimed: HashSet<String> },
+    /// The drafts, the attached files they name, and any explicitly forgotten file IDs to delete
+    /// immediately (bypassing the 60s orphan grace window).
+    Drafts {
+        dir: PathBuf,
+        json: Vec<u8>,
+        claimed: HashSet<String>,
+        delete_files: HashSet<String>,
+    },
     File { path: PathBuf, bytes: Arc<[u8]> },
 }
 
@@ -177,39 +183,52 @@ impl DraftFiles {
         } else {
             self.servers.insert(server.to_owned(), drafts);
         }
-        self.write();
+        self.write(HashSet::new());
     }
 
     pub fn forget_matching(&mut self, mut predicate: impl FnMut(&str) -> bool) {
+        let mut removed_ids = HashSet::new();
         let before = self.servers.len();
-        self.servers.retain(|key, _| !predicate(key));
+        self.servers.retain(|key, drafts| {
+            if predicate(key) {
+                for att in drafts.drafts().flat_map(|d| &d.attachments) {
+                    removed_ids.insert(att.local_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
         if self.servers.len() != before {
-            self.write();
+            self.write(removed_ids);
         }
     }
 
-    fn write(&mut self) {
+    fn write(&mut self, mut delete_files: HashSet<String>) {
         let Some(dir) = self.dir.clone() else { return };
         let Ok(json) = serde_json::to_vec_pretty(&self.servers) else {
             self.failures.drafts.store(true, Ordering::Relaxed);
             return;
         };
-        let nothing_yet = self.servers.is_empty() && self.written_hash.is_none();
+        let nothing_yet =
+            self.servers.is_empty() && self.written_hash.is_none() && delete_files.is_empty();
         let hash = sha256_bytes(&json);
-        let unchanged =
-            self.written_hash == Some(hash) && !self.failures.drafts.load(Ordering::Relaxed);
+        let unchanged = self.written_hash == Some(hash)
+            && !self.failures.drafts.load(Ordering::Relaxed)
+            && delete_files.is_empty();
         if nothing_yet || unchanged {
             return;
         }
         self.written_hash = Some(hash);
-        let claimed = self
+        let claimed: HashSet<String> = self
             .servers
             .values()
             .flat_map(ServerDrafts::drafts)
             .flat_map(|draft| &draft.attachments)
             .map(|file| file.local_id.clone())
             .collect();
-        self.hand_over(Job::Drafts { dir, json, claimed });
+        delete_files.retain(|id| !claimed.contains(id));
+        self.hand_over(Job::Drafts { dir, json, claimed, delete_files });
     }
 
     /// Jobs are done in order, so an older draft never lands on a newer one.
@@ -228,7 +247,27 @@ impl DraftFiles {
                             while let Ok(next) = waiting.try_recv() {
                                 match next {
                                     Job::File { .. } => next.run(&failures),
-                                    Job::Drafts { .. } => latest = next,
+                                    Job::Drafts {
+                                        dir,
+                                        json,
+                                        claimed,
+                                        mut delete_files,
+                                    } => {
+                                        if let Job::Drafts {
+                                            delete_files: prev_del,
+                                            ..
+                                        } = latest
+                                        {
+                                            delete_files.extend(prev_del);
+                                        }
+                                        delete_files.retain(|id| !claimed.contains(id));
+                                        latest = Job::Drafts {
+                                            dir,
+                                            json,
+                                            claimed,
+                                            delete_files,
+                                        };
+                                    }
                                 }
                             }
                             latest.run(&failures);
@@ -272,11 +311,22 @@ impl DraftFiles {
 impl Job {
     fn run(self, failures: &Failures) {
         match self {
-            Self::Drafts { dir, json, claimed } => {
+            Self::Drafts { dir, json, claimed, delete_files } => {
                 let written = write_private_atomic(&dir.join("drafts.json"), &json).is_ok();
                 failures.drafts.store(!written, Ordering::Relaxed);
                 if written {
-                    drop_unclaimed_files(&dir.join("files"), &claimed);
+                    let files_dir = dir.join("files");
+                    for id in &delete_files {
+                        if !claimed.contains(id)
+                            && !id.is_empty()
+                            && id
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        {
+                            let _ = fs::remove_file(files_dir.join(id));
+                        }
+                    }
+                    drop_unclaimed_files(&files_dir, &claimed);
                 }
             }
             Self::File { path, bytes } => {

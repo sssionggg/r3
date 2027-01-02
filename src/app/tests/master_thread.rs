@@ -657,6 +657,169 @@ fn switching_threads_keeps_master_subscribed() {
 }
 
 #[test]
+fn unscoped_hub_events_only_reach_a_local_home_in_snapshots_and_deltas() {
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "remote".into();
+    state.connection = ConnectionState::Connected {
+        base_url: "https://server.example.org".into(),
+        ws_live: true,
+    };
+    state.persisted.primary_master_env_id = Some("remote".into());
+    state.push_hub_custom_events(
+        vec![
+            crate::hub_events::CustomEventInput {
+                title: Some("Machine-only alert".into()),
+                ..Default::default()
+            },
+            crate::hub_events::CustomEventInput {
+                env_id: Some("remote".into()),
+                title: Some("For remote".into()),
+                ..Default::default()
+            },
+        ],
+        None,
+    );
+    for previous in [None, Some(0)] {
+        state.master_feed.last_full_snapshot_msg_count = previous;
+        let context = state.build_master_context_block(&[]);
+        assert!(!context.contains("Machine-only alert"));
+        assert!(context.contains("For remote"));
+    }
+    // A loopback transport to a known remote doesn't make it local.
+    state.connection = super::harness::connected_state();
+    state.persisted.environment_catalog = vec![
+        crate::storage::CatalogEnvironment {
+            environment_id: "remote".into(),
+            ..Default::default()
+        },
+        crate::storage::CatalogEnvironment {
+            environment_id: "on-device".into(),
+            is_local: true,
+            ..Default::default()
+        },
+    ];
+    assert!(!state.build_master_context_block(&[]).contains("Machine-only alert"));
+    state.persisted.primary_master_env_id = Some("on-device".into());
+    for previous in [None, Some(0)] {
+        state.master_feed.last_full_snapshot_msg_count = previous;
+        let context = state.build_master_context_block(&[]);
+        assert!(context.contains("Machine-only alert"));
+        assert!(!context.contains("For remote"));
+    }
+}
+
+#[test]
+fn master_context_hides_unlinked_view_details_and_thread_counts() {
+    use crate::protocol::{PeerLinkSummary, ProjectShell};
+
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "focused".into();
+    state.persisted.primary_master_env_id = Some("home".into());
+    state.projects.push(ProjectShell {
+        id: "private-project".into(),
+        title: "Private project".into(),
+        ..Default::default()
+    });
+    state.threads.push(test_thread("private-id", "private-project", "Private thread"));
+    state.selected_thread = Some("private-id".into());
+    state.active_pr_view = Some(OpenPullRequestView::new(
+        "private-project".into(),
+        None,
+        "acme/private-repo".into(),
+        937,
+        "https://github.com/acme/private-repo/pull/937".into(),
+    ));
+    let mut home = OtherServer::new("home".into(), "Home".into());
+    let mut hidden = OtherServer::new("hidden".into(), "Hidden".into());
+    hidden.threads = vec![test_thread("hidden-id", "hidden-project", "Other work")];
+    let mut linked = OtherServer::new("linked".into(), "Linked".into());
+    linked.threads = vec![test_thread("linked-id", "linked-project", "Linked work")];
+    let link = |id: &str| PeerLinkSummary {
+        environment_id: id.to_owned(),
+        status: "reachable".into(),
+        ..Default::default()
+    };
+    home.live.peer_links.push(link("linked"));
+    state.other_servers.list_mut().extend([home, hidden, linked]);
+    for (tab, label) in [
+        (WorkspaceTab::Chat, "Threads"),
+        (WorkspaceTab::Diff, "Threads"),
+        (WorkspaceTab::Files, "Threads"),
+        (WorkspaceTab::PullRequests, "Pull requests & issues"),
+        (WorkspaceTab::Panel, "Custom panel"),
+    ] {
+        state.active_tab = tab;
+        let context = state.build_master_context_block(&[]);
+        assert!(context.contains(&format!("Current view: {label}\n")));
+        assert!(context.contains("Other connected servers have 1 additional listed threads."));
+        for private in ["Private project", "Private thread", "private-id", "private-repo", "#937"] {
+            assert!(!context.contains(private), "leaked {private}");
+        }
+    }
+    let home = state.other_servers.get_mut_pub("home").unwrap();
+    home.live.peer_links.push(link("focused"));
+    home.live.peer_links.push(link("hidden"));
+    state.active_tab = WorkspaceTab::Chat;
+    let context = state.build_master_context_block(&[]);
+    assert!(context.contains("Current view: Private project / Private thread\n"));
+    assert!(context.contains("Other connected servers have 2 additional listed threads."));
+    state.active_tab = WorkspaceTab::PullRequests;
+    assert!(state.build_master_context_block(&[]).contains("Current view: PR #937 (acme/private-repo)"));
+}
+
+#[test]
+fn master_event_context_redacts_fields_and_minimizes_links_in_both_modes() {
+    use crate::hub_events::CustomEventInput;
+
+    let (mut state, _sent) = live();
+    state.push_hub_custom_events(
+        vec![
+            CustomEventInput {
+                title: Some("Build token=title-private".into()),
+                source: Some("secret=source-private".into()),
+                badge: Some("password=badge-private".into()),
+                summary: Some("Bearer summary-private".into()),
+                repo: Some("acme/api_key=repo-private".into()),
+                key: Some("code=key-private".into()),
+                url: Some("https://user-private:pw-private@example.org:8443/jobs/4?sig=query-private#fragment-private".into()),
+                ..Default::default()
+            },
+            CustomEventInput {
+                title: Some("Artifact".into()),
+                url: Some("https://example.org/api/assets/asset-private".into()),
+                ..Default::default()
+            },
+            CustomEventInput {
+                title: Some("Webhook".into()),
+                url: Some("https://example.org/webhooks/id-private/value-private".into()),
+                ..Default::default()
+            },
+        ],
+        None,
+    );
+    for previous in [None, Some(0)] {
+        state.master_feed.last_full_snapshot_msg_count = previous;
+        let context = state.build_master_context_block(&[]);
+        assert!(!context.contains("-private"), "{context}");
+        for safe in [
+            "Build token=[REDACTED]",
+            "secret=[REDACTED]",
+            "Bearer [REDACTED]",
+            "acme/api_key=[REDACTED]",
+            r#"url="https://example.org:8443/jobs/4""#,
+            r#"url="https://example.org/api/assets/[REDACTED]""#,
+            r#"url="https://example.org/webhooks/[REDACTED]""#,
+        ] {
+            assert!(context.contains(safe), "missing {safe}");
+        }
+        if previous.is_none() {
+            assert!(context.contains("password=[REDACTED]"));
+            assert!(context.contains("code=[REDACTED]"));
+        }
+    }
+}
+
+#[test]
 fn environment_switching_isolates_master_state_and_hides_remote_masters() {
     let (mut state, rx_a) = live();
     state.environment.environment_id = "env-a".to_owned();
@@ -1293,4 +1456,54 @@ fn a_message_can_go_to_a_new_thread_in_a_project() {
     click(&mut rt, "hub-to-item/hub");
     assert_eq!(rt.state.master.input.text, "what is everyone doing?");
     assert_eq!(rt.state.hub_recipient(), crate::app::HubRecipient::Hub);
+}
+
+#[test]
+fn ask_hub_redacts_minimizes_hooks_url_and_excludes_unlinked_events() {
+    let (mut rt, _sent) = hub_page();
+    rt.update(|s, _| {
+        s.environment.environment_id = "env-home".to_owned();
+        s.persisted.primary_master_env_id = Some("env-home".to_owned());
+        s.push_hub_custom_events(
+            vec![
+                crate::hub_events::CustomEventInput {
+                    source: Some("ci".to_owned()),
+                    title: Some("Deploy token=secret-abc".to_owned()),
+                    url: Some(
+                        "https://user:pass@hooks.slack.com/services/T000/B000/superSecretHook?sig=9"
+                            .to_owned(),
+                    ),
+                    env_id: Some("env-home".to_owned()),
+                    ..Default::default()
+                },
+                crate::hub_events::CustomEventInput {
+                    source: Some("ci".to_owned()),
+                    title: Some("UNLINKED-SECRET-TITLE".to_owned()),
+                    url: Some("https://ci.example.org/private?sig=leak".to_owned()),
+                    env_id: Some("env-unlinked".to_owned()),
+                    ..Default::default()
+                },
+            ],
+            None,
+        );
+    });
+    let home_ev_id = rt.state.master_feed.custom_events[0].id.clone();
+    let unlinked_ev_id = rt.state.master_feed.custom_events[1].id.clone();
+
+    rt.update(|s, tx| s.ask_master_about_custom_hub_event(&home_ev_id, tx));
+    let home_prefill = rt.state.master.input.text.clone();
+    assert!(home_prefill.contains("token=[REDACTED]"), "{home_prefill}");
+    assert!(home_prefill.contains("https://hooks.slack.com"), "{home_prefill}");
+    assert!(!home_prefill.contains("secret-abc"), "{home_prefill}");
+    assert!(!home_prefill.contains("superSecretHook"), "{home_prefill}");
+    assert!(!home_prefill.contains("user:pass"), "{home_prefill}");
+    assert!(!home_prefill.contains("sig=9"), "{home_prefill}");
+
+    rt.update(|s, tx| {
+        s.master.input = crate::composer_md::new_edit("");
+        s.ask_master_about_custom_hub_event(&unlinked_ev_id, tx);
+    });
+    let unlinked_prefill = rt.state.master.input.text.clone();
+    assert!(!unlinked_prefill.contains("UNLINKED-SECRET-TITLE"), "{unlinked_prefill}");
+    assert!(!unlinked_prefill.contains("ci.example.org"), "{unlinked_prefill}");
 }

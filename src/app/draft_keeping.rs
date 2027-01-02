@@ -32,11 +32,66 @@ const HAND_BACK_WAIT: Duration = Duration::from_millis(500);
 pub struct DraftKeeper {
     pub files: DraftFiles,
     /// The server the drafts in memory belong to, once those on disk were put with them.
-    server: Option<String>,
+    pub(super) server: Option<String>,
     /// What the server calls each upload, and when it got it.
     uploaded_at: HashMap<String, i64>,
     seen: u64,
     due: Option<Instant>,
+}
+
+/// Empties disk-backed drafts after saving them away, without discarding memory-only state that
+/// `ClientEvent::Connected` moves back into focus when the same origin reconnects.
+fn forget_pooled_drafts(server: &mut super::other_servers::OtherServer) {
+    let live = server.live.as_mut();
+    let drafts = std::mem::take(&mut live.draft_threads);
+    server.threads.retain(|t| !drafts.contains(&t.id));
+    live.draft_thread_worktree.clear();
+    live.draft_thread_base_ref.clear();
+    live.draft_thread_pr_links.clear();
+    live.in_flight_launches.clear();
+    live.pending_worktree_base.clear();
+    live.forked_worktree_pending.clear();
+    live.composer_content = ComposerContent::default();
+    live.composer_drafts.clear();
+    live.composer_citations.clear();
+    live.composer_citation_drafts.clear();
+    live.composer_aside = None;
+    live.composer_stashes.clear();
+    live.returned_messages.clear();
+    live.popout_composers.clear();
+    live.side_chat_composers.clear();
+    live.side_chat_citations.clear();
+    live.queued_runs.clear();
+    live.prompt_history.clear();
+    live.draft_uploaded_at.clear();
+    live.drafts_hydrated = false;
+    live.timelines.clear();
+    live.timeline_lru.clear();
+    live.timeline_run_ids.clear();
+    live.cached_thread_pages.clear();
+    live.cached_thread_page_order.clear();
+    live.thread_sequences.clear();
+    live.stale_timeline_threads.clear();
+}
+
+/// Empties all sensitive/memory-only state (secrets, runtime requests, unsaved files, PR/git/task
+/// drafts, Hub composer) when a different verified origin takes over the same environment ID.
+fn forget_pooled_origin_state(server: &mut super::other_servers::OtherServer) {
+    forget_pooled_drafts(server);
+    let live = server.live.as_mut();
+    live.runtime_requests = Default::default();
+    live.secret_inputs.clear();
+    live.secret_field_inputs.clear();
+    live.unsaved_files.clear();
+    live.git_drafts.clear();
+    live.pr_reply = rune::TextEdit::new("");
+    live.pr_comment = rune::TextEdit::new("");
+    live.pr_reply_drafts.clear();
+    live.pr_reviews = Default::default();
+    live.task_drafts.clear();
+    live.workflow_replies.clear();
+    live.master.attachments.clear();
+    live.master.input = crate::composer_md::new_edit("");
 }
 
 impl AppState {
@@ -100,10 +155,12 @@ impl AppState {
         uploaded_at: HashMap<String, i64>,
         already_hydrated: bool,
     ) {
-        self.draft_keeper.server = server;
+        let needs_disk = !already_hydrated || server.is_none();
+        // `restore_drafts` takes a server it is already bound to as one whose drafts are in memory.
+        self.draft_keeper.server = server.filter(|_| !needs_disk);
         self.draft_keeper.uploaded_at = uploaded_at;
         self.draft_keeper.due = None;
-        if !already_hydrated || self.draft_keeper.server.is_none() {
+        if needs_disk {
             self.restore_drafts();
             self.upload_restored_files();
         }
@@ -116,33 +173,94 @@ impl AppState {
             return;
         }
         let now = self.adjusted_epoch_ms();
-        let cloud_acct = self
-            .cloud_account()
-            .map(|a| a.account_id.clone())
-            .filter(|id| !id.is_empty());
-        let mut to_save: Vec<(String, ServerDrafts)> = Vec::new();
         for server in self.other_servers.list_mut() {
-            if !server.live.drafts_hydrated && server.live.draft_server_key.is_none() {
-                // Only write disk state for environments whose drafts were hydrated or edited in
-                // memory, so an unvisited background environment never clobbers its on-disk drafts!
+            // Only write disk state for environments whose drafts were put back in memory, so an
+            // unvisited background environment never clobbers its on-disk drafts!
+            if !server.live.drafts_hydrated {
                 continue;
             }
-            let key = server.live.draft_server_key.clone().unwrap_or_else(|| {
-                if server.live.connected_via_t3_connect {
-                    let acct = cloud_acct.as_deref().unwrap_or("unknown");
-                    format!("{}@connect:{acct}", server.id)
-                } else {
-                    server.id.clone()
-                }
-            });
-            if key.is_empty() {
-                continue;
-            }
+            let Some(key) = Self::pooled_scope_key(&self.persisted, server) else { continue };
             let drafts = Self::unsent_for_pooled(server, now);
-            to_save.push((key, drafts));
-        }
-        for (key, drafts) in to_save {
             self.draft_keeper.files.save(&key, drafts);
+        }
+    }
+
+    /// Whose drafts the ones in a background server's memory are. The same as `draft_server_key`
+    /// was for it while it was open.
+    fn pooled_scope_key(
+        persisted: &crate::storage::PersistedState,
+        server: &super::other_servers::OtherServer,
+    ) -> Option<String> {
+        let live = &server.live;
+        if let Some(key) = live.draft_server_key.as_ref().or(live.last_connected_server_key.as_ref()) {
+            return Some(key.clone());
+        }
+        let key = Self::server_scope_key(
+            persisted,
+            &server.id,
+            live.connected_via_t3_connect,
+            live.active_ssh_tunnel.as_ref(),
+            &live.connection,
+        )?;
+        let is_reached = matches!(live.connection, ConnectionState::Connected { .. });
+        if key != server.id || is_reached {
+            return Some(key);
+        }
+        // Nothing says how it was reached, and its bare ID would make it a server on this computer.
+        Some(Self::saved_scope_keys(persisted, &server.id).into_iter().next().unwrap_or(key))
+    }
+
+    /// Binds a background server that just answered to the drafts and cached threads of the origin
+    /// that did. Drafts from another origin with the same ID are put away first, as they are when
+    /// the open server changes.
+    pub(super) fn bind_pooled_server_key(&mut self, id: &str) {
+        let now = self.adjusted_epoch_ms();
+        let Some(server) = self.other_servers.get_mut(id) else { return };
+        let Some(key) = Self::server_scope_key(
+            &self.persisted,
+            &server.id,
+            server.live.connected_via_t3_connect,
+            server.live.active_ssh_tunnel.as_ref(),
+            &server.live.connection,
+        ) else {
+            return;
+        };
+        let before = server
+            .live
+            .draft_server_key
+            .clone()
+            .or_else(|| server.live.last_connected_server_key.clone());
+        let mut scope_changed = false;
+        if let Some(before) = before.filter(|before| *before != key) {
+            if server.live.drafts_hydrated {
+                let drafts = Self::unsent_for_pooled(server, now);
+                self.draft_keeper.files.save(&before, drafts);
+            }
+            forget_pooled_origin_state(server);
+            scope_changed = true;
+        }
+        server.live.last_connected_server_key = Some(key.clone());
+        server.live.draft_server_key = Some(key);
+        if scope_changed {
+            // A different origin claiming the same environment ID must never inherit pending
+            // Hub attachments queued for the prior origin.
+            let norm = super::master_feed::norm_env_id(id);
+            self.master_feed.attachment_envs.retain(|_, owner| owner != &norm);
+            self.fail_hub_attachments_without_server();
+        }
+    }
+
+    /// Leaves the drafts of a background server that is about to be dropped to the disk, if they
+    /// are kept there.
+    pub(super) fn put_pooled_drafts_away(&mut self, server: &mut super::other_servers::OtherServer) {
+        if !server.live.drafts_hydrated || !self.draft_keeper.files.keeps() {
+            return;
+        }
+        let now = self.adjusted_epoch_ms();
+        if let Some(key) = Self::pooled_scope_key(&self.persisted, server) {
+            let drafts = Self::unsent_for_pooled(server, now);
+            self.draft_keeper.files.save(&key, drafts);
+            forget_pooled_drafts(server);
         }
     }
 
@@ -743,30 +861,113 @@ impl AppState {
     /// Uploads queued (`Waiting`) attachments and, when `retry_failed` is true (on reconnect),
     /// also retries retryable failed uploads across every draft surface. Returns `true` if any
     /// previously failed upload was retried.
+    ///
+    /// The Hub's composers hold files for whichever server they were attached for. Only those of
+    /// the open server go to it. `upload_pending_hub_attachments` sends the others to theirs.
     pub(super) fn upload_pending_attachments(&mut self, retry_failed: bool) -> bool {
         if !self.connection.is_live() || self.connection.is_offline_or_reconnecting() {
             return false;
         }
-        let pending: Vec<(ComposerAttachment, bool)> = self
+        self.fail_hub_attachments_without_server();
+        let env_id = super::master_feed::norm_env_id(&self.environment.environment_id);
+        let pending: Vec<PendingUpload> = self
             .composer_attachments
             .iter()
-            .chain(self.master.attachments.iter())
+            .chain(self.hub_attachments_of(&env_id))
             .chain(self.composer_drafts.values().flat_map(|c| &c.attachments))
             .chain(self.composer_aside.iter().flat_map(|c| &c.attachments))
             .chain(self.returned_messages.values().flat_map(|c| &c.attachments))
             .chain(self.composer_stashes.iter().flat_map(|s| &s.content.attachments))
-            .filter_map(|a| match &a.status {
-                ComposerAttachmentStatus::Waiting => Some((a.clone(), false)),
-                ComposerAttachmentStatus::Failed(err)
-                    if retry_failed && super::is_auto_retryable_attachment_error(err) =>
-                {
-                    Some((a.clone(), true))
-                }
-                _ => None,
-            })
+            .filter_map(|a| pending_upload(a, retry_failed))
             .collect();
+        self.start_uploads(pending, Self::send_live)
+    }
+
+    /// Uploads what the Hub's composers hold for background server `id`, and to no other, now that
+    /// it is there again.
+    pub(super) fn upload_pending_hub_attachments(&mut self, id: &str) {
+        let is_live = self.other_servers.get(id).is_some_and(|o| {
+            o.reach == super::other_servers::Reach::Live && o.bridge.is_some()
+        });
+        if !is_live {
+            return;
+        }
+        let pending: Vec<PendingUpload> = self
+            .hub_attachments_of(&super::master_feed::norm_env_id(id))
+            .filter_map(|a| pending_upload(a, true))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let retried_failed = self.start_uploads(pending, |s, cmd| s.send_to_env(id, cmd));
+        if retried_failed
+            && self
+                .error_banner
+                .as_deref()
+                .is_some_and(|e| e.starts_with("Attachment upload failed"))
+        {
+            self.clear_error_banner();
+        }
+        self.master_feed.bump();
+    }
+
+    /// The files in the Hub's composers (focused and parked) that were attached for `env_id`.
+    fn hub_attachments_of(&self, env_id: &str) -> impl Iterator<Item = &ComposerAttachment> {
+        self.master
+            .attachments
+            .iter()
+            .chain(&self.master_feed.new_work.attachments)
+            .chain(
+                self.other_servers
+                    .list()
+                    .iter()
+                    .flat_map(|s| s.live.master.attachments.iter()),
+            )
+            .filter(move |a| {
+                self.master_feed
+                    .attachment_envs
+                    .get(&a.local_id)
+                    .is_some_and(|owner| owner == env_id)
+            })
+    }
+
+    /// A file whose server was forgotten (or changed verified origin) must not go to another one
+    /// on automatic or manual retry.
+    pub(super) fn fail_hub_attachments_without_server(&mut self) {
+        let envs = &self.master_feed.attachment_envs;
+        let mut changed = false;
+        for file in self
+            .master
+            .attachments
+            .iter_mut()
+            .chain(&mut self.master_feed.new_work.attachments)
+            .chain(
+                self.other_servers
+                    .list_mut()
+                    .iter_mut()
+                    .flat_map(|s| s.live.master.attachments.iter_mut()),
+            )
+        {
+            if !envs.contains_key(&file.local_id)
+                && !matches!(file.status, ComposerAttachmentStatus::Ready(_))
+            {
+                file.status =
+                    ComposerAttachmentStatus::Failed(super::ATTACHMENT_REATTACH_ON_ENV.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            self.master_feed.bump();
+        }
+    }
+
+    fn start_uploads(
+        &mut self,
+        pending: Vec<PendingUpload>,
+        send: impl Fn(&Self, ClientCommand) -> bool,
+    ) -> bool {
         let mut retried_any_failed = false;
-        for (file, was_failed) in pending {
+        for PendingUpload { file, was_failed } in pending {
             let bytes = file
                 .raw_bytes
                 .clone()
@@ -787,15 +988,36 @@ impl AppState {
                 if was_failed {
                     retried_any_failed = true;
                 }
-                self.send_live(ClientCommand::UploadAttachment {
-                    local_id: file.local_id,
-                    kind: file.kind,
-                    name: file.name,
-                    mime_type: file.mime_type,
-                    bytes,
-                });
+                send(
+                    self,
+                    ClientCommand::UploadAttachment {
+                        local_id: file.local_id,
+                        kind: file.kind,
+                        name: file.name,
+                        mime_type: file.mime_type,
+                        bytes,
+                    },
+                );
             }
         }
         retried_any_failed
     }
+}
+
+struct PendingUpload {
+    file: ComposerAttachment,
+    was_failed: bool,
+}
+
+fn pending_upload(file: &ComposerAttachment, retry_failed: bool) -> Option<PendingUpload> {
+    let was_failed = match &file.status {
+        ComposerAttachmentStatus::Waiting => false,
+        ComposerAttachmentStatus::Failed(err)
+            if retry_failed && super::is_auto_retryable_attachment_error(err) =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    Some(PendingUpload { file: file.clone(), was_failed })
 }

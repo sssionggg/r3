@@ -1964,6 +1964,35 @@ fn render_band_header(
     header
 }
 
+pub(crate) fn custom_link_action_label(url: &str) -> String {
+    // Show the actual destination, even if a misleading user name precedes the host.
+    url::Url::parse(url)
+        .ok()
+        .filter(|link| matches!(link.scheme(), "http" | "https") && link.has_host())
+        .map(|link| format!("Open {}", link.origin().ascii_serialization()))
+        .unwrap_or_else(|| "Invalid link".to_owned())
+}
+
+fn custom_link_tooltip(button: El, key: String, url: &str) -> El {
+    let action = custom_link_action_label(url);
+    icon_tooltip(button.label(action.clone()), key, action, None, Placement::Bottom)
+}
+
+fn custom_link_button(
+    key: String,
+    event_id: &str,
+    url: &str,
+    label: &str,
+    variant: ButtonVariant,
+    k: &Kit,
+) -> El {
+    let id = event_id.to_owned();
+    let button = small_button(&key, label, variant)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_custom_hub_event_url(&id, tx))
+        .build(k);
+    custom_link_tooltip(button, key, url)
+}
+
 /// Renders the expanded per-band receipt drawer (merged PRs get `Open PR`, never `Undo`;
 /// settled threads get `Undo`; clicking the left-hand area peeks the linked thread or falls back
 /// to the PR sheet for standalone `pr:...` entries).
@@ -2085,19 +2114,15 @@ fn render_receipt_drawer(
                     })
                     .build(k),
                 );
-            } else if cev.url.is_some() {
-                let u_id = cev.id.clone();
-                line = line.child(
-                    small_button(
-                        format!("master-receipt-open/{band_id}/{}", item.entry_id),
-                        "Open",
-                        ButtonVariant::Ghost,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_custom_hub_event_url(&u_id, tx);
-                    })
-                    .build(k),
-                );
+            } else if let Some(url) = &cev.url {
+                line = line.child(custom_link_button(
+                    format!("master-receipt-open/{band_id}/{}", item.entry_id),
+                    &cev.id,
+                    url,
+                    "Open",
+                    ButtonVariant::Ghost,
+                    k,
+                ));
             }
             if cev.can_reopen {
                 let r_id = cev.id.clone();
@@ -3493,19 +3518,15 @@ fn render_custom_event_row(
                 })
                 .build(k),
             )
-        } else if row_data.url.is_some() {
-            let u_id = ev_id.clone();
-            Some(
-                small_button(
-                    format!("master-custom-cta/{ev_id}"),
-                    "Open",
-                    ButtonVariant::Outline,
-                )
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_custom_hub_event_url(&u_id, tx);
-                })
-                .build(k),
-            )
+        } else if let Some(url) = &row_data.url {
+            Some(custom_link_button(
+                format!("master-custom-cta/{ev_id}"),
+                ev_id,
+                url,
+                "Open",
+                ButtonVariant::Outline,
+                k,
+            ))
         } else if let Some((t_env, t_tid, _)) = live_source_thread.clone() {
             let read_id = ev_id.clone();
             Some(
@@ -3733,17 +3754,14 @@ fn render_custom_event_row(
         }
         if !very_narrow
             && !compact
-            && row_data.url.is_some()
+            && let Some(url) = &row_data.url
             && (!compact_custom_dock || !has_live_thread)
         {
             let u_id = ev_id.clone();
-            dock = dock.child(
-                dock_pill(format!("master-custom-open/{ev_id}"), "Open", "Open", true).on_press(
-                    move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_custom_hub_event_url(&u_id, tx);
-                    },
-                ),
-            );
+            let key = format!("master-custom-open/{ev_id}");
+            let button = dock_pill(key.clone(), "Open", "Open", true)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_custom_hub_event_url(&u_id, tx));
+            dock = dock.child(custom_link_tooltip(button, key, url));
         }
         let w_id = ev_id.clone();
         let a_id = ev_id.clone();
@@ -7319,13 +7337,15 @@ fn custom_event_sheet(
                 })
                 .build(k),
         );
-    } else if ev.url.is_some() {
-        let id = ev.id.clone();
-        actions = actions.child(
-            action("hub-event-open", "Open link", ButtonVariant::Ghost)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_custom_hub_event_url(&id, tx))
-                .build(k),
-        );
+    } else if let Some(url) = &ev.url {
+        actions = actions.child(custom_link_button(
+            "hub-event-open".to_owned(),
+            &ev.id,
+            url,
+            "Open link",
+            ButtonVariant::Ghost,
+            k,
+        ));
     }
     if let Some(tid) = ev.thread_id.clone()
         && s.thread_in_env(&env, &tid).is_some()
@@ -7917,11 +7937,11 @@ mod tests {
         fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             let k = crate::ui::theme::t3_kit(true);
             let receipts = [HqReceiptItem {
-                entry_id: "ev-standalone-4072".to_owned(),
+                entry_id: "ev-standalone-1072".to_owned(),
                 env_id: "env-home".to_owned(),
-                thread_id: "pr:acme/market-svc:4072".to_owned(),
+                thread_id: "pr:acme/orders-svc:1072".to_owned(),
                 happened_ms: 1_798_607_500_000,
-                merged_pr: Some(("acme/market-svc".to_owned(), 4072)),
+                merged_pr: Some(("acme/orders-svc".to_owned(), 1072)),
                 custom_event: None,
             }];
             col()
@@ -7936,13 +7956,13 @@ mod tests {
         let peek_rect = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("master-receipt-peek/tail/ev-standalone-4072"))
+            .find(|e| e.key.as_deref() == Some("master-receipt-peek/tail/ev-standalone-1072"))
             .expect("standalone PR receipt left hit area should render")
             .rect;
         let open_rect = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("master-receipt-open/tail/ev-standalone-4072"))
+            .find(|e| e.key.as_deref() == Some("master-receipt-open/tail/ev-standalone-1072"))
             .expect("standalone PR receipt Open PR button should render")
             .rect;
         assert!(
@@ -7950,12 +7970,12 @@ mod tests {
             "left hit area {peek_rect:?} must not overlap Open PR button {open_rect:?}"
         );
 
-        rt.click("master-receipt-peek/tail/ev-standalone-4072");
+        rt.click("master-receipt-peek/tail/ev-standalone-1072");
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
         assert_eq!(
             rt.state.master_top_sheet_pr(),
-            Some(("env-home", "acme/market-svc#4072")),
+            Some(("env-home", "acme/orders-svc#1072")),
             "clicking left area on a standalone pr:... receipt must fall back to opening the PR Slide-Over Sheet"
         );
         assert!(
@@ -7969,11 +7989,11 @@ mod tests {
         rt.state.close_all_master_sheets();
         rt.frame(1.0 / 60.0);
 
-        rt.click("master-receipt-open/tail/ev-standalone-4072");
+        rt.click("master-receipt-open/tail/ev-standalone-1072");
         rt.frame(1.0 / 60.0);
         assert_eq!(
             rt.state.master_top_sheet_pr(),
-            Some(("env-home", "acme/market-svc#4072")),
+            Some(("env-home", "acme/orders-svc#1072")),
             "Open PR on a standalone pr:... receipt must open the PR Slide-Over Sheet"
         );
     }

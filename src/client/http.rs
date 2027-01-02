@@ -31,10 +31,11 @@ use crate::protocol::{
 use crate::storage::{PersistedConnectHostSession, load_cached_server_config};
 use crate::t3_connect::{
     CachedRelayDpopToken, DpopKeyPair, HostCloudLinkState, PersistedCloudAccount,
-    RELAY_SCOPE_CONNECT, RELAY_SCOPE_STATUS, T3ConnectConfig, clerk_mint_relay_jwt,
+    RELAY_SCOPE_CONNECT, RELAY_SCOPE_STATUS, T3ConnectConfig, clerk_mint_relay_jwt, expires_after,
     is_permanent_connect_auth_error, is_transient_connect_error, read_http_body_bounded,
     read_json_bounded, relay_connect_environment,
     relay_create_environment_link_challenge, relay_exchange_dpop_token, relay_link_environment,
+    token_ttl,
 };
 
 use super::outbox::Outbox;
@@ -638,7 +639,7 @@ pub(super) fn exchange_dpop_bootstrap(
         Ok(ok_resp) => {
             let parsed = read_json_bounded::<TokenExchangeResponse>(ok_resp, MAX_DESCRIPTOR_JSON_BYTES)
                 .map_err(|e| DpopExchangeError::Transient(format!("Invalid token exchange response: {e}")))?;
-            let ttl = Duration::from_secs(parsed.expires_in.unwrap_or(3600).max(60));
+            let ttl = token_ttl(parsed.expires_in.unwrap_or(3600));
             Ok((parsed.access_token, ttl))
         }
         Err(ureq::Error::Status(code, response)) => {
@@ -1691,7 +1692,7 @@ pub(super) fn try_t3_connect_upgrade(
                         } else {
                             descriptor.label.clone()
                         },
-                        expires_at: Instant::now() + Duration::from_millis(remaining_ms),
+                        expires_at: expires_after(Duration::from_millis(remaining_ms)),
                     }),
                 };
                 match open_websocket(&direct_agent, &direct_http, None, "direct", &auth) {
@@ -1743,7 +1744,7 @@ pub(super) fn try_t3_connect_upgrade(
                         account,
                         environment_id,
                         label: verified_desc.label.clone(),
-                        expires_at: Instant::now() + ttl,
+                        expires_at: expires_after(ttl),
                     }),
                 };
                 match open_websocket(&direct_agent, &direct_http, None, "direct", &auth) {
@@ -1820,7 +1821,7 @@ pub(super) fn try_t3_connect_upgrade(
                         } else {
                             descriptor.label.clone()
                         },
-                        expires_at: Instant::now() + Duration::from_millis(remaining_ms),
+                        expires_at: expires_after(Duration::from_millis(remaining_ms)),
                     }),
                 };
                 if let Ok(ws) =
@@ -1873,7 +1874,7 @@ pub(super) fn try_t3_connect_upgrade(
                     account,
                     environment_id,
                     label: descriptor.label.clone(),
-                    expires_at: Instant::now() + ttl,
+                    expires_at: expires_after(ttl),
                 }),
             };
             match open_websocket(&agent, &http_base_url, Some(&ws_base_url), "relay", &auth) {
@@ -1979,7 +1980,7 @@ pub(super) fn try_t3_connect_route(
                         } else {
                             descriptor.label.clone()
                         },
-                        expires_at: Instant::now() + Duration::from_millis(remaining_ms),
+                        expires_at: expires_after(Duration::from_millis(remaining_ms)),
                     }),
                 };
                 match bootstrap_session_streams(
@@ -2051,7 +2052,7 @@ pub(super) fn try_t3_connect_route(
                         account,
                         environment_id,
                         label: verified_desc.label.clone(),
-                        expires_at: Instant::now() + ttl,
+                        expires_at: expires_after(ttl),
                     }),
                 };
                 match bootstrap_session_streams(
@@ -2145,7 +2146,7 @@ pub(super) fn try_t3_connect_route(
                         } else {
                             descriptor.label.clone()
                         },
-                        expires_at: Instant::now() + Duration::from_millis(remaining_ms),
+                        expires_at: expires_after(Duration::from_millis(remaining_ms)),
                     }),
                 };
                 if let Ok(ready) = bootstrap_session_streams(
@@ -2207,7 +2208,7 @@ pub(super) fn try_t3_connect_route(
                     account,
                     environment_id,
                     label: descriptor.label.clone(),
-                    expires_at: Instant::now() + ttl,
+                    expires_at: expires_after(ttl),
                 }),
             };
             match bootstrap_session_streams(
@@ -2927,7 +2928,7 @@ pub(super) fn connect_t3_connect_session(
                             } else {
                                 descriptor.label.clone()
                             },
-                            expires_at: Instant::now() + Duration::from_millis(remaining_ms),
+                            expires_at: expires_after(Duration::from_millis(remaining_ms)),
                         }),
                     };
                     match bootstrap_session_streams(
@@ -3024,7 +3025,7 @@ pub(super) fn connect_t3_connect_session(
                         account: account.clone(),
                         environment_id: environment_id.clone(),
                         label: descriptor.label.clone(),
-                        expires_at: Instant::now() + ttl,
+                        expires_at: expires_after(ttl),
                     }),
                 };
                 match bootstrap_session_streams(
@@ -3162,7 +3163,7 @@ pub(super) fn renew_t3_connect_session(
             account,
             environment_id: env_id,
             label,
-            expires_at: Instant::now() + ttl,
+            expires_at: expires_after(ttl),
         }),
     };
     if let Some(stream) = &session.browser_stream {

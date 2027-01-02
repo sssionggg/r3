@@ -486,18 +486,35 @@ impl Store {
         done.map_err(|e| format!("Couldn’t save r3’s customizations: {e}"))
     }
 
-    pub fn read_panel_data(&self, id: &str) -> Map<String, Value> {
+    /// Reads persisted panel data only when the saved code hash matches `source`, so replacement
+    /// panel code under the same ID never silently inherits an earlier implementation's state.
+    pub fn read_panel_data_for_source(&self, id: &str, source: &str) -> Map<String, Value> {
         let Some(rel) = Self::panel_data_rel(id) else {
             return Map::new();
         };
-        self.read_json(&rel)
+        let expected = super::permission::fingerprint(source);
+        let raw: Map<String, Value> = self.read_json(&rel);
+        if raw.get("codeHash").and_then(Value::as_str) == Some(expected.as_str()) {
+            raw.get("data")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Map::new()
+        }
     }
 
-    pub fn write_panel_data(&self, id: &str, data: &Map<String, Value>) {
+    pub fn write_panel_data_for_source(&self, id: &str, source: &str, data: &Map<String, Value>) {
         let Some(rel) = Self::panel_data_rel(id) else {
             return;
         };
-        self.write_json(&rel, data);
+        let mut wrapped = Map::new();
+        wrapped.insert(
+            "codeHash".to_owned(),
+            Value::String(super::permission::fingerprint(source)),
+        );
+        wrapped.insert("data".to_owned(), Value::Object(data.clone()));
+        self.write_json(&rel, &wrapped);
     }
 
     /// The files someone else may edit, as they are now.
@@ -678,18 +695,18 @@ pub mod tests {
         let store = Store::at(ui_root.clone());
 
         // 1. Direct read/write of panel data with traversal IDs cannot reach sibling state.json.
-        assert!(store.read_panel_data("../../state").is_empty());
+        assert!(store.read_panel_data_for_source("../../state", "// src").is_empty());
         let mut forged = Map::new();
         forged.insert("pwned".to_owned(), Value::Bool(true));
-        store.write_panel_data("../../state", &forged);
+        store.write_panel_data_for_source("../../state", "// src", &forged);
         assert_eq!(fs::read_to_string(&state_file).unwrap(), original_state);
 
         // 1b. Even with a valid panel ID, a symlink inside `ui/data/` cannot reach state.json.
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&state_file, ui_root.join("data/clock.json")).unwrap();
-            assert!(store.read_panel_data("clock").is_empty());
-            store.write_panel_data("clock", &forged);
+            assert!(store.read_panel_data_for_source("clock", "// src").is_empty());
+            store.write_panel_data_for_source("clock", "// src", &forged);
             assert_eq!(fs::read_to_string(&state_file).unwrap(), original_state);
             let _ = fs::remove_file(ui_root.join("data/clock.json"));
         }
@@ -793,6 +810,28 @@ pub mod tests {
         assert_eq!(store.read_history().len(), 3, "history must not be silently truncated");
         assert!(!base.join("state.js").exists());
         assert_eq!(fs::read_to_string(&state_file).unwrap(), original_state);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn panel_data_is_isolated_by_panel_source_fingerprint() {
+        let base = std::env::temp_dir().join(format!("r3-panel-data-hash-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(base.clone());
+        let src_v1 = "module.exports = { render() { return null; } }; // v1";
+        let src_v2 = "module.exports = { render() { return null; } }; // v2";
+        let mut data = Map::new();
+        data.insert("note".to_owned(), Value::String("private-v1".to_owned()));
+
+        store.write_panel_data_for_source("notes", src_v1, &data);
+        assert_eq!(
+            store.read_panel_data_for_source("notes", src_v1).get("note"),
+            Some(&Value::String("private-v1".to_owned()))
+        );
+        assert!(
+            store.read_panel_data_for_source("notes", src_v2).is_empty(),
+            "replacement panel source must not inherit prior code's persisted data"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

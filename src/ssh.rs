@@ -833,10 +833,34 @@ fn ensure_askpass_helper(runtime_dir: &Path) -> Result<PathBuf, String> {
 export LC_ALL=C
 [ -z "${SSH_ASKPASS_PROMPT:-}" ] || exit 1
 [ -n "${R3_SSH_EXPECTED_HOST:-}" ] && [ -n "${R3_SSH_EXPECTED_DEST:-}" ] || exit 1
+# When ProxyJump/ProxyCommand is configured, OpenSSH inherits SSH_ASKPASS into jump children
+# (which run with -W and without r3's control socket). Verify the invoking ssh process owns our
+# exact control socket so a jump hop sharing user@host on another port cannot capture the secret.
+if [ -n "${R3_SSH_CONTROL_SOCKET:-}" ]; then
+  caller_args=$(ps -o args= -p "$PPID" 2>/dev/null) || exit 1
+  case "$caller_args" in
+    *" -W "*|*" -W"*) exit 1 ;;
+  esac
+  case "$caller_args" in
+    *"$R3_SSH_CONTROL_SOCKET"*) ;;
+    *) exit 1 ;;
+  esac
+fi
 case "${1:-}" in *[[:cntrl:]]*) exit 1 ;; esac
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 prompt=$(lower "${1:-}")
 prompt=${prompt% }
+nl='
+'
+# A jump host can word its own prompt like that for a key. Only the keys this server is signed in
+# to with may be asked about, by the exact path OpenSSH has for them.
+check_key() {
+  [ -n "$1" ] && [ -n "${R3_SSH_EXPECTED_KEY_PATH:-}" ] || exit 1
+  case "$nl$R3_SSH_EXPECTED_KEY_PATH$nl" in
+    *"$nl$1$nl"*) return 0 ;;
+  esac
+  exit 1
+}
 check_destination() {
   host=$(lower "$R3_SSH_EXPECTED_HOST")
   dest=$(lower "$R3_SSH_EXPECTED_DEST")
@@ -849,7 +873,10 @@ check_destination() {
 case "$prompt" in
   password:|passphrase:|"enter password:"|"enter passphrase:")
     [ "${R3_SSH_ALLOW_BARE_PROMPT:-0}" = "1" ] || exit 1 ;;
-  "enter passphrase for key '"*"':") ;;
+  "enter passphrase for key '"*"':")
+    key=${1% }
+    key=${key#*\'}
+    check_key "${key%\':}" ;;
   *"'s password:"|*"'s passphrase:") check_destination "${prompt%"'s "*}" ;;
   "("*") password:"|"("*") passphrase:")
     target=${prompt#(}
@@ -986,6 +1013,9 @@ struct SshAskpassExpectation {
     host: String,
     dest: String,
     allow_bare_prompt: bool,
+    /// The locked keys OpenSSH may use for this server, as it names them when it asks for their
+    /// passphrase. With none, no such question is answered.
+    key_paths: Vec<String>,
 }
 
 fn wait_child_with_timeout(
@@ -1021,6 +1051,7 @@ fn resolve_ssh_askpass_expectation(
         host: target.host.clone(),
         dest: target.destination(),
         allow_bare_prompt: false,
+        key_paths: Vec::new(),
     };
     let mut cmd = Command::new(SSH_BIN);
     cmd.arg("-G");
@@ -1055,6 +1086,8 @@ fn resolve_ssh_askpass_expectation(
     let mut hostname: Option<String> = None;
     let mut hostkeyalias: Option<String> = None;
     let mut user: Option<String> = None;
+    let mut port = String::new();
+    let mut identity_files: Vec<&str> = Vec::new();
     let mut has_proxy = false;
     for line in text.lines() {
         let Some((key, val)) = line.split_once(' ') else {
@@ -1067,6 +1100,8 @@ fn resolve_ssh_askpass_expectation(
                 hostkeyalias = Some(val.to_owned());
             }
             "user" if !val.is_empty() => user = Some(val.to_owned()),
+            "port" => port = val.to_owned(),
+            "identityfile" => identity_files.push(val),
             "proxyjump" | "proxycommand"
                 if !val.is_empty() && !val.eq_ignore_ascii_case("none") =>
             {
@@ -1075,10 +1110,18 @@ fn resolve_ssh_askpass_expectation(
             _ => {}
         }
     }
-    let host = hostkeyalias
-        .or(hostname)
-        .unwrap_or_else(|| target.host.clone());
-    let dest = match user.or_else(|| target.user.clone()) {
+    let user = user.or_else(|| target.user.clone());
+    let host_name = hostname.unwrap_or_else(|| target.host.clone());
+    let key_paths = identity_files
+        .into_iter()
+        .filter_map(|file| {
+            expand_identity_path(file, &host_name, &target.host, &port, user.as_deref().unwrap_or(""))
+        })
+        .filter(|path| fs::read_to_string(path).is_ok_and(|key| is_locked_private_key(&key)))
+        .map(|path| shown_key_path(&path).to_owned())
+        .collect();
+    let host = hostkeyalias.unwrap_or(host_name);
+    let dest = match user {
         Some(u) if !u.is_empty() => format!("{u}@{host}"),
         _ => host.clone(),
     };
@@ -1086,7 +1129,64 @@ fn resolve_ssh_askpass_expectation(
         host,
         dest,
         allow_bare_prompt: !has_proxy,
+        key_paths,
     }
+}
+
+/// The file an `IdentityFile` stands for. `ssh -G` prints it as it is in the config, and OpenSSH
+/// asks about the expanded one. `None` when it has something in it that r3 doesn't expand.
+fn expand_identity_path(
+    raw: &str,
+    host_name: &str,
+    original_host: &str,
+    port: &str,
+    remote_user: &str,
+) -> Option<String> {
+    if raw.contains("${") {
+        return None;
+    }
+    let home = || std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    let mut path = String::new();
+    let mut rest = raw;
+    if let Some(below_home) = raw.strip_prefix("~/") {
+        path = format!("{}/", home()?.trim_end_matches('/'));
+        rest = below_home;
+    } else if raw.starts_with('~') {
+        return None;
+    }
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            path.push(c);
+            continue;
+        }
+        match chars.next()? {
+            '%' => path.push('%'),
+            'd' => path.push_str(&home()?),
+            'h' => path.push_str(host_name),
+            'n' => path.push_str(original_host),
+            'p' => path.push_str(port),
+            'r' => path.push_str(remote_user),
+            'u' => path.push_str(&std::env::var("USER").ok()?),
+            _ => return None,
+        }
+    }
+    (!path.is_empty() && !path.chars().any(char::is_control)).then_some(path)
+}
+
+/// OpenSSH cuts the path off in its question (`%.100s`).
+fn shown_key_path(path: &str) -> &str {
+    path.get(..100).unwrap_or(path)
+}
+
+/// Whether OpenSSH needs a passphrase to use this private key.
+fn is_locked_private_key(key: &str) -> bool {
+    // `openssh-key-v1`, and then `none` for its cipher, as far as whole Base64 groups go.
+    const UNLOCKED: &str = "b3BlbnNzaC1rZXktdjEAAAAABG5v";
+    if let Some((_, body)) = key.split_once(concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----")) {
+        return !body.trim_start().starts_with(UNLOCKED);
+    }
+    key.contains("PRIVATE KEY-----") && key.contains("ENCRYPTED")
 }
 
 fn change_forward(
@@ -1241,7 +1341,11 @@ impl SshTunnelManager {
                     "R3_SSH_ALLOW_BARE_PROMPT",
                     if expected.allow_bare_prompt { "1" } else { "0" },
                 )
+                .env("R3_SSH_EXPECTED_KEY_PATH", expected.key_paths.join("\n"))
                 .env("R3_SSH_AUTH_SECRET_FILE", &secret_file.path);
+            if !expected.allow_bare_prompt {
+                cmd.env("R3_SSH_CONTROL_SOCKET", &control_path);
+            }
             if std::env::var_os("DISPLAY").is_none() {
                 cmd.env("DISPLAY", "r3");
             }
@@ -1554,6 +1658,10 @@ Host gpu-1
                 .env("R3_SSH_EXPECTED_HOST", "gpu.local")
                 .env("R3_SSH_EXPECTED_DEST", dest)
                 .env("R3_SSH_ALLOW_BARE_PROMPT", if allow_bare { "1" } else { "0" })
+                .env(
+                    "R3_SSH_EXPECTED_KEY_PATH",
+                    "/home/alice/.ssh/id_ed25519\n/home/alice/.ssh/fingerprint_key",
+                )
                 .env("SSH_ASKPASS_PROMPT", hint)
                 .arg(prompt)
                 .output()
@@ -1603,6 +1711,106 @@ Host gpu-1
             assert_eq!(replay.status.code(), Some(1));
             assert!(replay.stdout.is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn askpass_unlocks_only_the_key_this_server_uses() {
+        let manager = SshTunnelManager::new();
+        let dir = &manager.runtime_dir;
+        let helper = ensure_askpass_helper(dir).unwrap();
+        let ask = |file: &TempAskpassSecret, prompt: &str, key_path: Option<&str>| {
+            let mut cmd = Command::new(&helper);
+            cmd.env("R3_SSH_AUTH_SECRET_FILE", &file.path)
+                .env("R3_SSH_EXPECTED_HOST", "gpu.local")
+                .env("R3_SSH_EXPECTED_DEST", "alice@gpu.local")
+                .env("R3_SSH_ALLOW_BARE_PROMPT", "0")
+                .env_remove("R3_SSH_EXPECTED_KEY_PATH")
+                .arg(prompt);
+            if let Some(path) = key_path {
+                cmd.env("R3_SSH_EXPECTED_KEY_PATH", path);
+            }
+            cmd.output().unwrap()
+        };
+        let key = "/Users/alice/.ssh/Work Keys/id_ed25519";
+        let both = format!("/Users/alice/.ssh/id_rsa\n{key}");
+        let secret = "the passphrase";
+
+        for (prompt, expected) in [
+            // What a jump host's keyboard-interactive question can say, in any OpenSSH version.
+            ("Enter passphrase for key 'anything': ", Some(key)),
+            ("Enter passphrase for key '/Users/alice/.ssh/id_ed25519': ", Some(key)),
+            ("Enter passphrase for key '/users/alice/.ssh/work keys/id_ed25519': ", Some(key)),
+            ("Enter passphrase for key '/Users/alice/.ssh/Work Keys/id_ed25519.old': ", Some(key)),
+            ("Enter passphrase for key '/Users/alice/.ssh/*': ", Some(key)),
+            ("Enter passphrase for key '*': ", Some(key)),
+            ("Enter passphrase for key '': ", Some(key)),
+            ("Enter passphrase for key 'x' or '/Users/alice/.ssh/Work Keys/id_ed25519': ", Some(key)),
+            (
+                "(alice@jump.example) Enter passphrase for key '/Users/alice/.ssh/Work Keys/id_ed25519': ",
+                Some(key),
+            ),
+            // With nothing to compare to, even the right one is refused.
+            ("Enter passphrase for key '/Users/alice/.ssh/Work Keys/id_ed25519': ", None),
+            ("Enter passphrase for key '/Users/alice/.ssh/Work Keys/id_ed25519': ", Some("")),
+            ("Enter passphrase for key '': ", Some("")),
+        ] {
+            let file = TempAskpassSecret::create(dir, secret).unwrap();
+            let output = ask(&file, prompt, expected);
+            assert_eq!(output.status.code(), Some(1), "{prompt} ({expected:?})");
+            assert!(output.stdout.is_empty(), "{prompt}");
+            assert!(file.path.exists(), "the real question can still be answered: {prompt}");
+        }
+        for expected in [key, both.as_str()] {
+            let file = TempAskpassSecret::create(dir, secret).unwrap();
+            let output = ask(&file, &format!("Enter passphrase for key '{key}': "), Some(expected));
+            assert!(output.status.success());
+            assert_eq!(output.stdout, format!("{secret}\n").as_bytes());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_locked_identity_files_can_be_asked_about() {
+        // Short enough for OpenSSH to show the whole path.
+        let dir = PathBuf::from(format!("/tmp/r3-keys-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let openssh = |body: &str| {
+            let kind = "OPENSSH PRIVATE KEY";
+            format!("-----BEGIN {kind}-----\n{body}\n-----END {kind}-----\n")
+        };
+        // `openssh-key-v1`, then the cipher's name: `aes256-ctr`, and `none`.
+        fs::write(dir.join("locked"), openssh("b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHI=")).unwrap();
+        fs::write(dir.join("open"), openssh("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=")).unwrap();
+        fs::write(
+            dir.join("gpu-deploy"),
+            concat!("-----BEGIN ", "ENCRYPTED PRIVATE KEY-----\n"),
+        )
+        .unwrap();
+        let cfg = dir.join("config");
+        let d = dir.display();
+        fs::write(
+            &cfg,
+            format!(
+                "Host gpu\n    HostName 10.0.0.9\n    User deploy\n    IdentityFile {d}/locked\n    \
+                 IdentityFile {d}/open\n    IdentityFile {d}/missing\n    IdentityFile {d}/%n-%r\n"
+            ),
+        )
+        .unwrap();
+
+        let target = SshTunnelTarget::parse("gpu", "", "3773").unwrap();
+        let expected = resolve_ssh_askpass_expectation(&target, Some(&cfg));
+        assert_eq!(expected.key_paths, [format!("{d}/locked"), format!("{d}/gpu-deploy")]);
+
+        let missing = resolve_ssh_askpass_expectation(&target, Some(&dir.join("no-config")));
+        assert!(missing.key_paths.is_empty(), "nothing is expected when OpenSSH can't say");
+
+        let long = format!("/{}", "k".repeat(150));
+        assert_eq!(shown_key_path(&long).len(), 100);
+        assert_eq!(expand_identity_path("~other/key", "h", "h", "22", "u"), None);
+        assert_eq!(expand_identity_path("/k/%h-%p%%", "h", "n", "22", "u").as_deref(), Some("/k/h-22%"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1697,6 +1905,33 @@ Host behind-jump
             !secret_path.exists(),
             "TempAskpassSecret must delete the secret file on drop"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn askpass_rejects_proxy_caller_without_control_socket() {
+        let dir = std::env::temp_dir().join(format!("r3-ssh-proxy-caller-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let helper = ensure_askpass_helper(&dir).expect("write askpass helper");
+        let secret = TempAskpassSecret::create(&dir, "dest-only-password").unwrap();
+
+        // Simulate a ProxyJump child whose command line lacks r3's control socket, even though
+        // the prompt matches `alice@target.example's password:`.
+        let out = Command::new(&helper)
+            .arg("alice@target.example's password:")
+            .env("R3_SSH_EXPECTED_HOST", "target.example")
+            .env("R3_SSH_EXPECTED_DEST", "alice@target.example")
+            .env("R3_SSH_ALLOW_BARE_PROMPT", "0")
+            .env("R3_SSH_CONTROL_SOCKET", "/tmp/r3-unique-control-socket.sock")
+            .env("R3_SSH_AUTH_SECRET_FILE", &secret.path)
+            .output()
+            .expect("run askpass helper");
+        assert!(!out.status.success(), "caller without control socket must be rejected");
+        assert!(out.stdout.is_empty(), "must not emit secret to jump caller");
+        assert!(secret.path.exists(), "secret file must remain intact for real destination");
+
+        drop(secret);
         let _ = fs::remove_dir_all(&dir);
     }
 }

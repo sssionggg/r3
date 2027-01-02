@@ -2115,16 +2115,16 @@ fn unified_prs_and_issues_merge_dedup_filter_by_server_and_route_rpcs() {
 
     // Feed PRs and Issues to LOCAL (focused) and STUDIO (pooled live), including a shared PR #200
     // for the same repository (`acme/r3`) checked out on both servers.
-    let local_pr = make_pr("p-r3", "r3", "acme/r3", 100, "Local unique PR", "siong");
-    let shared_pr_local = make_pr("p-r3", "r3", "acme/r3", 200, "Shared PR", "siong");
-    let shared_pr_studio = make_pr("p-studio-r3", "r3", "acme/r3", 200, "Shared PR", "siong");
+    let local_pr = make_pr("p-r3", "r3", "acme/r3", 100, "Local unique PR", "demo");
+    let shared_pr_local = make_pr("p-r3", "r3", "acme/r3", 200, "Shared PR", "demo");
+    let shared_pr_studio = make_pr("p-studio-r3", "r3", "acme/r3", 200, "Shared PR", "demo");
     let studio_pr = make_pr(
         "p-studio",
         "studio-bench",
         "acme/studio",
         300,
         "Studio unique PR",
-        "siong",
+        "demo",
     );
 
     let local_issue = make_issue("p-r3", "r3", "acme/r3", "11", "Local unique issue");
@@ -2136,7 +2136,7 @@ fn unified_prs_and_issues_merge_dedup_filter_by_server_and_route_rpcs() {
                 entries: vec![local_pr.clone(), shared_pr_local.clone()],
                 viewers: std::collections::HashMap::from([(
                     "github.com".to_owned(),
-                    "siong".to_owned(),
+                    "demo".to_owned(),
                 )]),
                 ..Default::default()
             },
@@ -2159,7 +2159,7 @@ fn unified_prs_and_issues_merge_dedup_filter_by_server_and_route_rpcs() {
                 entries: vec![shared_pr_studio.clone(), studio_pr.clone()],
                 viewers: std::collections::HashMap::from([(
                     "github.com".to_owned(),
-                    "siong".to_owned(),
+                    "demo".to_owned(),
                 )]),
                 ..Default::default()
             },
@@ -2821,4 +2821,160 @@ fn multi_environment_nav_history_tracks_cross_server_hops_dropdown_switches_and_
         assert_eq!(s.environment.environment_id, LOCAL_ID);
         assert_eq!(s.selected_thread.as_deref(), Some("local-1"));
     });
+}
+
+fn ssh_saved(user: &str, host: &str, env_id: &str, token: &str) -> SavedSshTarget {
+    SavedSshTarget {
+        host: host.to_owned(),
+        user: Some(user.to_owned()),
+        ssh_port: Some(22),
+        remote_port: 3773,
+        label: Some("Studio over SSH".to_owned()),
+        environment_id: Some(env_id.to_owned()),
+        bearer_token: token.to_owned(),
+    }
+}
+
+#[test]
+fn forgetting_an_ssh_server_removes_every_copy_of_its_route_and_token() {
+    use crate::app::env_catalog::make_ssh_route;
+    use crate::ssh::SshTunnelTarget;
+
+    const BOX: &str = "env-box";
+    let dir = TempDraftDir::new();
+    let path = dir.0.join("state.json");
+    let creds = rune::credentials::Credentials::memory();
+
+    let (mut rt, _sent) = two_live_environments();
+    rt.update(|s, _| {
+        s.draft_keeper.files = crate::saved_drafts::DraftFiles::open(dir.0.join("drafts"));
+        // One server is only reached over SSH, and another over the same host and T3 Connect.
+        s.persisted.saved_ssh_targets = vec![
+            ssh_saved("dev", "box", BOX, "SSH-TOKEN-SAVED"),
+            ssh_saved("dev", "other", "env-other", "SSH-TOKEN-OTHER"),
+        ];
+        s.persisted.environment_catalog.push(CatalogEnvironment {
+            environment_id: BOX.to_owned(),
+            label: "Box".to_owned(),
+            enabled: true,
+            routes: vec![make_ssh_route(ssh_saved("dev", "box", BOX, "SSH-TOKEN-CATALOG"))],
+            ..Default::default()
+        });
+        let studio = s.persisted.environment_catalog.iter_mut().find(|e| e.environment_id == STUDIO_ID);
+        studio.unwrap().routes.push(make_ssh_route(ssh_saved("dev", "box", STUDIO_ID, "SSH-TOKEN-STUDIO")));
+        s.persisted.hidden_servers.push(BOX.to_owned());
+    });
+    settle(&mut rt);
+    assert!(rt.state.other_servers.get(BOX).is_some(), "r3 follows it");
+    crate::storage::save_state_with_store(&path, &rt.state.persisted, &creds).unwrap();
+    let vault = crate::storage::vault_contents(&creds);
+    for token in ["SSH-TOKEN-SAVED", "SSH-TOKEN-CATALOG", "SSH-TOKEN-STUDIO", "SSH-TOKEN-OTHER"] {
+        assert!(vault.contains(token), "{token} is kept until then");
+    }
+
+    let target = SshTunnelTarget::parse("dev@box", "22", "3773").unwrap();
+    let box_key = format!("{BOX}@ssh:dev@box:22:3773");
+    rt.update(|s, _| {
+        let mut drafts = crate::saved_drafts::ServerDrafts::default();
+        drafts.composers.insert(
+            "t".to_owned(),
+            crate::saved_drafts::SavedDraft { markdown: "words".to_owned(), ..Default::default() },
+        );
+        s.draft_keeper.files.save(&box_key, drafts);
+        s.remove_saved_ssh_target(&target);
+    });
+    settle(&mut rt);
+
+    let s = &rt.state;
+    let is_left = |r: &CatalogRoute| r.ssh_target.as_ref().is_some_and(|t| t.is_target(&target));
+    assert!(!s.persisted.environment_catalog.iter().flat_map(|e| &e.routes).any(is_left));
+    assert!(!s.persisted.environment_catalog.iter().any(|e| e.environment_id == BOX));
+    assert!(s.other_servers.get(BOX).is_none());
+    assert!(!s.server_choices().iter().any(|choice| choice.id == BOX), "r3 doesn't connect to it again");
+    assert!(!s.persisted.hidden_servers.iter().any(|id| id == BOX));
+    assert!(s.draft_keeper.files.of(&box_key).is_empty());
+    let studio = s.persisted.environment_catalog.iter().find(|e| e.environment_id == STUDIO_ID);
+    assert_eq!(studio.expect("it has other routes").routes.len(), 2);
+    assert!(s.other_servers.get(STUDIO_ID).is_some());
+
+    crate::storage::save_state_with_store(&path, &s.persisted, &creds).unwrap();
+    let kept = crate::storage::vault_contents(&creds) + &std::fs::read_to_string(&path).unwrap();
+    for token in ["SSH-TOKEN-SAVED", "SSH-TOKEN-CATALOG", "SSH-TOKEN-STUDIO"] {
+        assert!(!kept.contains(token), "{token} is gone");
+    }
+    assert!(kept.contains("SSH-TOKEN-OTHER"), "another host's stays");
+}
+
+#[test]
+fn removing_a_server_removes_its_drafts_from_every_way_to_it() {
+    use crate::app::env_catalog::make_ssh_route;
+
+    let dir = TempDraftDir::new();
+    let (mut rt, _sent) = two_live_environments();
+    let gone = [
+        STUDIO_ID.to_owned(),
+        format!("{STUDIO_ID}@connect:acct-1"),
+        format!("{STUDIO_ID}@connect:acct-2"),
+        format!("{STUDIO_ID}@ssh:dev@studio.lan:22:3773"),
+        format!("{STUDIO_ID}@ssh:old@studio.lan:2222:4000"),
+        format!("{STUDIO_ID}@direct:https://studio.example"),
+    ];
+    let kept = [
+        LOCAL_ID.to_owned(),
+        format!("{STUDIO_ID}-2@ssh:dev@studio.lan:22:3773"),
+        // No saved way leads there. It is another server that says it has the same ID.
+        format!("{STUDIO_ID}@direct:https://elsewhere.example"),
+    ];
+    rt.update(|s, _| {
+        s.draft_keeper.files = crate::saved_drafts::DraftFiles::open(dir.0.clone());
+        for key in gone.iter().chain(&kept) {
+            let mut drafts = crate::saved_drafts::ServerDrafts::default();
+            drafts.composers.insert(
+                "t".to_owned(),
+                crate::saved_drafts::SavedDraft { markdown: key.clone(), ..Default::default() },
+            );
+            s.draft_keeper.files.save(key, drafts);
+        }
+        let studio = s.persisted.environment_catalog.iter_mut().find(|e| e.environment_id == STUDIO_ID);
+        studio.unwrap().routes.extend([
+            make_direct_route("https://studio.example", "tok".to_owned(), true, false),
+            make_ssh_route(ssh_saved("dev", "studio.lan", STUDIO_ID, "tok")),
+        ]);
+        s.remove_catalog_environment_now(STUDIO_ID);
+    });
+    for key in &gone {
+        assert!(rt.state.draft_keeper.files.of(key).is_empty(), "{key} is gone");
+    }
+    for key in &kept {
+        assert!(!rt.state.draft_keeper.files.of(key).is_empty(), "{key} stays");
+    }
+}
+
+#[test]
+fn a_server_added_over_ssh_keeps_its_drafts_apart_from_local_ones() {
+    let (mut rt, _sent) = two_live_environments();
+    let (bridge, _asked, answers) = crate::client::ServerBridge::recording_and_answering();
+    rt.state.pending_additive_bridge = Some(bridge);
+    let tunnel = crate::ssh::ActiveSshTunnelInfo {
+        destination: "dev@box".to_owned(),
+        ssh_port: Some(22),
+        local_port: 51000,
+        remote_port: 3773,
+        forwards: Vec::new(),
+    };
+    answers.send(ClientEvent::SshTunnelUpdated(Some(tunnel))).unwrap();
+    answers
+        .send(ClientEvent::Connected {
+            base_url: "http://127.0.0.1:51000".to_owned(),
+            bearer_token: "tok".to_owned(),
+            descriptor: Box::new(env_descriptor("env-box", "Box", "linux")),
+            ws_live: true,
+            paired_over_https: false,
+            via_t3_connect: false,
+        })
+        .unwrap();
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, "env-box");
+    assert_eq!(rt.state.draft_server_key().as_deref(), Some("env-box@ssh:dev@box:22:3773"));
+    assert_eq!(rt.state.persisted.saved_ssh_targets.len(), 1, "it is saved as what it is");
 }

@@ -722,8 +722,14 @@ impl UiSpec {
                     "{at}: \"{id}\" collides with panel \"{prev}\" on case-insensitive file systems"
                 ));
             }
-            check_range(&format!("{at}.width"), panel.width, 24.0, 1600.0, errors);
-            check_range(&format!("{at}.height"), panel.height, 12.0, 2000.0, errors);
+            let is_floating = matches!(
+                panel.place,
+                Place::Slot(Slot::FloatTopRight | Slot::FloatBottomRight | Slot::FloatBottomLeft)
+            );
+            let max_w = if is_floating { 480.0 } else { 1600.0 };
+            let max_h = if is_floating { 560.0 } else { 2000.0 };
+            check_range(&format!("{at}.width"), panel.width, 24.0, max_w, errors);
+            check_range(&format!("{at}.height"), panel.height, 12.0, max_h, errors);
             if let Some(icon) = &panel.icon {
                 check_icon(&format!("{at}.icon"), icon, errors);
             }

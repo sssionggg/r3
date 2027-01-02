@@ -1303,7 +1303,7 @@ fn usage_page_renders_gpu_chart_share_bars_toggles_and_limits() {
     assert!(rt.find("usage-time-row-0").is_some());
 
     // Filter out Codex provider.
-    rt.click("usage-filter-codex");
+    rt.click("usage-filter/codex");
     rt.frame(3.0 / 60.0);
     assert!(rt.state.usage_hidden_providers.contains("codex"));
 
@@ -7559,7 +7559,7 @@ fn checkpoint_without_file_changes_is_a_quiet_rollback() {
     assert!(shows_text(&rt, "Checkpoint · Turn 2 (1 file)"));
     let (_, _, _, h) = rect_of(&rt, "item/chk-empty").expect("rollback line");
     assert!(h <= 16.5, "no taller than a gap: {h}");
-    assert!(rt.find("chk-rb-chk-empty").is_some(), "rollback is still there");
+    assert!(rt.find("chk-rb/chk-empty").is_some(), "rollback is still there");
 }
 
 #[test]

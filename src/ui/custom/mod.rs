@@ -833,6 +833,7 @@ pub fn finish(s: &AppState, mut shell: El, layers: &mut [El], k: &Kit) -> El {
         }
         look.move_across(&mut shell);
     }
+    place::clamp_floating(layers);
     note_screen(s, &shell, layers);
     shell
 }

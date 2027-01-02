@@ -714,6 +714,10 @@ impl AppState {
                 self.finish_refresh_spin(super::RefreshTarget::CloudEnvironments);
                 self.finish_refresh_spin(super::RefreshTarget::LocalServers);
                 self.finish_refresh_spin(super::RefreshTarget::SshHosts);
+                if self.is_starting_local_server() {
+                    self.connection = ConnectionState::Disconnected;
+                    self.active_modal = ActiveModal::Connect;
+                }
                 if cloud_was_busy || self.active_modal == ActiveModal::Connect {
                     self.report_connect_problem(err);
                 } else {
@@ -759,6 +763,8 @@ impl AppState {
                     self.pending_additive_status = None;
                     self.connect_request = self.pending_additive_request.take();
                     self.connect_additive_mode = false;
+                    // It opened before this, and says whose drafts and threads these are.
+                    self.active_ssh_tunnel = self.pending_additive_ssh_tunnel.take();
                     self.apply_event(ev);
                     for rest in iter {
                         self.apply_event(rest);
@@ -771,6 +777,8 @@ impl AppState {
                     }
                     self.pending_additive_status = None;
                     self.pending_additive_request = None;
+                    self.pending_additive_ssh_tunnel = None;
+                    self.clear_filled_in_credential();
                     self.report_connect_problem(err);
                     return true;
                 }
@@ -784,6 +792,8 @@ impl AppState {
                         b.retire();
                     }
                     self.pending_additive_status = None;
+                    self.pending_additive_ssh_tunnel = None;
+                    self.clear_filled_in_credential();
                     let req = self.pending_additive_request.take();
                     self.pending_identity_mismatch = Some(super::IdentityMismatchPrompt {
                         base_url,
@@ -850,8 +860,8 @@ impl AppState {
                         token,
                     );
                 }
-                ClientEvent::SshTunnelUpdated(_)
-                | ClientEvent::ConnectCancelled
+                ClientEvent::SshTunnelUpdated(info) => self.pending_additive_ssh_tunnel = info,
+                ClientEvent::ConnectCancelled
                 | ClientEvent::Disconnected => {}
                 ClientEvent::Notice(msg) => self.set_notice_banner(msg),
                 _ => {}
@@ -1209,7 +1219,6 @@ impl AppState {
         self.connected_via_t3_connect = live.connected_via_t3_connect;
         self.environment = live.environment;
         self.last_connected_env_id = Some(self.environment.environment_id.clone());
-        self.last_connected_server_key = self.draft_server_key();
         self.active_route_id = live.active_route_id;
         self.refused_route_ids = live.refused_route_ids;
         self.direct_endpoints = live.direct_endpoints;
@@ -1384,6 +1393,7 @@ impl AppState {
         self.terminals = live.terminals;
         self.browser = live.browser;
         self.active_ssh_tunnel = live.active_ssh_tunnel;
+        self.last_connected_server_key = self.draft_server_key();
         self.thread_search_matches = live.thread_search_matches;
         self.thread_search_extra_threads = live.thread_search_extra_threads;
         self.thread_search_pending = live.thread_search_pending;
@@ -2084,27 +2094,7 @@ impl AppState {
         if !self.discovered_local_servers.is_empty() {
             if self.connection.is_live() {
                 let srv = self.discovered_local_servers[0].clone();
-                let saved_token = self
-                    .persisted
-                    .environment_catalog
-                    .iter()
-                    .find(|c| c.environment_id == srv.environment_id)
-                    .and_then(|c| {
-                        c.routes.iter().find_map(|r| match &r.auth {
-                            RouteAuth::Bearer { token, .. } if !token.is_empty() => {
-                                Some(token.clone())
-                            }
-                            _ => None,
-                        })
-                    })
-                    .or_else(|| {
-                        self.persisted
-                            .saved_environments
-                            .iter()
-                            .find(|e| e.id == srv.environment_id && !e.bearer_token.is_empty())
-                            .map(|e| e.bearer_token.clone())
-                    });
-                if let Some(token) = saved_token {
+                if let Some(token) = self.reusable_loopback_token(&srv.environment_id) {
                     let managed = self.local_server_url.as_deref() == Some(srv.origin.as_str());
                     let route = make_direct_route(&srv.origin, token, false, managed);
                     upsert_catalog_environment(
@@ -2117,7 +2107,7 @@ impl AppState {
                     );
                     self.save_persisted();
                 } else {
-                    // No saved token yet: provision a fresh local token additively via AttachDiscoveredLocalServer.
+                    // No token it may have: provision a fresh local token additively via AttachDiscoveredLocalServer.
                     self.add_discovered_local_server(0);
                 }
             } else {
@@ -2381,13 +2371,7 @@ impl AppState {
     }
 
     pub(super) fn remove_catalog_environment_now(&mut self, env_id: &str) {
-        let removed_urls: Vec<String> = self
-            .persisted
-            .saved_environments
-            .iter()
-            .filter(|e| e.id == env_id)
-            .map(|e| e.base_url.trim_end_matches('/').to_owned())
-            .collect();
+        let scopes = self.scopes_of_server(env_id);
         self.persisted
             .environment_catalog
             .retain(|e| e.environment_id != env_id);
@@ -2395,16 +2379,6 @@ impl AppState {
         self.persisted
             .saved_ssh_targets
             .retain(|s| s.environment_id.as_deref() != Some(env_id));
-        self.persisted.opened_connect_servers.remove(env_id);
-        self.persisted.cached_connect_sessions.remove(env_id);
-        self.persisted
-            .excluded_sidebar_environments
-            .retain(|id| id != env_id);
-        self.persisted.hidden_servers.retain(|id| id != env_id);
-        self.persisted
-            .queued_thread_changes
-            .retain(|q| q.environment_id != env_id);
-
         if self.environment.environment_id == env_id {
             let fallback = self
                 .other_servers
@@ -2418,18 +2392,7 @@ impl AppState {
                 self.disconnect_focused_only();
             }
         }
-        self.other_servers.list_mut().retain(|o| o.id != env_id);
-        self.master_feed.forget_env(env_id);
-        self.draft_keeper.files.forget_matching(|key| {
-            key == env_id
-                || key.starts_with(&format!("{env_id}@connect:"))
-                || removed_urls
-                    .iter()
-                    .any(|url| key == format!("{env_id}@direct:{url}"))
-        });
-        if self.bridge.is_some() {
-            crate::storage::clear_warm_cache_for_env(env_id);
-        }
+        self.forget_server_data(env_id, &scopes);
         self.save_persisted();
     }
 

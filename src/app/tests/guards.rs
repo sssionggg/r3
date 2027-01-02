@@ -74,25 +74,25 @@ fn rolling_back_asks_first_and_does_what_was_picked() {
     let mut rt = runtime(state);
     forget(&sent);
 
-    click(&mut rt, "chk-rb-chk");
+    click(&mut rt, "chk-rb/chk");
     assert!(rt.state.pending_rollback.is_some());
     assert!(shows_text(&rt, "Roll back to turn 3?"));
     assert!(rollbacks(&sent).is_empty(), "nothing is undone by asking");
 
     press(&mut rt, Key::Enter);
     assert!(rt.state.pending_rollback.is_none(), "Return answers no");
-    click(&mut rt, "chk-rb-chk");
+    click(&mut rt, "chk-rb/chk");
     press(&mut rt, Key::Escape);
     assert!(rt.state.pending_rollback.is_none());
-    click(&mut rt, "chk-rb-chk");
+    click(&mut rt, "chk-rb/chk");
     click(&mut rt, "confirm-rollback-cancel");
     assert!(rt.state.pending_rollback.is_none());
     assert!(rollbacks(&sent).is_empty());
 
-    click(&mut rt, "chk-rb-chk");
+    click(&mut rt, "chk-rb/chk");
     click(&mut rt, "confirm-rollback-keep-files");
     assert_eq!(rollbacks(&sent), [(MAIN.to_owned(), "cp-chk".to_owned(), false)]);
-    click(&mut rt, "chk-rb-chk");
+    click(&mut rt, "chk-rb/chk");
     click(&mut rt, "confirm-rollback-restore-files");
     assert_eq!(rollbacks(&sent), [(MAIN.to_owned(), "cp-chk".to_owned(), true)]);
 }

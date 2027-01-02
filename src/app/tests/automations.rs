@@ -79,11 +79,11 @@ fn is_disabled(rt: &Runtime<AppState>, key: &str) -> bool {
 #[test]
 fn a_task_is_changed_where_it_is_listed() {
     let (mut rt, sent) = page(|_| {});
-    let at = rect_of(&rt, "sched-sched-2").unwrap().1;
+    let at = rect_of(&rt, "sched/sched-2").unwrap().1;
     click(&mut rt, &edit(TASK));
-    assert!(rt.find("sched-sched-2").is_none(), "the form is in its place");
+    assert!(rt.find("sched/sched-2").is_none(), "the form is in its place");
     assert!((rect_of(&rt, "sched-new-form").unwrap().1 - at).abs() < 1.0);
-    assert!(rt.find("sched-sched-1").is_some());
+    assert!(rt.find("sched/sched-1").is_some());
 
     // It says what the task is now.
     let form = &rt.state.new_task;
@@ -111,7 +111,7 @@ fn a_task_is_changed_where_it_is_listed() {
 
     finish(&mut rt, Ok(()));
     assert!(!rt.state.new_task_form_open);
-    assert!(rt.find("sched-sched-2").is_some());
+    assert!(rt.find("sched/sched-2").is_some());
     click(&mut rt, "sched-new-btn");
     assert_eq!(rt.state.new_task.title.text, "", "a new task starts empty");
     assert!(rt.state.new_task.editing.is_none());
@@ -534,7 +534,7 @@ fn editing_a_bound_task_shows_its_bound_threads_effective_access() {
 fn automation_prompt_folds_into_task_titled_bubble_and_opens_automation() {
     let (mut state, sent) = live();
     let tid = state.selected_thread.clone().expect("selected thread");
-    let prompt = "Run the 12-hour Metis check:\n\n1. Execute monitor.py\n2. Close duplicates.";
+    let prompt = "Run the 12-hour health check:\n\n1. Execute monitor.py\n2. Close duplicates.";
     state.timelines.insert(
         tid.clone(),
         vec![
@@ -602,7 +602,7 @@ fn automation_prompt_subscribes_for_task_title_and_reveals_for_find() {
 
     // Loading a thread timeline with an automation prompt subscribes to scheduled tasks on demand
     // and falls back to the first line until the task title arrives.
-    let prompt = "Run the 12-hour Metis check:\n\nInspect needle-grafana-alert in logs.";
+    let prompt = "Run the 12-hour health check:\n\nInspect needle-grafana-alert in logs.";
     apply(
         &mut rt,
         ClientEvent::ThreadTimelineLoaded {
@@ -615,7 +615,7 @@ fn automation_prompt_subscribes_for_task_title_and_reveals_for_find() {
                     attachments: Vec::new(),
                     timestamp: "2026-12-27T03:03:00Z".to_owned(),
                     automation: Some(Box::new(crate::protocol::AutomationPrompt {
-                        scheduled_task_id: Some("task-metis".to_owned()),
+                        scheduled_task_id: Some("task-health".to_owned()),
                     })),
                 },
                 assistant_msg("a-auto-live", "Healthy."),
@@ -631,13 +631,13 @@ fn automation_prompt_subscribes_for_task_title_and_reveals_for_find() {
             .any(|c| matches!(c, ClientCommand::SubscribeScheduledTasks)),
         "opening a thread with an automation prompt must subscribe to scheduled tasks for its title"
     );
-    assert!(reads(&rt, "Run the 12-hour Metis check:"));
+    assert!(reads(&rt, "Run the 12-hour health check:"));
     assert!(!reads(&rt, "needle-grafana-alert"));
 
     // Once scheduled tasks arrive, the folded bubble updates live to the task's title.
     let mut loaded_task = AppState::new_with_fixtures().scheduled_tasks[0].clone();
-    loaded_task.id = "task-metis".to_owned();
-    loaded_task.title = "Metis 12h Monitor".to_owned();
+    loaded_task.id = "task-health".to_owned();
+    loaded_task.title = "12h Health Monitor".to_owned();
     apply(
         &mut rt,
         ClientEvent::ScheduledTasksLoaded(ScheduledTaskListResult {
@@ -645,7 +645,7 @@ fn automation_prompt_subscribes_for_task_title_and_reveals_for_find() {
             time_zone: None,
         }),
     );
-    assert!(reads(&rt, "Metis 12h Monitor"));
+    assert!(reads(&rt, "12h Health Monitor"));
     assert!(!reads(&rt, "needle-grafana-alert"));
 
     // Find in thread auto-reveals a folded automation prompt when the active match is inside it.

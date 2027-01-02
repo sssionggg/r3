@@ -193,13 +193,13 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
     state.window_focused = true;
     state.projects = vec![ProjectShell {
         id: "p1".to_owned(),
-        title: "jupiter".to_owned(),
+        title: "backend".to_owned(),
         ..Default::default()
     }]
     .into();
 
     let make_link = |num: u64, pr_state: &str, title: &str| {
-        let mut link = test_pr_link("acme/jupiter", num);
+        let mut link = test_pr_link("acme/backend", num);
         link.snapshot = Some(Box::new(ThreadPullRequestSnapshot {
             state: Some(pr_state.to_owned()),
             title: Some(title.to_owned()),
@@ -214,7 +214,7 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
     let mut thr = test_thread("t1", "p1", "Perf improvements");
     thr.pull_requests = vec![
         make_link(553, "open", "perf(http): trim hot middleware"),
-        make_link(550, "open", "perf(rtse): coalesce concurrent"),
+        make_link(550, "open", "perf(cache): coalesce concurrent"),
         make_link(101, "merged", "already merged PR"),
     ];
     state.threads = vec![thr].into();
@@ -286,10 +286,10 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
     let merged_553 = PullRequestEntry {
         project_id: "p1".to_owned(),
         host: "github.com".to_owned(),
-        repository: "acme/jupiter".to_owned(),
+        repository: "acme/backend".to_owned(),
         number: 553,
         title: "perf(http): trim hot middleware".to_owned(),
-        url: "https://github.com/acme/jupiter/pull/553".to_owned(),
+        url: "https://github.com/acme/backend/pull/553".to_owned(),
         state: "merged".to_owned(),
         checks_state: Some("passing".to_owned()),
         ..Default::default()
@@ -325,20 +325,20 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
     let closed_550 = PullRequestEntry {
         project_id: "p1".to_owned(),
         host: "github.com".to_owned(),
-        repository: "acme/jupiter".to_owned(),
+        repository: "acme/backend".to_owned(),
         number: 550,
-        title: "perf(rtse): coalesce concurrent".to_owned(),
-        url: "https://github.com/acme/jupiter/pull/550".to_owned(),
+        title: "perf(cache): coalesce concurrent".to_owned(),
+        url: "https://github.com/acme/backend/pull/550".to_owned(),
         state: "closed".to_owned(),
         ..Default::default()
     };
     let stale_open_553 = PullRequestEntry {
         project_id: "p1".to_owned(),
         host: "github.com".to_owned(),
-        repository: "acme/jupiter".to_owned(),
+        repository: "acme/backend".to_owned(),
         number: 553,
         title: "perf(http): trim hot middleware".to_owned(),
-        url: "https://github.com/acme/jupiter/pull/553".to_owned(),
+        url: "https://github.com/acme/backend/pull/553".to_owned(),
         state: "open".to_owned(),
         ..Default::default()
     };
@@ -840,16 +840,16 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
     state.window_focused = true;
     state.projects = vec![ProjectShell {
         id: "p1".to_owned(),
-        title: "rtse-api".to_owned(),
+        title: "orders-api".to_owned(),
         ..Default::default()
     }]
     .into();
 
     let make_link = |num: u64, pr_state: &str| {
-        let mut link = test_pr_link("acme/rtse-api", num);
+        let mut link = test_pr_link("acme/orders-api", num);
         link.snapshot = Some(Box::new(ThreadPullRequestSnapshot {
             state: Some(pr_state.to_owned()),
-            title: Some(format!("refactor(rtse-api): change #{num}")),
+            title: Some(format!("refactor(orders-api): change #{num}")),
             head_branch: Some(format!("feat/{num}")),
             base_branch: Some("main".to_owned()),
             is_draft: Some(false),
@@ -861,7 +861,7 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
     // 1. Reproduce the exact workspace-card regression: all 7 linked PRs are merged on the
     // thread snapshot, while `cached_pr_views` holds stale "open" details for #229/#228 and
     // `pull_requests` holds a stale "open" list entry for #227.
-    let mut thr = test_thread("t1", "p1", "RTSE refactor");
+    let mut thr = test_thread("t1", "p1", "Orders refactor");
     thr.pull_requests = vec![
         make_link(235, "merged"),
         make_link(234, "merged"),
@@ -877,17 +877,17 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
         let mut view = OpenPullRequestView::new(
             "p1".to_owned(),
             Some("github.com".to_owned()),
-            "acme/rtse-api".to_owned(),
+            "acme/orders-api".to_owned(),
             num,
-            format!("https://github.com/acme/rtse-api/pull/{num}"),
+            format!("https://github.com/acme/orders-api/pull/{num}"),
         );
         view.fallback_state = Some("open".to_owned());
-        view.fallback_title = Some(format!("refactor(rtse-api): change #{num}"));
+        view.fallback_title = Some(format!("refactor(orders-api): change #{num}"));
         view.detail = Some(PullRequestDetail {
             project_id: "p1".to_owned(),
-            repository: "acme/rtse-api".to_owned(),
+            repository: "acme/orders-api".to_owned(),
             number: num,
-            title: format!("refactor(rtse-api): change #{num}"),
+            title: format!("refactor(orders-api): change #{num}"),
             state: "open".to_owned(),
             updated_at: "2026-12-30T10:00:00Z".to_owned(),
             ..Default::default()
@@ -897,10 +897,10 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
     state.pull_requests = vec![PullRequestEntry {
         project_id: "p1".to_owned(),
         host: "github.com".to_owned(),
-        repository: "acme/rtse-api".to_owned(),
+        repository: "acme/orders-api".to_owned(),
         number: 227,
-        title: "refactor(rtse-api): change #227".to_owned(),
-        url: "https://github.com/acme/rtse-api/pull/227".to_owned(),
+        title: "refactor(orders-api): change #227".to_owned(),
+        url: "https://github.com/acme/orders-api/pull/227".to_owned(),
         state: "open".to_owned(),
         updated_at: "2026-12-30T10:00:00Z".to_owned(),
         ..Default::default()
@@ -945,7 +945,7 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
     assert_eq!(
         rt.state
             .cached_pr_views
-            .get("acme/rtse-api#229")
+            .get("acme/orders-api#229")
             .and_then(|v| v.detail.as_ref())
             .map(|d| d.state.as_str()),
         Some("merged"),
@@ -984,15 +984,15 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
         let mut view = OpenPullRequestView::new(
             "p1".to_owned(),
             Some("github.com".to_owned()),
-            "Acme/RTSE-API".to_owned(),
+            "Acme/ORDERS-API".to_owned(),
             240,
-            "https://github.com/Acme/RTSE-API/pull/240".to_owned(),
+            "https://github.com/Acme/ORDERS-API/pull/240".to_owned(),
         );
         view.fallback_state = Some("open".to_owned());
         view.fallback_title = Some("feat: PR 240".to_owned());
         view.detail = Some(PullRequestDetail {
             project_id: "p1".to_owned(),
-            repository: "Acme/RTSE-API".to_owned(),
+            repository: "Acme/ORDERS-API".to_owned(),
             number: 240,
             title: "feat: PR 240".to_owned(),
             state: "open".to_owned(),
@@ -1027,10 +1027,10 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
                 entries: vec![PullRequestEntry {
                     project_id: "p1".to_owned(),
                     host: "github.com".to_owned(),
-                    repository: "acme/rtse-api".to_owned(),
+                    repository: "acme/orders-api".to_owned(),
                     number: 240,
                     title: "feat: PR 240".to_owned(),
-                    url: "https://github.com/acme/rtse-api/pull/240".to_owned(),
+                    url: "https://github.com/acme/orders-api/pull/240".to_owned(),
                     state: "merged".to_owned(),
                     updated_at: "2026-12-30T11:00:00Z".to_owned(),
                     ..Default::default()
@@ -1077,15 +1077,15 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
         let mut lower = OpenPullRequestView::new(
             "p1".to_owned(),
             Some("github.com".to_owned()),
-            "acme/rtse-api".to_owned(),
+            "acme/orders-api".to_owned(),
             250,
-            "https://github.com/acme/rtse-api/pull/250".to_owned(),
+            "https://github.com/acme/orders-api/pull/250".to_owned(),
         );
         lower.fallback_state = Some("open".to_owned());
         lower.fallback_title = Some("stack lower".to_owned());
         lower.detail = Some(PullRequestDetail {
             project_id: "p1".to_owned(),
-            repository: "acme/rtse-api".to_owned(),
+            repository: "acme/orders-api".to_owned(),
             number: 250,
             state: "open".to_owned(),
             ..Default::default()
@@ -1095,15 +1095,15 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
         let mut upper = OpenPullRequestView::new(
             "p1".to_owned(),
             Some("github.com".to_owned()),
-            "acme/rtse-api".to_owned(),
+            "acme/orders-api".to_owned(),
             251,
-            "https://github.com/acme/rtse-api/pull/251".to_owned(),
+            "https://github.com/acme/orders-api/pull/251".to_owned(),
         );
         upper.fallback_state = Some("open".to_owned());
         upper.fallback_title = Some("stack upper".to_owned());
         upper.detail = Some(PullRequestDetail {
             project_id: "p1".to_owned(),
-            repository: "acme/rtse-api".to_owned(),
+            repository: "acme/orders-api".to_owned(),
             number: 251,
             state: "open".to_owned(),
             ..Default::default()
@@ -1138,7 +1138,7 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
     apply(
         &mut rt,
         ClientEvent::PullRequestActionDone {
-            key: "acme/rtse-api#251".to_owned(),
+            key: "acme/orders-api#251".to_owned(),
             message: "Merged PR #251".to_owned(),
             summary: None,
             merge: None,
@@ -1164,7 +1164,7 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
     assert_eq!(
         rt.state
             .cached_pr_views
-            .get("acme/rtse-api#250")
+            .get("acme/orders-api#250")
             .and_then(|v| v.detail.as_ref())
             .map(|d| d.state.as_str()),
         Some("merged"),

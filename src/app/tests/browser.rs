@@ -587,6 +587,25 @@ fn files_go_both_ways() {
 }
 
 #[test]
+fn a_download_that_macos_will_not_check_says_so() {
+    let (mut state, _sent) = live();
+    let saved = |quarantined| ClientEvent::BrowserDownloadSaved {
+        to: PathBuf::from("/Volumes/USB/tool.dmg"),
+        result: Ok(()),
+        quarantined,
+    };
+    state.apply_event(saved(true));
+    assert_eq!(state.notice_banner.as_deref(), Some("Saved /Volumes/USB/tool.dmg"));
+    assert!(state.error_banner.is_none());
+
+    state.clear_notice_banner();
+    state.apply_event(saved(false));
+    assert!(state.notice_banner.is_none());
+    let warning = state.error_banner.as_deref().expect("a warning that stays until it is read");
+    assert!(warning.contains("/Volumes/USB/tool.dmg") && warning.contains("without macOS quarantine"));
+}
+
+#[test]
 fn each_thing_that_goes_wrong_says_what_it_is() {
     let (mut rt, sent, watch) = on_page();
     let clipboard = rune::clipboard::memory();
