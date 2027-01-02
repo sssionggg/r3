@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Daily spend/token vs. yesterday comparison, per-window reset pace targets, and limit history
-//! tracking for the top-bar Usage pill, quick-peek popover, and `Usage -> Limits` burndown chart.
+//! Daily spend/token vs. yesterday comparison, per-window reset pace targets, and streak tracking
+//! for the bottom usage status bar, the fallback top-bar Usage pill when hidden, and the
+//! quick-peek popover.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +22,8 @@ const AUTO_USAGE_DEBOUNCE: Duration = Duration::from_secs(45);
 const PERIODIC_USAGE_REFRESH: Duration = Duration::from_secs(180);
 /// Periodic background refresh interval for provider quota limits while connected.
 const PERIODIC_LIMITS_REFRESH: Duration = Duration::from_secs(300);
+/// Maximum number of local dates retained in `usage_quota_cleared_days`.
+const MAX_STREAK_DAYS_STORED: usize = 120;
 /// Maximum observed burndown samples retained per provider limit window.
 const MAX_LIMIT_SAMPLES_PER_WINDOW: usize = 180;
 /// Minimum elapsed seconds before recording an unchanged quota reading.
@@ -103,7 +106,11 @@ pub struct QuotaWindowTarget {
 pub struct UsageBarSnapshot {
     pub daily: DailyCompare,
     pub windows: Vec<QuotaWindowTarget>,
+    pub daily_target_pct: Option<u32>,
     pub goal_cleared: bool,
+    pub streak_days: u32,
+    pub next_pill_text: String,
+    pub next_pill_short: String,
     pub top_hint: Option<String>,
     pub next_pill_tone: QuotaTone,
 }
@@ -379,7 +386,65 @@ pub fn compute_window_target(
     }
 }
 
+/// Counts consecutive cleared local days ending at `today_day` (or `yesterday_day` while today is
+/// still in progress).
+pub fn count_streak_days(cleared_days: &[String], today_day: &str, yesterday_day: &str) -> u32 {
+    let mut day_nums: Vec<i64> = cleared_days
+        .iter()
+        .filter_map(|d| parse_day_to_days(d))
+        .collect();
+    if day_nums.is_empty() {
+        return 0;
+    }
+    day_nums.sort_unstable();
+    day_nums.dedup();
+    let Some(today_n) = parse_day_to_days(today_day) else {
+        return 0;
+    };
+    let yest_n = parse_day_to_days(yesterday_day).unwrap_or(today_n - 1);
+
+    let mut cursor = if day_nums.binary_search(&today_n).is_ok() {
+        today_n
+    } else if day_nums.binary_search(&yest_n).is_ok() {
+        yest_n
+    } else {
+        return 0;
+    };
+
+    let mut streak = 0u32;
+    while day_nums.binary_search(&cursor).is_ok() {
+        streak += 1;
+        cursor -= 1;
+    }
+    streak
+}
+
+pub fn record_cleared_day(cleared_days: &mut Vec<String>, day: &str) -> bool {
+    if day.is_empty() || cleared_days.iter().any(|d| d == day) {
+        return false;
+    }
+    cleared_days.push(day.to_owned());
+    cleared_days.sort();
+    cleared_days.dedup();
+    if cleared_days.len() > MAX_STREAK_DAYS_STORED {
+        let excess = cleared_days.len() - MAX_STREAK_DAYS_STORED;
+        cleared_days.drain(0..excess);
+    }
+    true
+}
+
 impl AppState {
+    pub fn shows_usage_status_bar(&self) -> bool {
+        self.persisted.show_usage_status_bar && !self.needs_connection()
+    }
+
+    pub fn toggle_usage_status_bar(&mut self) {
+        self.persisted.show_usage_status_bar = !self.persisted.show_usage_status_bar;
+        self.usage_bar.popover_open = false;
+        self.usage_bar.dirty = true;
+        self.save_persisted();
+    }
+
     pub fn toggle_usage_bar_popover(&mut self) {
         self.clear_active_tooltip();
         self.usage_bar.popover_open = !self.usage_bar.popover_open;
@@ -453,6 +518,7 @@ impl AppState {
             self.usage_bar.loading = false;
             self.usage_bar.awaiting_fresh = false;
         }
+        self.sync_usage_quota_streak();
     }
 
     pub(super) fn mark_usage_bar_dirty(&mut self) {
@@ -534,50 +600,118 @@ impl AppState {
                 .then_with(|| a.window_id.cmp(&b.window_id))
         });
 
-        let goal_cleared = !windows.is_empty() && windows.iter().all(|w| w.is_cleared);
+        let (daily_target_pct, goal_cleared) = if windows.is_empty() {
+            (None, false)
+        } else {
+            let mean = windows.iter().map(|w| w.goal_frac).sum::<f64>() / windows.len() as f64;
+            let pct = ((mean * 100.0).round() as u32).min(100);
+            let cleared = pct >= 100 || windows.iter().all(|w| w.is_cleared);
+            (Some(if cleared { 100 } else { pct }), cleared)
+        };
 
-        let (top_hint, next_pill_tone) = if windows.is_empty() {
-            (None, QuotaTone::Neutral)
+        let mut streak_days =
+            count_streak_days(&self.persisted.usage_quota_cleared_days, &today_day, &yesterday_day);
+        // Reflect today's newly cleared goal immediately even before persistence flushes.
+        if goal_cleared
+            && !self
+                .persisted
+                .usage_quota_cleared_days
+                .iter()
+                .any(|d| d == &today_day)
+        {
+            streak_days += 1;
+        }
+
+        let (next_pill_text, next_pill_short, top_hint, next_pill_tone) = if windows.is_empty() {
+            ("Quota limits".to_owned(), "Limits".to_owned(), None, QuotaTone::Neutral)
         } else if goal_cleared {
-            (Some("Today’s quota cleared".to_owned()), QuotaTone::Success)
+            (
+                "Today’s quota cleared".to_owned(),
+                "Cleared ✓".to_owned(),
+                Some("Today’s quota cleared".to_owned()),
+                QuotaTone::Success,
+            )
         } else if let Some(top) = windows.first() {
             let reset_part = if top.resets_short.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", top.resets_short)
+            };
+            let hint_reset = if top.resets_short.is_empty() {
                 String::new()
             } else {
                 format!(" ({})", top.resets_short)
             };
             match top.kind {
                 QuotaWindowKind::ShortWindow => {
-                    let hint = format!(
-                        "{} {:.0}% left{reset_part}",
+                    let full = format!(
+                        "Use {} · {:.0}% left{reset_part}",
                         top.short_provider, top.remaining_pct
                     );
-                    let tone = if top.is_behind_pace {
-                        QuotaTone::Warning
+                    let short = format!("{} {:.0}%{reset_part}", top.short_provider, top.remaining_pct);
+                    let (hint, tone) = if top.is_behind_pace {
+                        (
+                            format!(
+                                "Behind pace · {} {:.0}% left{hint_reset}",
+                                top.short_provider, top.remaining_pct
+                            ),
+                            QuotaTone::Warning,
+                        )
                     } else {
-                        QuotaTone::Neutral
+                        (
+                            format!(
+                                "{} {:.0}% left{hint_reset}",
+                                top.short_provider, top.remaining_pct
+                            ),
+                            QuotaTone::Neutral,
+                        )
                     };
-                    (Some(hint), tone)
+                    (full, short, Some(hint), tone)
                 }
                 QuotaWindowKind::MultiDay => {
                     let need = top.need_today_pct.ceil();
-                    let hint = format!("{} +{need:.0}% today{reset_part}", top.short_provider);
-                    let tone = if top.is_behind_pace || need >= 10.0 {
-                        QuotaTone::Warning
+                    let full = format!(
+                        "Use {} · +{need:.0}% today{reset_part}",
+                        top.short_provider
+                    );
+                    let short = format!("{} +{need:.0}%", top.short_provider);
+                    let (hint, tone) = if top.is_behind_pace {
+                        (
+                            format!(
+                                "Behind pace · {} +{need:.0}% today{hint_reset}",
+                                top.short_provider
+                            ),
+                            QuotaTone::Warning,
+                        )
+                    } else if need >= 10.0 {
+                        (
+                            format!(
+                                "Daily target · {} +{need:.0}% today{hint_reset}",
+                                top.short_provider
+                            ),
+                            QuotaTone::Warning,
+                        )
                     } else {
-                        QuotaTone::Neutral
+                        (
+                            format!("{} +{need:.0}% today{hint_reset}", top.short_provider),
+                            QuotaTone::Neutral,
+                        )
                     };
-                    (Some(hint), tone)
+                    (full, short, Some(hint), tone)
                 }
             }
         } else {
-            (None, QuotaTone::Neutral)
+            ("Quota limits".to_owned(), "Limits".to_owned(), None, QuotaTone::Neutral)
         };
 
         UsageBarSnapshot {
             daily,
             windows,
+            daily_target_pct,
             goal_cleared,
+            streak_days,
+            next_pill_text,
+            next_pill_short,
             top_hint,
             next_pill_tone,
         }
@@ -750,18 +884,30 @@ impl AppState {
         }
     }
 
-    pub(super) fn sync_usage_limit_history(&mut self) {
+    pub(super) fn sync_usage_quota_streak(&mut self) {
         if self.bridge.is_none() {
             return;
         }
-        if self.record_usage_limit_samples(epoch_secs_now()) {
+        let now_secs = epoch_secs_now();
+        let mut save = self.record_usage_limit_samples(now_secs);
+        let snap = self.usage_bar_snapshot(now_secs);
+        if snap.goal_cleared
+            && record_cleared_day(
+                &mut self.persisted.usage_quota_cleared_days,
+                &snap.daily.today_day,
+            )
+        {
+            save = true;
+        }
+        if save {
             self.save_persisted();
         }
     }
 
-    /// Drives quiet background refreshes for the top-bar Usage pill and quick-peek popover, and
-    /// schedules minute-boundary countdown ticks only while a live countdown is visible.
-    pub fn poll_usage_summary(&mut self, now: Instant, tx: &mut rune::Tx) -> bool {
+    /// Drives quiet background refreshes for the bottom usage status bar (and the fallback top-bar
+    /// Usage pill when the status bar is hidden), and schedules minute-boundary countdown ticks
+    /// only while a live countdown is visible.
+    pub fn poll_usage_status_bar(&mut self, now: Instant, tx: &mut rune::Tx) -> bool {
         if self.needs_connection() || !self.connection.is_live() {
             return false;
         }
@@ -807,7 +953,8 @@ impl AppState {
             dirty = true;
         }
 
-        let countdown_visible = self.usage_bar.popover_open
+        let countdown_visible = self.shows_usage_status_bar()
+            || self.usage_bar.popover_open
             || (self.active_tab == super::WorkspaceTab::Usage
                 && self.usage_metric == super::UsageMetric::Limits);
         if countdown_visible
@@ -936,5 +1083,22 @@ mod tests {
         assert_eq!(d.yesterday_cost, Some(20.0));
         assert!((d.cost_delta_pct.unwrap() - 25.0).abs() < 0.01);
         assert!((d.tokens_delta_pct.unwrap() - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn streak_counts_consecutive_days_ending_today_or_yesterday() {
+        let days: Vec<String> = ["2026-12-15", "2026-12-16", "2026-12-17"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        // Today still in progress, yesterday cleared -> keeps 3-day streak alive.
+        assert_eq!(count_streak_days(&days, "2026-12-18", "2026-12-17"), 3);
+        // Clearing today bumps it to 4.
+        let mut days2 = days.clone();
+        assert!(record_cleared_day(&mut days2, "2026-12-18"));
+        assert!(!record_cleared_day(&mut days2, "2026-12-18"));
+        assert_eq!(count_streak_days(&days2, "2026-12-18", "2026-12-17"), 4);
+        // Skipping a full day resets streak to 0.
+        assert_eq!(count_streak_days(&days, "2026-12-19", "2026-12-18"), 0);
     }
 }

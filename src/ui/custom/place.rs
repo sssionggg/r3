@@ -112,10 +112,11 @@ pub fn taken(s: &AppState, room: f32) -> Taken {
     let docked = |slot| in_slot(s, slot).map(|(_, panel)| panel);
     let wanted: f32 =
         docked(DOCK_LEFT).chain(docked(DOCK_RIGHT)).map(|p| p.width.unwrap_or(DOCK_W)).sum();
+    let custom_bottom = if in_slot(s, Slot::StatusBar).next().is_some() { STATUS_BAR_H } else { 0.0 };
     let mut taken = Taken {
         left: 0.0,
         right: 0.0,
-        bottom: if in_slot(s, Slot::StatusBar).next().is_some() { STATUS_BAR_H } else { 0.0 },
+        bottom: custom_bottom + crate::ui::usage_bar::height(s),
         fit: if wanted > room { room.max(0.0) / wanted } else { 1.0 },
     };
     taken.left = docked(DOCK_LEFT).map(|p| taken.dock_w(p)).sum();

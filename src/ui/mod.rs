@@ -339,11 +339,20 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
         Some(_) if width >= TOOLBAR_SCRIPT_W => 180.0,
         Some(_) => 45.0,
     };
+    let now_secs = crate::protocol::epoch_secs_now().div_euclid(60) * 60;
+    let has_usage_pill =
+        has_nav && nav_labels && usage_bar::usage_pill_data(s, now_secs).is_some();
     // About what everything but the breadcrumb takes.
     let taken_w = inset
         + 80.0
         + match (has_nav, nav_labels) {
-            (true, true) => 405.0,
+            (true, true) => {
+                if has_usage_pill {
+                    405.0
+                } else {
+                    340.0
+                }
+            }
             (true, false) => 142.0,
             (false, _) => 0.0,
         }
@@ -1389,7 +1398,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(c.bg_base)
         .child(shell_row)
-        .children(custom::place::status_bar(s, &k));
+        .children(custom::place::status_bar(s, &k))
+        .children(usage_bar::usage_status_bar(s, win_w, &k));
 
     let mut layer = Vec::new();
     let kit_dark = theme::is_dark(&k);

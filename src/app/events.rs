@@ -1441,7 +1441,7 @@ impl AppState {
                 if !cfg.providers.is_empty() {
                     self.providers = cfg.providers.into();
                     self.apply_fetched_workspace_snapshots();
-                    self.sync_usage_limit_history();
+                    self.sync_usage_quota_streak();
                 }
                 if !cfg.model_capability_profiles.is_empty() {
                     self.model_capability_profiles = cfg.model_capability_profiles.into();
@@ -4152,7 +4152,7 @@ impl AppState {
             ClientEvent::ProviderLimitsRefreshed(result) => {
                 self.limits_loading = false;
                 self.limits_error = result.err();
-                self.sync_usage_limit_history();
+                self.sync_usage_quota_streak();
             }
             ClientEvent::Notice(msg) => {
                 self.set_notice_banner(msg);
