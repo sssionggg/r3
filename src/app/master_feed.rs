@@ -4845,6 +4845,47 @@ impl AppState {
         self.master_feed.bump();
     }
 
+    /// Whether the inline `Needs you` section in Hub is collapsed to its header bar.
+    pub fn hub_needs_you_collapsed(&self) -> bool {
+        self.persisted.hub_needs_you_collapsed
+    }
+
+    /// Sets whether the inline `Needs you` section in Hub is collapsed and persists the preference.
+    pub fn set_hub_needs_you_collapsed(&mut self, collapsed: bool) {
+        if self.persisted.hub_needs_you_collapsed == collapsed {
+            return;
+        }
+        self.persisted.hub_needs_you_collapsed = collapsed;
+        if collapsed {
+            self.master_feed.clear_needs_you_hover_freeze();
+            let clear_focused = self.master_feed.focused_row_key.as_ref().is_some_and(|pair| {
+                pair.0 == CUSTOM_EVENT_ROW_ENV
+                    && self
+                        .custom_hub_event(&pair.1)
+                        .is_some_and(|e| e.level == CustomEventLevel::Decide)
+            });
+            let clear_hovered = self.master_feed.hovered_row_key.as_ref().is_some_and(|pair| {
+                pair.0 == CUSTOM_EVENT_ROW_ENV
+                    && self
+                        .custom_hub_event(&pair.1)
+                        .is_some_and(|e| e.level == CustomEventLevel::Decide)
+            });
+            if clear_focused {
+                self.master_feed.focused_row_key = None;
+            }
+            if clear_hovered {
+                self.master_feed.hovered_row_key = None;
+            }
+        }
+        self.save_persisted();
+        self.master_feed.bump();
+    }
+
+    /// Toggles whether the inline `Needs you` section in Hub is collapsed.
+    pub fn toggle_hub_needs_you_collapsed(&mut self) {
+        self.set_hub_needs_you_collapsed(!self.persisted.hub_needs_you_collapsed);
+    }
+
     /// Hover-frozen slot list that preserves resolved items as inert placeholders while the pointer
     /// remains over the Needs You rail so subsequent approvals never slide upward under a click.
     pub fn master_needs_you_slots(&self) -> Vec<NeedsYouSlot> {
@@ -4876,6 +4917,9 @@ impl AppState {
 
     /// Updates pointer hover-freeze state for the Needs You rail.
     pub fn set_master_needs_you_hovered(&mut self, hovered: bool) {
+        if hovered && self.hub_needs_you_collapsed() {
+            return;
+        }
         if self.master_feed.needs_you_hover_frozen == hovered {
             return;
         }

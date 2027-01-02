@@ -15475,3 +15475,172 @@ fn hub_feeder_automation_stays_hidden_on_noop_and_running_but_surfaces_errors_an
         "explicit keep_thread_row:true in a reply must override task-level Hub suppression for that run"
     );
 }
+
+#[test]
+fn hub_needs_you_section_collapses_expands_and_skips_hidden_triage_targets() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    state.push_hub_custom_events(
+        vec![
+            hub_event("gh:550", "Changes requested: #550", CustomEventLevel::Decide),
+            hub_event("gh:553", "Changes requested: #553", CustomEventLevel::Decide),
+            hub_event("gh:463", "Changes requested: #463", CustomEventLevel::Decide),
+        ],
+        None,
+    );
+    let ev1 = event_id(&state, "gh:550");
+    let ev2 = event_id(&state, "gh:553");
+    let ev3 = event_id(&state, "gh:463");
+
+    let mut rt = sized(state, 1000.0, 900.0);
+    assert!(!rt.state.hub_needs_you_collapsed());
+    assert!(shows(&rt, "master-needs-you-toggle"));
+    assert!(shows(&rt, &format!("master-custom-row/{ev1}")));
+    assert!(shows(&rt, &format!("master-custom-row/{ev2}")));
+    assert!(shows(&rt, &format!("master-custom-row/{ev3}")));
+    assert!(says(&rt, "Needs you (3)"));
+    let expanded_h = info(&rt, "master-needs-you-section").rect[3];
+    assert!(expanded_h > 120.0, "expanded Needs you section should show its rows (h={expanded_h})");
+
+    // Focus one of the Decide custom event rows so we verify collapsing clears stale focus.
+    rt.update(|s, _| {
+        s.master_feed.focused_row_key =
+            Some((crate::app::CUSTOM_EVENT_ROW_ENV.to_owned(), ev1.clone()));
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Clicking the Needs you header collapses the card down to a single bar.
+    rt.click("master-needs-you-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hub_needs_you_collapsed());
+    assert!(shows(&rt, "master-needs-you-toggle"));
+    assert!(says(&rt, "Needs you (3)"));
+    assert!(!shows(&rt, &format!("master-custom-row/{ev1}")));
+    assert!(!shows(&rt, &format!("master-custom-row/{ev2}")));
+    assert!(!shows(&rt, &format!("master-custom-row/{ev3}")));
+    let collapsed_h = info(&rt, "master-needs-you-section").rect[3];
+    assert!(
+        collapsed_h < 48.0 && collapsed_h < expanded_h * 0.4,
+        "collapsed Needs you bar should be compact (collapsed={collapsed_h}, expanded={expanded_h})"
+    );
+    assert!(
+        rt.state.master_feed.focused_row_key.is_none(),
+        "collapsing Needs you must clear focused_row_key on hidden Decide events"
+    );
+
+    // Keyboard triage targets exclude hidden collapsed Decide events and keep stream rows.
+    let targets = rt.state.master_triage_targets();
+    assert!(
+        !targets.iter().any(|(e, _, _)| e == crate::app::CUSTOM_EVENT_ROW_ENV),
+        "collapsed Needs you custom events must not appear in master_triage_targets: {targets:?}"
+    );
+    assert!(
+        targets.iter().any(|(e, t, _)| e == "env-home" && t == "t-pr"),
+        "visible stream rows must remain in master_triage_targets: {targets:?}"
+    );
+
+    // Hovering the collapsed bar must not activate hover-freeze or show Locked.
+    let collapsed_rect = info(&rt, "master-needs-you-section").rect;
+    rt.pointer_move(
+        collapsed_rect[0] + collapsed_rect[2] * 0.5,
+        collapsed_rect[1] + collapsed_rect[3] * 0.5,
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.master_feed.needs_you_hover_frozen);
+    assert!(!says(&rt, "Locked"));
+
+    // Clicking the header again expands Needs you and restores every row and triage target.
+    rt.click("master-needs-you-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.hub_needs_you_collapsed());
+    assert!(shows(&rt, &format!("master-custom-row/{ev1}")));
+    assert!(shows(&rt, &format!("master-custom-row/{ev2}")));
+    assert!(shows(&rt, &format!("master-custom-row/{ev3}")));
+    assert!(
+        rt.state
+            .master_triage_targets()
+            .iter()
+            .any(|(e, id, _)| e == crate::app::CUSTOM_EVENT_ROW_ENV && id == &ev1),
+        "expanding Needs you must restore Decide events in master_triage_targets"
+    );
+    assert!(
+        crate::custom::protect::is_protected("master-needs-you-toggle"),
+        "Needs you collapse toggle must stay protected from UI customizations"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_needs_you_collapse_clears_hover_freeze_shows_mixed_hint_and_expands_from_ambient_pill() {
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut t1 = test_thread("t-appr-mix", "proj-t3code", "Deploy check");
+    t1.status = "waiting".to_owned();
+    t1.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-mix".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: Some("2026-12-31T15:00:00Z".into()),
+    }));
+    state.threads.push(t1);
+    state.timelines.insert(
+        "t-appr-mix".to_owned(),
+        vec![TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
+            id: "item-mix".to_owned(),
+            request_id: "req-mix".to_owned(),
+            request_kind: "command".to_owned(),
+            prompt: "cargo test --locked".to_owned(),
+            reason: None,
+            status: "pending".to_owned(),
+            options: None,
+        }))],
+    );
+    state.push_hub_custom_events(
+        vec![
+            hub_event("gh:1", "Changes requested: #1", CustomEventLevel::Decide),
+            hub_event("gh:2", "Ready to merge: #2", CustomEventLevel::Decide),
+        ],
+        None,
+    );
+
+    let mut rt = sized(state, 1280.0, 900.0);
+    assert!(says(&rt, "Needs you (3)"));
+    assert!(shows(&rt, "master-ask-approval/env-home/t-appr-mix/req-mix"));
+
+    // Hover the expanded Needs you card so hover-freeze activates, then collapse it.
+    let rect = info(&rt, "master-needs-you-section").rect;
+    rt.pointer_move(rect[0] + 24.0, rect[1] + 14.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    assert!(says(&rt, "Locked"));
+
+    rt.click("master-needs-you-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hub_needs_you_collapsed());
+    assert!(
+        !rt.state.master_feed.needs_you_hover_frozen,
+        "collapsing Needs you must immediately clear hover-freeze"
+    );
+    assert!(!says(&rt, "Locked"));
+    assert!(!shows(&rt, "master-ask-approval/env-home/t-appr-mix/req-mix"));
+    assert!(
+        says(&rt, "1 approval"),
+        "collapsed mixed Needs you bar should surface waiting thread approvals"
+    );
+
+    // Clicking the top-bar ambient "3 need you" pill expands Needs you again.
+    rt.click("master-ambient-needs");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.hub_needs_you_collapsed(),
+        "clicking master-ambient-needs should expand a collapsed Needs you section"
+    );
+    assert!(shows(&rt, "master-ask-approval/env-home/t-appr-mix/req-mix"));
+    assert!(rt.duplicate_keys().is_empty());
+}
