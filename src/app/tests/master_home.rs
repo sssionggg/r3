@@ -2796,9 +2796,21 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some(("env-home".to_owned(), "t-k3".to_owned()))
     );
 
-    // 5. `e` settles focused bottom row (`t-k3`) in place while staying on Hub and stepping focus
-    //    up cleanly to `t-k2`.
-    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    // 5. Bare state-changing keys (`e`, `s`, `a`, `x`) must NOT mutate Hub rows, while `⇧⌘S`
+    //    settles focused bottom row (`t-k3`) in place, stays on Hub, and steps focus up to `t-k2`.
+    for bare in ["e", "s", "a", "x"] {
+        rt.key(rune::KeyEvent::from(rune::Key::Text(bare.into())));
+        settle_frames(&mut rt, 1);
+    }
+    assert!(!rt.state.thread_by_id("t-k3").expect("t-k3").is_settled());
+    assert!(rt.popup_menu().is_none());
+    assert!(rt.state.master.attached_threads.is_empty());
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k3".to_owned()))
+    );
+
+    rt.key(super::harness::key_ev(rune::Key::Command('s'), true, true, false));
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.state.thread_by_id("t-k3").expect("t-k3").is_settled());
@@ -5400,8 +5412,12 @@ fn hub_row_snooze_hides_and_wakes_back_into_since_your_last_message() {
         "Hub row dock must expose a Snooze control"
     );
 
-    // Pressing `s` opens the native snooze preset menu anchored to the row.
+    // Bare `s` must NOT open the snooze menu; `⇧⌘L` opens the native snooze preset menu anchored
+    // to the focused row.
     rt.key(rune::KeyEvent::from(rune::Key::Text("s".into())));
+    settle_frames(&mut rt, 2);
+    assert!(rt.popup_menu().is_none(), "bare `s` must not trigger Snooze on Hub");
+    rt.key(super::harness::key_ev(rune::Key::Command('l'), true, true, false));
     settle_frames(&mut rt, 2);
     let menu = rt.popup_menu().expect("Hub row Snooze native popup");
     assert!(popup_has_item(menu, "snooze:1h"));
@@ -8512,7 +8528,7 @@ fn hub_custom_events_remote_prefetch_triage_keys_and_clear_read_undo() {
         "Verify staging smoke tests"
     );
 
-    // Keyboard `e` resolves focused custom row into Receipts.
+    // Bare `e` must NOT resolve custom events; `⇧⌘S` resolves the focused custom row into Receipts.
     rt.update(|s, tx| {
         s.master_feed.composer_mode = MasterComposerMode::Master;
         s.master.input.focused = false;
@@ -8524,8 +8540,19 @@ fn hub_custom_events_remote_prefetch_triage_keys_and_clear_read_undo() {
             },
             tx,
         );
-        assert!(handled);
+        assert!(!handled, "bare `e` must not resolve custom event");
     });
+    assert!(
+        !rt.state
+            .master_feed
+            .custom_events
+            .iter()
+            .find(|e| e.id == ev_id)
+            .is_some_and(|e| e.resolved),
+        "bare `e` must leave custom event unresolved"
+    );
+    rt.key(super::harness::key_ev(rune::Key::Command('s'), true, true, false));
+    settle_frames(&mut rt, 2);
     assert!(
         rt.state
             .master_feed
@@ -8533,7 +8560,7 @@ fn hub_custom_events_remote_prefetch_triage_keys_and_clear_read_undo() {
             .iter()
             .find(|e| e.id == ev_id)
             .is_some_and(|e| e.resolved),
-        "`e` triage key must resolve custom event into Receipts"
+        "`⇧⌘S` must resolve custom event into Receipts"
     );
     assert!(rt.duplicate_keys().is_empty());
 }
@@ -13224,57 +13251,159 @@ fn hub_sheet_keyboard_settle_and_snooze_keep_next_sheet_unfocused_for_rapid_tria
     settle_frames(&mut rt, 3);
     assert!(rt.state.composer.focused);
 
+    // Thread sheet header must NOT render the removed `Ask Hub` button.
+    assert!(
+        rt.find("master-sheet-ask").is_none(),
+        "Ask Hub button must be removed from Hub thread sheet header"
+    );
+
     // 1st Esc enters unfocused sheet triage mode on `t-tri-1`.
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 2);
     assert!(!rt.state.composer.focused);
 
-    // Keyboard `e` settles `t-tri-1` and advances to local `t-tri-2` WITHOUT re-focusing composer.
+    // Bare `e` and `s` must NOT settle or snooze in an unfocused sheet.
     rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    rt.key(rune::KeyEvent::from(rune::Key::Text("s".into())));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.thread_by_id("t-tri-1").unwrap().is_settled());
+    assert!(rt.popup_menu().is_none());
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-tri-1")));
+
+    let cmd_shift_s = super::harness::key_ev(rune::Key::Command('s'), true, true, false);
+    let cmd_shift_l = super::harness::key_ev(rune::Key::Command('l'), true, true, false);
+
+    // Key repeat on `⇧⌘S` must not accidentally settle cards.
+    rt.repeat_key(cmd_shift_s.clone());
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.thread_by_id("t-tri-1").unwrap().is_settled());
+
+    // `⇧⌘S` settles `t-tri-1` and advances to local `t-tri-2` WITHOUT re-focusing composer.
+    rt.key(cmd_shift_s.clone());
     settle_frames(&mut rt, 3);
     assert!(rt.state.thread_by_id("t-tri-1").unwrap().is_settled());
     assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-tri-2")));
-    assert!(!rt.state.composer.focused, "keyboard e must keep next local sheet unfocused");
+    assert!(!rt.state.composer.focused, "unfocused ⇧⌘S must keep next local sheet unfocused");
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-tri-2".to_owned()))
     );
 
-    // Keyboard `e` again settles `t-tri-2` and advances to remote `t-tri-3` unfocused.
-    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    // `⇧⌘S` again settles `t-tri-2` and advances to remote `t-tri-3` unfocused.
+    rt.key(cmd_shift_s.clone());
     settle_frames(&mut rt, 3);
     assert!(rt.state.thread_by_id("t-tri-2").unwrap().is_settled());
     assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-remote", "t-tri-3")));
     assert!(
         !rt.state.master_feed.is_sheet_reply_focused() && !rt.state.composer.focused,
-        "keyboard e into remote sheet must keep reply input unfocused"
+        "unfocused ⇧⌘S into remote sheet must keep reply input unfocused"
     );
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-remote".to_owned(), "t-tri-3".to_owned()))
     );
 
-    // Keyboard `s` -> pick 1h snoozes `t-tri-3` and advances to local `t-tri-4` unfocused.
-    rt.key(rune::KeyEvent::from(rune::Key::Text("s".into())));
+    // `⇧⌘L` -> pick 1h snoozes `t-tri-3` and advances to local `t-tri-4` unfocused.
+    rt.key(cmd_shift_l);
     settle_frames(&mut rt, 2);
     assert!(rt.popup_menu().is_some());
     rt.resolve_popup(Some("snooze:1h")).unwrap();
     settle_frames(&mut rt, 3);
     assert!(rt.state.thread_in_env("env-remote", "t-tri-3").unwrap().is_snoozed());
     assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-tri-4")));
-    assert!(!rt.state.composer.focused, "keyboard s preset must keep next sheet unfocused");
+    assert!(!rt.state.composer.focused, "unfocused ⇧⌘L preset must keep next sheet unfocused");
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-tri-4".to_owned()))
     );
 
-    // Keyboard `e` on the final card settles it and closes back to Hub without focusing Ask Hub.
-    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    // `⇧⌘S` on the final card settles it and closes back to Hub without focusing Ask Hub.
+    rt.key(cmd_shift_s);
     settle_frames(&mut rt, 3);
     assert!(rt.state.thread_by_id("t-tri-4").unwrap().is_settled());
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     assert!(!rt.state.composer.focused && !rt.state.master.input.focused);
     assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_cmd_shift_settle_and_snooze_work_while_composer_focused_and_on_chat_tab() {
+    let (mut state, _rx) = live();
+    let now_ms = 1_798_607_500_000i64;
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    for (idx, (tid, title, ts)) in [
+        ("t-fc-1", "Focused card 1", "2026-12-30T05:00:00Z"),
+        ("t-fc-2", "Focused card 2", "2026-12-30T05:01:00Z"),
+        ("t-fc-3", "Focused card 3", "2026-12-30T05:02:00Z"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut t = test_thread(tid, "proj-t3code", title);
+        t.status = "idle".to_owned();
+        t.latest_run_completed_at = Some(ts.to_owned().into());
+        state.threads.push(t);
+        state.timelines.insert(tid.to_owned(), Vec::new());
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1360.0, 860.0);
+    rt.click("master-row-peek/env-home/t-fc-1");
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.composer.focused);
+    assert!(rt.find("master-sheet-ask").is_none());
+
+    let cmd_shift_s = super::harness::key_ev(rune::Key::Command('s'), true, true, false);
+    let cmd_shift_l = super::harness::key_ev(rune::Key::Command('l'), true, true, false);
+
+    // `⇧⌘S` while composer is focused settles `t-fc-1`, advances to `t-fc-2`, and keeps composer focused.
+    rt.key(cmd_shift_s);
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-fc-1").unwrap().is_settled());
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-fc-2")));
+    assert!(rt.state.composer.focused, "focused ⇧⌘S must keep next sheet composer focused");
+
+    // `⇧⌘L` while composer is focused opens Snooze menu, snoozes `t-fc-2`, advances to `t-fc-3`, and keeps composer focused.
+    rt.key(cmd_shift_l.clone());
+    settle_frames(&mut rt, 2);
+    assert!(rt.popup_menu().is_some());
+    rt.resolve_popup(Some("snooze:1h")).unwrap();
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.thread_by_id("t-fc-2").unwrap().is_snoozed());
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-fc-3")));
+    assert!(rt.state.composer.focused, "focused ⇧⌘L preset must keep next sheet composer focused");
+
+    // `⇧⌘L` also opens the Snooze menu on the regular Chat thread page.
+    rt.update(|s, _| {
+        s.close_all_master_sheets();
+        s.select_thread("t-fc-3".to_owned());
+        s.switch_tab(WorkspaceTab::Chat);
+    });
+    settle_frames(&mut rt, 3);
+    rt.key(cmd_shift_l);
+    settle_frames(&mut rt, 2);
+    assert!(rt.popup_menu().is_some(), "⇧⌘L must open Snooze menu on regular Chat tab");
+    rt.resolve_popup(Some("snooze:1h")).unwrap();
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.thread_by_id("t-fc-3").unwrap().is_snoozed());
 }
 
 #[test]

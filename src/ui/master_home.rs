@@ -5570,7 +5570,7 @@ fn render_top_sheet_contents(
                         }),
                     "master-sheet-snooze",
                     "Snooze thread",
-                    Some("S"),
+                    Some("⇧⌘L"),
                     Placement::Bottom,
                 ));
             }
@@ -5589,21 +5589,11 @@ fn render_top_sheet_contents(
                     settle_btn.build(k),
                     "master-sheet-settle-next",
                     tip,
-                    Some("E"),
+                    Some("⇧⌘S"),
                     Placement::Bottom,
                 ));
             }
 
-            let (a_env, a_tid, a_title) = (env_id.clone(), thread_id.clone(), title.clone());
-            tools.push(
-                small_button("master-sheet-ask", "Ask Hub", ButtonVariant::Outline)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
-                        s.close_all_master_sheets();
-                        s.focus_active_master_composer_in_window(tx);
-                    })
-                    .build(k),
-            );
             let header =
                 sheet_header(back_label, vec![status_dot(dot_col)], title.clone(), tools, k).gap(6.0);
 

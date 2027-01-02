@@ -8429,26 +8429,201 @@ impl AppState {
         Some(row_key)
     }
 
-    /// Handles keyboard triage on HQ both when a Slide-Over Sheet is open (`j`/`k`/`[`/`]` step
-    /// sheets, `r` focuses reply, `u` toggles unread/read, `e` Settle & Next, `s` Snooze, `Enter`
-    /// opens full-screen) AND directly on the base HQ stream (`j`/`k`/`Down`/`Up` move focus
-    /// across projected rows, `Enter` peeks, `r` replies, `a` asks HQ, `u` toggles unread/read,
-    /// `e` settles, `s` snoozes, `x` hides from HQ, `z` undoes Clear read).
+    fn can_run_hub_triage_action(&self) -> bool {
+        self.is_master_page_active()
+            && !self.is_terminal_focused()
+            && !self.is_master_new_work_active()
+            && !self.master_feed.working_popover_open
+            && !self.master_feed.to_menu_open
+            && !self.nav_server_menu_open
+            && !self.usage_bar.popover_open
+            && !self.host_pressure_popover_open
+            && self.master_feed.snooze_menu_target.is_none()
+            && self.master_feed.context_menu_target.is_none()
+            && self.master_feed.pr_picker.is_none()
+            && !self.master.switch_menu_open
+            && !self.is_master_model_picker_open()
+    }
+
+    fn can_settle_hub_thread(&self, env_id: &str, thread: &ThreadShell) -> bool {
+        let env = norm_env_id(env_id);
+        let can_organize = if norm_env_id(&self.environment.environment_id) == env {
+            self.can_organize_threads()
+        } else {
+            self.other_servers.get(&env).is_some_and(|o| o.can_organize())
+        };
+        can_organize && !thread.is_archived() && !thread.is_settled()
+    }
+
+    fn active_hub_stream_row_target(
+        &self,
+        targets: &[(String, String, String)],
+    ) -> Option<(String, String, bool)> {
+        if let Some((ref ce, ref ct)) = self.master_feed.focused_row_key
+            && targets.iter().any(|(e, t, _)| e == ce && t == ct)
+        {
+            return Some((ce.clone(), ct.clone(), true));
+        }
+        if let Some((ref he, ref ht)) = self.master_feed.hovered_row_key {
+            let env = if he == CUSTOM_EVENT_ROW_ENV {
+                CUSTOM_EVENT_ROW_ENV.to_owned()
+            } else {
+                norm_env_id(he)
+            };
+            return Some((env, ht.clone(), false));
+        }
+        None
+    }
+
+    /// Settles (or resolves) the active Hub Slide-Over Sheet or focused/hovered Hub stream row
+    /// (`⇧⌘S`), preserving sheet composer focus state when advancing to the next card.
+    pub fn settle_active_hub_item(&mut self, tx: &mut rune::Tx) -> bool {
+        if !self.can_run_hub_triage_action() {
+            return false;
+        }
+        if !self.master_feed.sheet_stack.is_empty() {
+            let keep_focus = (self.is_master_focused_thread_chat_sheet_open()
+                && self.composer.focused)
+                || self.master_feed.is_sheet_reply_focused();
+            if let Some((env, tid)) = self
+                .master_top_sheet_thread()
+                .map(|(e, t)| (e.to_owned(), t.to_owned()))
+            {
+                if !self
+                    .thread_in_env(&env, &tid)
+                    .is_some_and(|t| self.can_settle_hub_thread(&env, t))
+                {
+                    return false;
+                }
+                self.settle_and_advance_master_sheet_inner(keep_focus);
+                if keep_focus {
+                    self.focus_active_master_composer_in_window(tx);
+                } else {
+                    self.blur_master_composers_in_window(tx);
+                }
+                return true;
+            }
+            if let Some(MasterSheetKind::CustomEvent { event_id }) =
+                self.master_feed.sheet_stack.last().map(|layer| layer.kind.clone())
+            {
+                if !self
+                    .custom_hub_event(&event_id)
+                    .is_some_and(|ev| ev.is_active() && !ev.is_receipt() && !ev.resolved)
+                {
+                    return false;
+                }
+                let had_focus = self.master_feed.focused_row_key.is_some();
+                let next_focus = self.next_master_row_focus(CUSTOM_EVENT_ROW_ENV, &event_id);
+                self.resolve_custom_hub_event(&event_id);
+                if had_focus {
+                    self.master_feed.focused_row_key = next_focus;
+                }
+                if self
+                    .master_feed
+                    .sheet_stack
+                    .last()
+                    .is_some_and(|l| l.matches_custom_event(&event_id))
+                {
+                    let _ = self.pop_master_sheet_unfocused();
+                }
+                if had_focus {
+                    self.blur_master_composers_in_window(tx);
+                } else {
+                    self.focus_active_master_composer_in_window(tx);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        let targets = self.master_triage_targets();
+        let Some((env, tid, was_focused)) = self.active_hub_stream_row_target(&targets) else {
+            return false;
+        };
+        let next_focus = was_focused
+            .then(|| self.next_master_row_focus(&env, &tid))
+            .flatten();
+        if env == CUSTOM_EVENT_ROW_ENV {
+            if !self
+                .custom_hub_event(&tid)
+                .is_some_and(|ev| ev.is_active() && !ev.is_receipt() && !ev.resolved)
+            {
+                return false;
+            }
+            self.resolve_custom_hub_event(&tid);
+        } else {
+            if !self
+                .thread_in_env(&env, &tid)
+                .is_some_and(|t| self.can_settle_hub_thread(&env, t))
+            {
+                return false;
+            }
+            self.settle_with_folded_events(&env, &tid);
+        }
+        if was_focused {
+            self.master_feed.focused_row_key = next_focus;
+        }
+        true
+    }
+
+    /// Opens the Snooze preset menu for the active Hub Slide-Over Sheet or focused/hovered Hub
+    /// stream thread (`⇧⌘L`), preserving sheet composer focus state after picking a preset.
+    pub fn open_active_hub_snooze_menu(&mut self, tx: &mut rune::Tx) -> bool {
+        if !self.can_run_hub_triage_action() {
+            return false;
+        }
+        if !self.master_feed.sheet_stack.is_empty() {
+            let focus_composer_after = (self.is_master_focused_thread_chat_sheet_open()
+                && self.composer.focused)
+                || self.master_feed.is_sheet_reply_focused();
+            if let Some((env, tid)) = self
+                .master_top_sheet_thread()
+                .map(|(e, t)| (e.to_owned(), t.to_owned()))
+                && self
+                    .thread_in_env(&env, &tid)
+                    .is_some_and(|t| !t.is_snoozed() && self.can_snooze_thread_in_env(&env, t))
+            {
+                crate::ui::native_menus::open_master_snooze_menu(
+                    self,
+                    env,
+                    tid,
+                    "master-sheet-snooze".to_owned(),
+                    true,
+                    focus_composer_after,
+                    tx,
+                );
+                return true;
+            }
+            return false;
+        }
+
+        let targets = self.master_triage_targets();
+        let Some((env, tid, _)) = self.active_hub_stream_row_target(&targets) else {
+            return false;
+        };
+        if env != CUSTOM_EVENT_ROW_ENV
+            && self
+                .thread_in_env(&env, &tid)
+                .is_some_and(|t| !t.is_snoozed() && self.can_snooze_thread_in_env(&env, t))
+        {
+            let anchor = format!("master-row-snooze/{env}/{tid}");
+            crate::ui::native_menus::open_master_snooze_menu(
+                self, env, tid, anchor, false, false, tx,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Handles bare-key navigation and focus triage on HQ both when a Slide-Over Sheet is open
+    /// (`j`/`k`/`[`/`]` step sheets, `r` focuses reply, `u` toggles unread/read, `Enter` opens
+    /// full-screen) AND directly on the base HQ stream (`j`/`k`/`Down`/`Up` move focus across
+    /// projected rows, `Enter` peeks, `r` replies, `u` toggles unread/read, `z` undoes Clear
+    /// read). Destructive/state-changing Hub actions (`⇧⌘S` Settle, `⇧⌘L` Snooze) require Cmd
+    /// chords handled in `palette::handle_key`.
     pub fn handle_master_triage_key(&mut self, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
-        if !self.is_master_page_active()
+        if !self.can_run_hub_triage_action()
             || self.is_any_text_input_focused()
-            || self.is_terminal_focused()
-            || self.is_master_new_work_active()
-            || self.master_feed.working_popover_open
-            || self.master_feed.to_menu_open
-            || self.nav_server_menu_open
-            || self.usage_bar.popover_open
-            || self.host_pressure_popover_open
-            || self.master_feed.snooze_menu_target.is_some()
-            || self.master_feed.context_menu_target.is_some()
-            || self.master_feed.pr_picker.is_some()
-            || self.master.switch_menu_open
-            || self.is_master_model_picker_open()
             || ev.mods.cmd
             || ev.mods.ctrl
             || ev.mods.alt
@@ -8503,51 +8678,6 @@ impl AppState {
                         if !tx.key_repeat() {
                             return self.toggle_custom_hub_event_unread(&event_id);
                         }
-                        return true;
-                    }
-                    false
-                }
-                rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
-                    if top_pair.is_some() {
-                        self.settle_and_advance_master_sheet_inner(false);
-                        self.blur_master_composers_in_window(tx);
-                        return true;
-                    }
-                    if let Some(MasterSheetKind::CustomEvent { event_id }) =
-                        self.master_feed.sheet_stack.last().map(|layer| layer.kind.clone())
-                    {
-                        let next_focus =
-                            self.next_master_row_focus(CUSTOM_EVENT_ROW_ENV, &event_id);
-                        self.resolve_custom_hub_event(&event_id);
-                        self.master_feed.focused_row_key = next_focus;
-                        if self
-                            .master_feed
-                            .sheet_stack
-                            .last()
-                            .is_some_and(|l| l.matches_custom_event(&event_id))
-                        {
-                            let _ = self.pop_master_sheet_unfocused();
-                        }
-                        self.blur_master_composers_in_window(tx);
-                        return true;
-                    }
-                    false
-                }
-                rune::Key::Text(ref ch) if !ev.mods.shift && ch == "s" => {
-                    if let Some((env, tid)) = top_pair
-                        && self
-                            .thread_in_env(&env, &tid)
-                            .is_some_and(|t| self.can_snooze_thread_in_env(&env, t))
-                    {
-                        crate::ui::native_menus::open_master_snooze_menu(
-                            self,
-                            env,
-                            tid,
-                            "master-sheet-snooze".to_owned(),
-                            true,
-                            false,
-                            tx,
-                        );
                         return true;
                     }
                     false
@@ -8638,24 +8768,6 @@ impl AppState {
                     false
                 }
             }
-            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "a" => {
-                if let Some((env, tid)) = focused_pair {
-                    if env == CUSTOM_EVENT_ROW_ENV {
-                        self.ask_master_about_custom_hub_event(&tid, tx);
-                    } else {
-                        let title = self
-                            .thread_in_env(&env, &tid)
-                            .map(|t| single_line_title(&t.title))
-                            .filter(|t| !t.is_empty())
-                            .unwrap_or_else(|| "Thread".to_owned());
-                        self.ask_master_about_thread(&env, &tid, title);
-                        self.apply_pending_layout_effects(tx);
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "u" => {
                 if let Some((env, tid)) = focused_pair {
                     if !tx.key_repeat() {
@@ -8664,55 +8776,6 @@ impl AppState {
                         }
                         return self.toggle_hub_thread_unread(&env, &tid);
                     }
-                    true
-                } else {
-                    false
-                }
-            }
-            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
-                if let Some((env, tid)) = focused_pair {
-                    let next_focus = self.next_master_row_focus(&env, &tid);
-                    if env == CUSTOM_EVENT_ROW_ENV {
-                        self.resolve_custom_hub_event(&tid);
-                    } else {
-                        self.settle_with_folded_events(&env, &tid);
-                    }
-                    self.master_feed.focused_row_key = next_focus;
-                    true
-                } else {
-                    false
-                }
-            }
-            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "s" => {
-                if let Some((env, tid)) = focused_pair
-                    && env != CUSTOM_EVENT_ROW_ENV
-                    && self
-                        .thread_in_env(&env, &tid)
-                        .is_some_and(|t| self.can_snooze_thread_in_env(&env, t))
-                {
-                    let anchor = format!("master-row-snooze/{env}/{tid}");
-                    crate::ui::native_menus::open_master_snooze_menu(
-                        self, env, tid, anchor, false, false, tx,
-                    );
-                    true
-                } else {
-                    false
-                }
-            }
-            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "x" => {
-                if let Some((env, tid)) = focused_pair {
-                    let next_focus = self.next_master_row_focus(&env, &tid);
-                    if env == CUSTOM_EVENT_ROW_ENV {
-                        self.dismiss_custom_hub_event(&tid);
-                    } else {
-                        let proj = self.project_hq_stream();
-                        if let Some(entry_ids) = proj.bands.into_iter().flat_map(|b| b.rows).find_map(
-                            |r| (r.env_id == env && r.thread_id == tid).then_some(r.entry_ids),
-                        ) {
-                            self.dismiss_master_entries(&entry_ids);
-                        }
-                    }
-                    self.master_feed.focused_row_key = next_focus;
                     true
                 } else {
                     false
