@@ -31,7 +31,7 @@ use crate::protocol::{
 use crate::storage::{PersistedConnectHostSession, load_cached_server_config};
 use crate::t3_connect::{
     CachedRelayDpopToken, DpopKeyPair, HostCloudLinkState, PersistedCloudAccount,
-    RELAY_SCOPE_CONNECT, RELAY_SCOPE_STATUS, T3ConnectConfig, clerk_mint_relay_jwt, expires_after,
+    RELAY_SCOPE_CONNECT, RELAY_SCOPE_STATUS, T3ConnectConfig, TokenDeadline, clerk_mint_relay_jwt,
     is_permanent_connect_auth_error, is_transient_connect_error, read_http_body_bounded,
     read_json_bounded, relay_connect_environment,
     relay_create_environment_link_challenge, relay_exchange_dpop_token, relay_link_environment,
@@ -583,6 +583,7 @@ pub(super) fn exchange_pairing_code(
     Ok(parsed.access_token)
 }
 
+#[derive(Debug)]
 pub(super) enum DpopExchangeError {
     ApprovalPending,
     /// Permanent authorization/configuration failure (revoked session, 401/403, unlinked host,
@@ -1978,7 +1979,7 @@ impl ConnectLogin {
                 account: self.account.clone(),
                 environment_id: self.environment_id.clone(),
                 label,
-                expires_at: expires_after(lasts),
+                expires_at: TokenDeadline::after(lasts),
             }),
         }
     }
@@ -2184,6 +2185,12 @@ pub(super) fn try_t3_connect_route(
     }
 }
 
+fn is_rejected_relay_dpop_token(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid_bearer") || lower.contains("http 401")
+}
+
+/// Returns `(relay_dpop_token, from_cache)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn obtain_relay_dpop_token(
     relay_agent: &ureq::Agent,
@@ -2195,14 +2202,18 @@ pub(super) fn obtain_relay_dpop_token(
     force_refresh: bool,
     existing_clerk_jwt: Option<&str>,
     sink: &EventSink,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let required_scope = format!("{RELAY_SCOPE_STATUS} {RELAY_SCOPE_CONNECT}");
+    let issuer = cfg.relay_url.trim_end_matches('/');
     if !force_refresh
         && let Some(entry) = cache.as_ref()
         && entry.scope == required_scope
-        && entry.expires_at > Instant::now() + Duration::from_secs(120)
+        && entry.relay_url == issuer
+        && entry.dpop_thumbprint == dpop_key.thumbprint()
+        && entry.account_id == account.account_id
+        && entry.expires_at.is_valid_with_leeway(Duration::from_secs(120))
     {
-        return Ok(entry.access_token.clone());
+        return Ok((entry.access_token.clone(), true));
     }
 
     let minted_jwt;
@@ -2214,16 +2225,17 @@ pub(super) fn obtain_relay_dpop_token(
         minted_jwt.as_str()
     };
 
-    let exchanged = relay_exchange_dpop_token(
+    let mut exchanged = relay_exchange_dpop_token(
         relay_agent,
         &cfg.relay_url,
         clerk_jwt,
         &required_scope,
         dpop_key,
     )?;
+    exchanged.account_id = account.account_id.clone();
     let token = exchanged.access_token.clone();
     *cache = Some(exchanged);
-    Ok(token)
+    Ok((token, false))
 }
 
 /// Mints a host session for `login`: the relay's route, the login for it, and what to cache.
@@ -2289,7 +2301,7 @@ pub(super) fn mint_t3_connect_host_session_ex(
         .transpose()
         .map_err(DpopExchangeError::Revoked)?;
 
-    let relay_token = obtain_relay_dpop_token(
+    let (relay_token, used_cached_relay_token) = obtain_relay_dpop_token(
         relay_agent,
         cfg,
         account,
@@ -2310,13 +2322,17 @@ pub(super) fn mint_t3_connect_host_session_ex(
         dpop_key,
     ) {
         Ok(b) => b,
-        Err(first_err) if !force_refresh_relay_token => {
-            // Only re-mint the relay token on non-network failures (e.g. early token expiry).
+        Err(first_err)
+            if !force_refresh_relay_token
+                && (used_cached_relay_token || is_rejected_relay_dpop_token(&first_err)) =>
+        {
+            // Only re-mint the relay token on non-transient failures (e.g. expired or rotated
+            // relay DPoP token returning HTTP 401: invalid_bearer).
             if is_transient_connect_error(&first_err) {
                 return Err(DpopExchangeError::Transient(first_err));
             }
             *relay_cache = None;
-            let fresh_token = obtain_relay_dpop_token(
+            let (fresh_token, _) = obtain_relay_dpop_token(
                 relay_agent,
                 cfg,
                 account,
@@ -2327,7 +2343,7 @@ pub(super) fn mint_t3_connect_host_session_ex(
                 None,
                 sink,
             )
-            .map_err(|_| DpopExchangeError::from_error_message(first_err))?;
+            .map_err(DpopExchangeError::from_error_message)?;
             relay_connect_environment(
                 relay_agent,
                 &cfg.relay_url,

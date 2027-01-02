@@ -36,7 +36,7 @@ use crate::protocol::{
     extract_queued_runs_and_active, extract_steered_message_ids, extract_timeline_with_runs,
     is_byte_windowed_stream, server_config_snapshot_digest,
 };
-use crate::t3_connect::{DpopKeyPair, PersistedCloudAccount, T3ConnectConfig};
+use crate::t3_connect::{DpopKeyPair, PersistedCloudAccount, T3ConnectConfig, TokenDeadline};
 
 use self::browser_stream::{BrowserStream, Login};
 use self::http::{UpgradedTransport, set_nonblocking, set_read_timeout};
@@ -466,7 +466,7 @@ pub(super) struct T3ConnectSessionContext {
     pub(super) account: PersistedCloudAccount,
     pub(super) environment_id: String,
     pub(super) label: String,
-    pub(super) expires_at: Instant,
+    pub(super) expires_at: TokenDeadline,
 }
 
 #[derive(Clone, Debug)]

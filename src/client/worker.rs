@@ -4,7 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tungstenite::Message;
@@ -904,8 +904,8 @@ pub(super) fn worker_loop(
     let mut active_ssh_target: Option<SshTunnelTarget> = None;
     let mut pending_connect_retry: Option<PendingConnectRetryState> = None;
     let connect_cfg = T3ConnectConfig::default();
-    let relay_agent = make_relay_http_agent(12);
-    let status_agent = make_relay_http_agent(3);
+    let mut relay_agent = make_relay_http_agent(12);
+    let mut status_agent = make_relay_http_agent(3);
     let mut latest_cloud_client_token: Option<String> = None;
     let mut relay_dpop_cache: Option<CachedRelayDpopToken> = None;
     let mut next_cmd: Option<ClientCommand> = None;
@@ -1283,7 +1283,7 @@ pub(super) fn worker_loop(
                             // Emit environment list immediately so UI and worker aren't blocked by offline hosts.
                             sink.emit(ClientEvent::CloudEnvironmentsLoaded(envs.clone()));
                             if !envs.is_empty()
-                                && let Ok(dpop_tok) = obtain_relay_dpop_token(
+                                && let Ok((dpop_tok, _)) = obtain_relay_dpop_token(
                                     &relay_agent,
                                     &connect_cfg,
                                     &mut account,
@@ -1568,6 +1568,10 @@ pub(super) fn worker_loop(
                 }
                 ClientCommand::UseCloudToken(token) => latest_cloud_client_token = Some(token),
                 ClientCommand::WakeProbe => {
+                    // Drop any pooled pre-sleep sockets to Clerk/Relay so wake renewals never
+                    // fail on stale keep-alive sockets.
+                    relay_agent = make_relay_http_agent(12);
+                    status_agent = make_relay_http_agent(3);
                     if let Some(s) = session.as_mut() {
                         s.renewal_attempts = 0;
                         s.renewal_retry_at = None;
@@ -4952,11 +4956,12 @@ pub(super) fn worker_loop(
         let mut drop_revoked_session = false;
         if let Some(s) = session.as_mut() {
             let now = Instant::now();
+            let mut renewal_failed_transiently = false;
             let needs_connect_renewal = s.renewal_retry_at.is_none_or(|due| now >= due)
                 && matches!(
                     &s.auth,
                     SessionAuth::Dpop { connect, .. }
-                        if now + Duration::from_secs(300) >= connect.expires_at
+                        if !connect.expires_at.is_valid_with_leeway(Duration::from_secs(300))
                 );
             if needs_connect_renewal {
                 match try_renew_t3_connect(
@@ -4974,18 +4979,32 @@ pub(super) fn worker_loop(
                     }
                     RenewOutcome::ApprovalPending => drop_revoked_session = true,
                     RenewOutcome::Revoked(err) => {
-                        drop_revoked_session = true;
-                        sink.emit(ClientEvent::SessionRevoked(format!(
-                            "T3 Connect session expired and could not be renewed through relay ({err})."
-                        )));
+                        if try_failover_session_routes(
+                            s,
+                            &relay_agent,
+                            &connect_cfg,
+                            &mut latest_cloud_client_token,
+                            &mut relay_dpop_cache,
+                            &mut ssh_manager,
+                            &mut active_ssh_target,
+                            &sink,
+                        ) {
+                            probe_gen = probe_gen.wrapping_add(1);
+                        } else {
+                            drop_revoked_session = true;
+                            sink.emit(ClientEvent::SessionRevoked(format!(
+                                "T3 Connect session expired and could not be renewed through relay ({err})."
+                            )));
+                        }
                     }
                     RenewOutcome::Transient(_) => {
                         // Wi-Fi offline or relay temporarily unreachable: NEVER drop or revoke the
                         // session! Keep the workspace open and retry renewal with exponential backoff.
+                        renewal_failed_transiently = true;
                         s.schedule_renewal_retry();
                         let expired_already = matches!(
                             &s.auth,
-                            SessionAuth::Dpop { connect, .. } if Instant::now() >= connect.expires_at
+                            SessionAuth::Dpop { connect, .. } if connect.expires_at.is_expired()
                         );
                         if expired_already && s.ws.is_some() {
                             if let Some(mut ws) = s.ws.take() {
@@ -5004,8 +5023,9 @@ pub(super) fn worker_loop(
                 && Instant::now() >= due
             {
                 s.reconnect_at = None;
-                // Rebuild the pooled HTTP agent so stale pre-sleep sockets never hang reconnects.
+                // Rebuild pooled HTTP agents so stale pre-sleep sockets never hang or fail reconnects.
                 s.agent = build_http_agent(5, 30);
+                relay_agent = make_relay_http_agent(12);
                 let mut identity_ok = fetch_descriptor_fresh(&s.base_url)
                     .map(|d| d.environment_id == s.environment_id)
                     .unwrap_or(false);
@@ -5030,8 +5050,10 @@ pub(super) fn worker_loop(
                 // Skip this when on an unreachable direct LAN T3 Connect route with fallback routes
                 // so we fail over straight to Relay without probing the dead LAN IP twice.
                 let prefer_route_failover = s.ws_base_url.is_none() && s.routes.len() > 1;
+                let mut failed_over_on_renew = false;
                 if !identity_ok
                     && !prefer_route_failover
+                    && !renewal_failed_transiently
                     && matches!(s.auth, SessionAuth::Dpop { .. })
                 {
                     match try_renew_t3_connect(
@@ -5048,15 +5070,29 @@ pub(super) fn worker_loop(
                         }
                         RenewOutcome::ApprovalPending => drop_revoked_session = true,
                         RenewOutcome::Revoked(err) => {
-                            drop_revoked_session = true;
-                            sink.emit(ClientEvent::SessionRevoked(format!(
-                                "T3 Connect session revoked during reconnect ({err})."
-                            )));
+                            if try_failover_session_routes(
+                                s,
+                                &relay_agent,
+                                &connect_cfg,
+                                &mut latest_cloud_client_token,
+                                &mut relay_dpop_cache,
+                                &mut ssh_manager,
+                                &mut active_ssh_target,
+                                &sink,
+                            ) {
+                                probe_gen = probe_gen.wrapping_add(1);
+                                failed_over_on_renew = true;
+                            } else {
+                                drop_revoked_session = true;
+                                sink.emit(ClientEvent::SessionRevoked(format!(
+                                    "T3 Connect session revoked during reconnect ({err})."
+                                )));
+                            }
                         }
                         RenewOutcome::Transient(_) => {}
                     }
                 }
-                if !drop_revoked_session && identity_ok {
+                if !drop_revoked_session && !failed_over_on_renew && identity_ok {
                     // On modern servers that support `resumeFrom`, check/load the gzipped HTTP
                     // shell snapshot concurrently with `open_websocket` so large disconnect gaps
                     // catch up during the WS handshake instead of ping-ponging through
@@ -5189,7 +5225,7 @@ pub(super) fn worker_loop(
                             }
                         }
                     }
-                } else if !drop_revoked_session {
+                } else if !drop_revoked_session && !failed_over_on_renew {
                     if try_failover_session_routes(
                         s,
                         &relay_agent,
@@ -5392,13 +5428,14 @@ fn next_ws_wait_timeout(s: &Session, now: Instant) -> Duration {
     }
     if let Some(retry) = s.renewal_retry_at {
         deadline = deadline.min(retry);
-    }
-    if let super::SessionAuth::Dpop { connect, .. } = &s.auth {
-        let renew_at = connect
+    } else if let super::SessionAuth::Dpop { connect, .. } = &s.auth {
+        let renew_in = connect
             .expires_at
-            .checked_sub(Duration::from_secs(300))
-            .unwrap_or(now);
-        deadline = deadline.min(renew_at);
+            .remaining_at(now, SystemTime::now())
+            .saturating_sub(Duration::from_secs(300));
+        if let Some(renew_at) = now.checked_add(renew_in) {
+            deadline = deadline.min(renew_at);
+        }
     }
     let mut wait = deadline.saturating_duration_since(now);
     if !s.outbox_is_empty() {

@@ -445,18 +445,57 @@ pub(crate) fn token_ttl(expires_in: u64) -> Duration {
     Duration::from_secs(expires_in.clamp(60, MAX_TOKEN_TTL_SECS))
 }
 
-/// When something good for `ttl` from now runs out. Adding a server's number to an `Instant`
-/// unchecked panics when it is large enough.
-pub(crate) fn expires_after(ttl: Duration) -> Instant {
-    let now = Instant::now();
-    now.checked_add(ttl.min(Duration::from_secs(MAX_TOKEN_TTL_SECS))).unwrap_or(now)
+/// Expiration deadline for a server-issued OAuth/DPoP token, tracked against both monotonic
+/// uptime (`Instant`) and wall-clock time (`SystemTime`).
+///
+/// On macOS, `Instant` (`mach_absolute_time` / `CLOCK_UPTIME_RAW`) pauses while the machine
+/// sleeps, whereas JWT `exp` claims expire in wall-clock time. Taking the earlier of both
+/// clocks ensures a waking laptop immediately treats elapsed tokens as expired, while monotonic
+/// time still bounds token lifetime if the wall clock steps backward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenDeadline {
+    pub monotonic: Instant,
+    pub wall: SystemTime,
+}
+
+impl TokenDeadline {
+    pub fn after(ttl: Duration) -> Self {
+        let bounded = ttl.min(Duration::from_secs(MAX_TOKEN_TTL_SECS));
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        Self {
+            monotonic: now_mono.checked_add(bounded).unwrap_or(now_mono),
+            wall: now_wall.checked_add(bounded).unwrap_or(now_wall),
+        }
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.remaining_at(Instant::now(), SystemTime::now())
+    }
+
+    pub fn remaining_at(&self, now_mono: Instant, now_wall: SystemTime) -> Duration {
+        let mono_rem = self.monotonic.saturating_duration_since(now_mono);
+        let wall_rem = self.wall.duration_since(now_wall).unwrap_or(Duration::ZERO);
+        mono_rem.min(wall_rem)
+    }
+
+    pub fn is_valid_with_leeway(&self, leeway: Duration) -> bool {
+        self.remaining() > leeway
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.remaining().is_zero()
+    }
 }
 
 #[derive(Clone)]
 pub struct CachedRelayDpopToken {
     pub access_token: String,
-    pub expires_at: Instant,
+    pub expires_at: TokenDeadline,
     pub scope: String,
+    pub relay_url: String,
+    pub dpop_thumbprint: String,
+    pub account_id: String,
 }
 
 impl std::fmt::Debug for CachedRelayDpopToken {
@@ -465,6 +504,9 @@ impl std::fmt::Debug for CachedRelayDpopToken {
             .field("access_token", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
             .field("scope", &self.scope)
+            .field("relay_url", &self.relay_url)
+            .field("dpop_thumbprint", &self.dpop_thumbprint)
+            .field("account_id", &self.account_id)
             .finish()
     }
 }
@@ -478,6 +520,53 @@ pub fn make_relay_http_agent(read_timeout_secs: u64) -> ureq::Agent {
         .build()
 }
 
+pub fn make_fresh_relay_http_agent(read_timeout_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .max_idle_connections(0)
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(read_timeout_secs))
+        .timeout_write(Duration::from_secs(10))
+        .build()
+}
+
+fn is_stale_keepalive_error(err: &ureq::Error) -> bool {
+    let ureq::Error::Transport(t) = err else {
+        return false;
+    };
+    t.kind() == ureq::ErrorKind::Io
+        && std::error::Error::source(t)
+            .and_then(|s| s.downcast_ref::<io::Error>())
+            .is_none_or(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionAborted
+                )
+            })
+}
+
+/// Runs an idempotent Clerk/Relay HTTP request against `agent`, transparently redialing once on a
+/// fresh non-pooling agent when `ureq` 2.x hits a dead pooled keep-alive socket (for example after
+/// system sleep or idle timeouts, since `ureq` 2.x never auto-retries `POST` on closed sockets).
+/// The closure constructs fresh request headers (including single-use DPoP proofs) per attempt.
+fn call_with_fresh_keepalive_retry(
+    agent: &ureq::Agent,
+    read_timeout_secs: u64,
+    send: impl Fn(&ureq::Agent) -> Result<Result<ureq::Response, ureq::Error>, String>,
+) -> Result<Result<ureq::Response, ureq::Error>, String> {
+    match send(agent)? {
+        Ok(resp) => Ok(Ok(resp)),
+        Err(err) if is_stale_keepalive_error(&err) => {
+            let fresh = make_fresh_relay_http_agent(read_timeout_secs);
+            send(&fresh)
+        }
+        Err(err) => Ok(Err(err)),
+    }
+}
+
 const PERMANENT_ERROR_NEEDLES: &[&str] = &[
     "http 400", "http 401", "http 403", "http 404", "security block", "mismatch",
     "sign in to t3 connect", "unauthorized", "forbidden", "invalid_grant", "session_not_found",
@@ -489,8 +578,9 @@ const TRANSIENT_ERROR_NEEDLES: &[&str] = &[
     "failed to lookup address", "nodename nor servname", "temporary failure in name resolution",
     "dns", "connection refused", "connection reset", "connection aborted", "connect failed",
     "broken pipe", "unexpected eof", "timed out", "timeout", "transport", "offline",
-    "http 429", "http 500", "http 502", "http 503", "http 504",
+    "http 408", "http 429", "http 500", "http 502", "http 503", "http 504",
     "http 520", "http 521", "http 522", "http 523", "http 524", "http 525", "http 526", "http 530",
+    "managed_endpoint_allocation_not_ready",
     "tunnel unreachable", "could not reach", "io error", "tls",
 ];
 
@@ -499,6 +589,11 @@ const TRANSIENT_ERROR_NEEDLES: &[&str] = &[
 /// opposed to a transient offline/network/DNS/tunnel glitch.
 pub fn is_permanent_connect_auth_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
+    // Matches upstream `client-runtime/src/connection/errors.ts`: relay returns HTTP 403 with
+    // `managed_endpoint_allocation_not_ready` while a host is still swapping in a new tunnel.
+    if lower.contains("managed_endpoint_allocation_not_ready") {
+        return false;
+    }
     PERMANENT_ERROR_NEEDLES.iter().any(|n| lower.contains(n))
 }
 
@@ -566,6 +661,28 @@ fn clerk_error_message(err: ureq::Error) -> String {
                     .and_then(Value::as_str)
             {
                 return redact_sensitive_text(msg);
+            }
+            redact_sensitive_text(&format!("Clerk auth failed (HTTP {code})"))
+        }
+        ureq::Error::Transport(t) => {
+            redact_sensitive_text(&format!("Network error contacting Clerk: {t}"))
+        }
+    }
+}
+
+/// Preserves the HTTP status code on background Clerk session-token failures so transient 429/5xx
+/// responses are retried and genuine 401/403/404 responses surface the real Clerk reason.
+fn clerk_session_error_message(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            if let Ok(v) = read_json_bounded::<Value>(resp, MAX_CONNECT_JSON_BYTES)
+                && let Some(msg) = v
+                    .pointer("/errors/0/long_message")
+                    .or_else(|| v.pointer("/errors/0/message"))
+                    .or_else(|| v.pointer("/errors/0/code"))
+                    .and_then(Value::as_str)
+            {
+                return redact_sensitive_text(&format!("Clerk auth failed (HTTP {code}: {msg})"));
             }
             redact_sensitive_text(&format!("Clerk auth failed (HTTP {code})"))
         }
@@ -684,6 +801,7 @@ fn relay_post_bearer_json(
         .map_err(|e| relay_error_message(action, e))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay_post_dpop(
     agent: &ureq::Agent,
     relay_url: &str,
@@ -691,18 +809,21 @@ fn relay_post_dpop(
     relay_dpop_token: &str,
     dpop_key: &DpopKeyPair,
     payload: Option<Value>,
+    read_timeout_secs: u64,
     action: &str,
 ) -> Result<ureq::Response, String> {
     let url = format!("{}{path}", relay_url.trim_end_matches('/'));
-    let proof = dpop_key.create_proof("POST", &url, Some(relay_dpop_token))?;
-    let req = agent
-        .post(&url)
-        .set("Authorization", &format!("DPoP {relay_dpop_token}"))
-        .set("DPoP", &proof);
-    match payload {
-        Some(body) => req.send_json(body),
-        None => req.call(),
-    }
+    call_with_fresh_keepalive_retry(agent, read_timeout_secs, |active_agent| {
+        let proof = dpop_key.create_proof("POST", &url, Some(relay_dpop_token))?;
+        let req = active_agent
+            .post(&url)
+            .set("Authorization", &format!("DPoP {relay_dpop_token}"))
+            .set("DPoP", &proof);
+        Ok(match payload.as_ref() {
+            Some(body) => req.send_json(body.clone()),
+            None => req.call(),
+        })
+    })?
     .map_err(|e| relay_error_message(action, e))
 }
 
@@ -878,11 +999,13 @@ pub fn clerk_mint_relay_jwt(
         "{}/v1/client/sessions/{}/tokens/{}?_is_native=true",
         cfg.clerk_frontend_api, account.session_id, cfg.clerk_jwt_template
     );
-    let resp = agent
-        .post(&url)
-        .set("Authorization", &account.client_token)
-        .call()
-        .map_err(clerk_error_message)?;
+    let resp = call_with_fresh_keepalive_retry(agent, 12, |active_agent| {
+        Ok(active_agent
+            .post(&url)
+            .set("Authorization", &account.client_token)
+            .call())
+    })?
+    .map_err(clerk_session_error_message)?;
 
     let header_token = extract_clerk_auth_header(&resp, &account.client_token);
     let rotated = (header_token != account.client_token).then_some(header_token);
@@ -927,11 +1050,13 @@ pub fn relay_list_environments(
     clerk_jwt: &str,
 ) -> Result<Vec<RelayEnvironmentRecord>, String> {
     let url = format!("{}/v1/environments", relay_url.trim_end_matches('/'));
-    let resp = agent
-        .get(&url)
-        .set("Authorization", &format!("Bearer {clerk_jwt}"))
-        .call()
-        .map_err(|e| relay_error_message("list T3 Connect environments", e))?;
+    let resp = call_with_fresh_keepalive_retry(agent, 12, |active_agent| {
+        Ok(active_agent
+            .get(&url)
+            .set("Authorization", &format!("Bearer {clerk_jwt}"))
+            .call())
+    })?
+    .map_err(|e| relay_error_message("list T3 Connect environments", e))?;
     let body: Value = read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
         .map_err(|e| format!("Invalid relay environments payload: {e}"))?;
     let envs = body
@@ -952,28 +1077,33 @@ pub fn relay_exchange_dpop_token(
 ) -> Result<CachedRelayDpopToken, String> {
     let issuer = relay_url.trim_end_matches('/');
     let url = format!("{issuer}/v1/client/dpop-token");
-    let proof = dpop_key.create_proof("POST", &url, None)?;
-    let resp = agent
-        .post(&url)
-        .set("DPoP", &proof)
-        .send_form(&[
-            ("grant_type", TOKEN_EXCHANGE_GRANT_TYPE),
-            ("subject_token", clerk_jwt),
-            ("subject_token_type", RELAY_JWT_SUBJECT_TOKEN_TYPE),
-            ("requested_token_type", ACCESS_TOKEN_TYPE),
-            ("resource", issuer),
-            ("scope", scope),
-            ("client_id", RELAY_CLIENT_ID),
-        ])
-        .map_err(|e| relay_error_message("relay DPoP token exchange", e))?;
+    let resp = call_with_fresh_keepalive_retry(agent, 12, |active_agent| {
+        let proof = dpop_key.create_proof("POST", &url, None)?;
+        Ok(active_agent
+            .post(&url)
+            .set("DPoP", &proof)
+            .send_form(&[
+                ("grant_type", TOKEN_EXCHANGE_GRANT_TYPE),
+                ("subject_token", clerk_jwt),
+                ("subject_token_type", RELAY_JWT_SUBJECT_TOKEN_TYPE),
+                ("requested_token_type", ACCESS_TOKEN_TYPE),
+                ("resource", issuer),
+                ("scope", scope),
+                ("client_id", RELAY_CLIENT_ID),
+            ]))
+    })?
+    .map_err(|e| relay_error_message("relay DPoP token exchange", e))?;
 
     let parsed: RelayDpopTokenResponse = read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
         .map_err(|e| format!("Invalid relay DPoP token response: {e}"))?;
 
     Ok(CachedRelayDpopToken {
         access_token: parsed.access_token,
-        expires_at: expires_after(token_ttl(parsed.expires_in)),
+        expires_at: TokenDeadline::after(token_ttl(parsed.expires_in)),
         scope: scope.to_owned(),
+        relay_url: issuer.to_owned(),
+        dpop_thumbprint: dpop_key.thumbprint().to_owned(),
+        account_id: String::new(),
     })
 }
 
@@ -992,6 +1122,7 @@ pub fn relay_check_environment_status(
         relay_dpop_token,
         dpop_key,
         None,
+        3,
         "T3 Connect environment status",
     )
     .ok()?;
@@ -1017,6 +1148,7 @@ pub fn relay_connect_environment(
             "clientKeyThumbprint": dpop_key.thumbprint(),
             "clientProofKeyThumbprint": dpop_key.thumbprint(),
         })),
+        12,
         "T3 Connect environment bootstrap",
     )?;
     read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
@@ -1093,12 +1225,40 @@ mod tests {
         assert_eq!(token_ttl(3600), Duration::from_secs(3600));
         assert_eq!(token_ttl(u64::MAX), Duration::from_secs(86_400));
 
-        let now = Instant::now();
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
         for ttl in [token_ttl(u64::MAX), Duration::from_millis(u64::MAX), Duration::MAX] {
-            let at = expires_after(ttl);
-            assert!(at > now, "a long lifetime is still one");
-            assert!(at <= Instant::now() + Duration::from_secs(86_400));
+            let at = TokenDeadline::after(ttl);
+            assert!(at.monotonic > now_mono, "a long lifetime is still one");
+            assert!(at.monotonic <= Instant::now() + Duration::from_secs(86_400));
+            assert!(at.wall > now_wall, "wall-clock deadline advances with TTL");
+            assert!(at.wall <= SystemTime::now() + Duration::from_secs(86_400));
         }
+
+        // Simulating macOS sleep: monotonic `Instant` barely moved while wall clock jumped past TTL.
+        let base_mono = Instant::now();
+        let base_wall = SystemTime::now();
+        let deadline = TokenDeadline {
+            monotonic: base_mono + Duration::from_secs(1800),
+            wall: base_wall + Duration::from_secs(1800),
+        };
+        assert_eq!(
+            deadline.remaining_at(
+                base_mono + Duration::from_secs(5),
+                base_wall + Duration::from_secs(3600),
+            ),
+            Duration::ZERO,
+            "wall-clock sleep past TTL must immediately expire the token"
+        );
+        // Simulating backward wall-clock jump (NTP step): monotonic clock still bounds TTL.
+        assert_eq!(
+            deadline.remaining_at(
+                base_mono + Duration::from_secs(1800),
+                base_wall - Duration::from_secs(3600),
+            ),
+            Duration::ZERO,
+            "backward wall-clock step must never extend token lifetime past monotonic TTL"
+        );
     }
 
     #[test]
@@ -1222,6 +1382,19 @@ mod tests {
             "HTTP 503: tunnel temporarily unavailable"
         ));
         assert!(is_transient_connect_error("Timed out connecting to host"));
+        assert!(is_transient_connect_error("HTTP 408: Request Timeout"));
+        assert!(is_transient_connect_error(
+            "T3 Connect environment bootstrap failed (HTTP 403: managed_endpoint_allocation_not_ready)"
+        ));
+        assert!(!is_permanent_connect_auth_error(
+            "T3 Connect environment bootstrap failed (HTTP 403: managed_endpoint_allocation_not_ready)"
+        ));
+        assert!(is_transient_connect_error(
+            "Clerk auth failed (HTTP 429: Too many requests)"
+        ));
+        assert!(is_permanent_connect_auth_error(
+            "Clerk auth failed (HTTP 401: Unable to authenticate)"
+        ));
         assert!(!is_transient_connect_error(
             "HTTP 401: Unauthorized session token"
         ));
@@ -1231,5 +1404,112 @@ mod tests {
         assert!(!is_transient_connect_error(
             "Environment identity mismatch"
         ));
+    }
+
+    #[test]
+    fn stale_keepalive_post_recovers_on_fresh_socket_with_new_dpop_proof() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let seen_jtis: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_jtis_srv = Arc::clone(&seen_jtis);
+
+        let srv = thread::spawn(move || {
+            let read_req = |stream: &mut std::net::TcpStream| -> Option<(String, Option<String>)> {
+                let mut reader = BufReader::new(stream.try_clone().ok()?);
+                let mut line = String::new();
+                if reader.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                let mut content_len = 0usize;
+                let mut dpop_jti = None;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).ok()? == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("dpop") {
+                            let parts: Vec<&str> = v.trim().split('.').collect();
+                            if parts.len() == 3
+                                && let Ok(bytes) = B64_URL.decode(parts[1])
+                                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                            {
+                                dpop_jti = val.get("jti").and_then(Value::as_str).map(str::to_owned);
+                            }
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                Some((line, dpop_jti))
+            };
+
+            // Conn 1: serve a keep-alive GET /v1/environments, then abruptly close before
+            // replying to the reused keep-alive POST /v1/environments/env-1/connect.
+            let (mut s1, _) = listener.accept().expect("accept conn 1");
+            let _ = read_req(&mut s1);
+            let body1 = br#"{"environments":[]}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body1.len()
+            );
+            s1.write_all(resp1.as_bytes()).unwrap();
+            s1.write_all(body1).unwrap();
+            s1.flush().unwrap();
+            if let Some((_, Some(jti))) = read_req(&mut s1) {
+                seen_jtis_srv.lock().unwrap().push(jti);
+            }
+            drop(s1);
+
+            // Conn 2: fresh redial from `call_with_fresh_keepalive_retry` must succeed with a new jti.
+            let (mut s2, _) = listener.accept().expect("accept conn 2");
+            if let Some((_, Some(jti))) = read_req(&mut s2) {
+                seen_jtis_srv.lock().unwrap().push(jti);
+            }
+            let body2 = serde_json::to_vec(&json!({
+                "environmentId": "env-1",
+                "endpoint": {
+                    "httpBaseUrl": "https://host.t3coderelay.com",
+                    "wsBaseUrl": "wss://host.t3coderelay.com/ws",
+                    "providerKind": "cloudflare_tunnel"
+                },
+                "credential": "boot-cred-1"
+            }))
+            .unwrap();
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body2.len()
+            );
+            s2.write_all(resp2.as_bytes()).unwrap();
+            s2.write_all(&body2).unwrap();
+            s2.flush().unwrap();
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let agent = make_relay_http_agent(5);
+        let key = Arc::new(DpopKeyPair::generate().expect("dpop key"));
+
+        // Seed `agent`'s keep-alive pool with conn 1.
+        let envs = relay_list_environments(&agent, &base, "clerk-jwt").expect("list envs");
+        assert!(envs.is_empty());
+
+        // POST on the stale keep-alive socket must transparently retry on a fresh socket.
+        let boot = relay_connect_environment(&agent, &base, "relay-tok", "env-1", &key)
+            .expect("stale keep-alive POST should recover cleanly");
+        assert_eq!(boot.credential, "boot-cred-1");
+        srv.join().expect("server thread finished");
+
+        let jtis = seen_jtis.lock().unwrap();
+        assert_eq!(jtis.len(), 2, "expected initial attempt + fresh retry");
+        assert_ne!(jtis[0], jtis[1], "retry must sign a fresh single-use DPoP jti");
     }
 }
