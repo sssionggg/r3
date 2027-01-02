@@ -6168,13 +6168,18 @@ impl AppState {
     }
 
     /// Whether a text input owned by the topmost Hub Slide-Over Sheet currently has focus
-    /// (native focused-server `"composer-input"` or remote-server `"master-sheet-reply-input"`).
+    /// (native focused-server `"composer-input"`, remote-server `"master-sheet-reply-input"`, or
+    /// PR sheet `"pr-thread-input"`).
     pub fn is_master_sheet_input_focused(&self) -> bool {
         if !self.is_master_page_active() || self.master_feed.sheet_stack.is_empty() {
             return false;
         }
         if self.is_master_focused_thread_chat_sheet_open() {
             self.composer.focused
+        } else if self.master_top_sheet_pr().is_some() {
+            self.active_pr_view
+                .as_ref()
+                .is_some_and(|v| v.message_input.focused)
         } else {
             self.master_feed.is_sheet_reply_focused()
         }
@@ -6186,6 +6191,9 @@ impl AppState {
     pub(crate) fn blur_master_composers(&mut self) {
         self.master.input.focused = false;
         self.composer.focused = false;
+        if let Some(view) = self.active_pr_view.as_mut() {
+            view.message_input.focused = false;
+        }
         self.pending_focus_composer = false;
         self.pending_focus_composer_passes = 0;
         for layer in &mut self.master_feed.sheet_stack {
@@ -6194,7 +6202,12 @@ impl AppState {
         if self.active_modal == ActiveModal::None
             || matches!(
                 self.pending_focus_key.as_deref(),
-                Some(super::MASTER_INPUT_KEY | "composer-input" | "master-sheet-reply-input")
+                Some(
+                    super::MASTER_INPUT_KEY
+                        | "composer-input"
+                        | "master-sheet-reply-input"
+                        | super::PR_COMPOSER_INPUT_KEY
+                )
             )
         {
             self.pending_focus_key = None;

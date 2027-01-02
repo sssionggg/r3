@@ -889,6 +889,8 @@ impl AppState {
         let attached = self.master.attachments.iter_mut();
         if let Some(att) = attached
             .chain(self.master_feed.new_work.attachments.iter_mut())
+            .chain(self.active_pr_view.iter_mut().flat_map(|v| &mut v.message_attachments))
+            .chain(self.cached_pr_views.values_mut().flat_map(|v| &mut v.message_attachments))
             .chain(
                 self.other_servers
                     .list_mut()

@@ -2163,6 +2163,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let master_popover_was_open = s.master.mention_open
                 || s.master.switch_menu_open
                 || s.is_master_model_picker_open();
+            let pr_model_picker_was_open = s.is_pr_composer_model_picker_open();
             let was_composer_popover = s.model_picker_open || s.composer_stash_menu_open;
             let keep_unfocused_sheet_triage = s.is_master_page_active()
                 && !s.master_feed.sheet_stack.is_empty()
@@ -2170,7 +2171,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 && !was_composer_popover;
             s.side_chat_model_picker_thread = None;
             s.close_modals();
-            if master_popover_was_open && s.is_master_surface_visible() {
+            if pr_model_picker_was_open && s.is_active_pr_on_screen() {
+                if let Some(view) = s.active_pr_view.as_mut() {
+                    view.message_input.focused = true;
+                }
+                s.pending_focus_key = Some(super::PR_COMPOSER_INPUT_KEY.to_owned());
+            } else if master_popover_was_open && s.is_master_surface_visible() {
                 s.master.input.focused = true;
                 s.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
             } else if !keep_unfocused_sheet_triage
@@ -2400,12 +2406,23 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('d') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if cfg!(target_os = "macos")
-            && !tx.key_repeat()
-            && (s.is_chat_composer_on_screen() || s.is_master_surface_visible())
-            && s.can("orchestration:operate")
-        {
-            s.toggle_speech_dictation();
+        if cfg!(target_os = "macos") && !tx.key_repeat() {
+            if s.is_active_pr_on_screen()
+                && (s
+                    .active_pr_view
+                    .as_ref()
+                    .is_some_and(|v| v.message_input.focused)
+                    || (!s.is_chat_composer_on_screen() && !s.is_master_surface_visible()))
+            {
+                let env = s.active_pr_view.as_ref().and_then(|v| v.environment_id.as_deref());
+                if s.env_can(env, "orchestration:operate") {
+                    s.toggle_pr_composer_speech_dictation();
+                }
+            } else if (s.is_chat_composer_on_screen() || s.is_master_surface_visible())
+                && s.can("orchestration:operate")
+            {
+                s.toggle_speech_dictation();
+            }
         }
         return true;
     }
@@ -2668,12 +2685,20 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('m') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if s.is_chat_composer_on_screen() {
             s.toggle_model_picker();
+        } else if s.is_active_pr_on_screen() {
+            s.toggle_pr_composer_model_picker();
+            s.apply_pending_layout_effects(tx);
         }
         return true;
     }
     if ev.is_command('e') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_chat_composer_on_screen() && !tx.key_repeat() {
-            s.toggle_model_picker();
+        if !tx.key_repeat() {
+            if s.is_chat_composer_on_screen() {
+                s.toggle_model_picker();
+            } else if s.is_active_pr_on_screen() {
+                s.toggle_pr_composer_model_picker();
+                s.apply_pending_layout_effects(tx);
+            }
         }
         return true;
     }
@@ -2699,6 +2724,8 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('a') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if s.is_chat_composer_on_screen() {
             s.toggle_interaction_mode();
+        } else if s.is_active_pr_on_screen() {
+            s.toggle_pr_composer_interaction_mode();
         }
         return true;
     }

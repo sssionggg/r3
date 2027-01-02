@@ -1934,6 +1934,14 @@ impl AppState {
             return false;
         }
         // Neither belongs to the pull request that comes into view.
+        if self.dictating_pr() {
+            self.stop_dictation();
+        }
+        if self.is_pr_composer_model_picker_open() {
+            self.side_chat_model_picker_thread = None;
+            self.model_picker_search.focused = false;
+            self.model_picker_permissions_open = false;
+        }
         self.close_pr_reply();
         self.pr_comment = TextEdit::default();
         self.pr_confirm_merge = None;
@@ -1945,7 +1953,7 @@ impl AppState {
             && self.same_view_env(cached.environment_id.as_deref(), target_env.as_deref())
         {
             cached.prefetched_only = false;
-            if cached.message_input.text.is_empty() {
+            if cached.message_input.text.is_empty() && cached.message_attachments.is_empty() {
                 cached.message_new_thread = false;
             }
             self.active_pr_view = Some(cached);
@@ -2197,6 +2205,14 @@ impl AppState {
     /// Goes back from the pull request to the list, on a page with room for one of them.
     pub fn close_page_pr(&mut self) {
         self.clear_active_tooltip();
+        if self.dictating_pr() {
+            self.stop_dictation();
+        }
+        if self.is_pr_composer_model_picker_open() {
+            self.side_chat_model_picker_thread = None;
+            self.model_picker_search.focused = false;
+            self.model_picker_permissions_open = false;
+        }
         self.pr_page_detail_open = false;
         self.pr_confirm_merge = None;
         self.pr_merge_menu = None;

@@ -127,6 +127,11 @@ pub use recaps::{
     ShareImage, SharePreview, UsageActivity, WorkStats,
 };
 
+/// Synthetic target IDs and element key for the PR detail view's standard composer.
+pub const PR_COMPOSER_MODEL_TARGET: &str = "__pr_composer__";
+pub const PR_COMPOSER_ATTACHMENT_TARGET: &str = "__pr_composer__";
+pub const PR_COMPOSER_INPUT_KEY: &str = "pr-thread-input";
+
 /// Window frame options for the main window: full-size content with explicit `.window_drag()`
 /// regions so AppKit's native titlebar band never competes with `performWindowDragWithEvent:`.
 pub const MAIN_WINDOW_CHROME: rune::Chrome = rune::Chrome {
@@ -4581,6 +4586,9 @@ impl AppState {
     pub fn providers_for_target(&self, target_tid: Option<&str>) -> &[ServerProvider] {
         if target_tid == Some(MASTER_NEW_WORK_MODEL_TARGET) {
             let env = self.master_new_work_env_id();
+            self.providers_for_env(&env)
+        } else if target_tid == Some(PR_COMPOSER_MODEL_TARGET) {
+            let env = self.active_pr_composer_env_id();
             self.providers_for_env(&env)
         } else {
             self.providers.as_slice()

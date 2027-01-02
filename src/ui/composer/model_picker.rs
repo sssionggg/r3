@@ -299,6 +299,10 @@ pub(super) fn render_picker_footer(
                             .master_new_work_model_selection()
                             .option_bool(&opt_id)
                             .unwrap_or(default_val),
+                        Some(tid) if tid == crate::app::PR_COMPOSER_MODEL_TARGET => s
+                            .pr_composer_model_selection()
+                            .option_bool(&opt_id)
+                            .unwrap_or(default_val),
                         Some(tid) if tid == crate::app::MASTER_MODEL_TARGET => s
                             .master_model_selection()
                             .option_bool(&opt_id)
@@ -603,6 +607,9 @@ fn apply_model_choice(
     s.set_thread_model(&id, choice.clone());
     let applied = if id == crate::app::MASTER_NEW_WORK_MODEL_TARGET {
         let sel = s.master_new_work_model_selection();
+        sel.model == choice.model && sel.provider_label() == choice.provider_label()
+    } else if id == crate::app::PR_COMPOSER_MODEL_TARGET {
+        let sel = s.pr_composer_model_selection();
         sel.model == choice.model && sel.provider_label() == choice.provider_label()
     } else if id == crate::app::MASTER_MODEL_TARGET {
         let sel = s.master_model_selection();
@@ -1328,6 +1335,7 @@ pub fn side_chat_model_picker_popover(s: &AppState, side_thread_id: &str, k: &Ki
     let synthetic = match side_thread_id {
         crate::app::MASTER_MODEL_TARGET => Some(s.master_synthetic_shell()),
         crate::app::MASTER_NEW_WORK_MODEL_TARGET => Some(s.master_new_work_synthetic_shell()),
+        crate::app::PR_COMPOSER_MODEL_TARGET => Some(s.pr_composer_synthetic_shell()),
         _ => None,
     };
     let side_thr = synthetic
@@ -1355,6 +1363,23 @@ pub fn master_new_work_model_picker_popover(s: &AppState, compact: bool, k: &Kit
     render_model_picker_popover(
         s,
         Some(crate::app::MASTER_NEW_WORK_MODEL_TARGET),
+        Some(&synthetic),
+        &option_descriptors,
+        compact,
+        k,
+    )
+}
+
+/// 3-pane Model + Reasoning Effort + Speed + Permissions popover for the PR detail composer.
+pub fn pr_composer_model_picker_popover(s: &AppState, compact: bool, k: &Kit) -> El {
+    let synthetic = s.pr_composer_synthetic_shell();
+    let option_descriptors = s.model_option_descriptors_for_target(
+        Some(crate::app::PR_COMPOSER_MODEL_TARGET),
+        Some(&synthetic),
+    );
+    render_model_picker_popover(
+        s,
+        Some(crate::app::PR_COMPOSER_MODEL_TARGET),
         Some(&synthetic),
         &option_descriptors,
         compact,

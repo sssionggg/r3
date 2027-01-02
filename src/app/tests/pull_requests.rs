@@ -184,11 +184,12 @@ fn quoting_blockers_appends_editable_text_and_only_send_starts_a_thread_at_the_p
     assert!(input.text.contains("lint") && input.text.contains("changes requested"));
     assert_eq!(input.text.lines().count(), 4);
     assert!(!disabled(&rt, "pr-thread-send"));
+    assert!(launches(&sent).is_empty());
     press(
         &mut rt,
         Key::Enter,
         Mods {
-            cmd: true,
+            shift: true,
             ..Mods::default()
         },
     );
@@ -287,7 +288,14 @@ fn pr_send_requires_text_and_permission_and_typing_does_not_navigate() {
     settle(&mut rt);
     assert!(disabled(&rt, "pr-thread-send"));
     type_in(&mut rt, "jko");
-    press(&mut rt, Key::Enter, Mods::default());
+    press(
+        &mut rt,
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
     type_in(&mut rt, "more");
     settle(&mut rt);
     assert_eq!(active(&rt).key, OTHER_PR);
@@ -299,6 +307,7 @@ fn pr_send_requires_text_and_permission_and_typing_does_not_navigate() {
     });
     settle(&mut rt);
     assert!(disabled(&rt, "pr-thread-send"));
+    press(&mut rt, Key::Enter, Mods::default());
     rt.click("pr-thread-send");
     settle(&mut rt);
     assert!(launches(&sent).is_empty());
@@ -1443,4 +1452,151 @@ fn single_archived_linked_thread_still_shows_in_status_card_and_opens() {
     click(&mut rt, "pr-page-thread/thr-archived-pr");
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-archived-pr"));
+}
+
+#[test]
+fn pr_standard_composer_submits_on_enter_and_cmd_enter_and_supports_plan_and_model_picker() {
+    let (mut rt, sent) = page(every_method(), 1360.0);
+    assert!(rt.find("pr-thread-card").is_some());
+    assert!(rt.find("pr-thread-tools").is_some());
+    assert!(rt.find("pr-thread-actions").is_some());
+    assert!(rt.find("pr-thread-attach").is_some());
+    assert!(rt.find(&format!("side-chat-plan/{PR_COMPOSER_MODEL_TARGET}")).is_some());
+    assert!(
+        rt.find(&format!("side-chat-model-trigger/{PR_COMPOSER_MODEL_TARGET}"))
+            .is_some()
+    );
+
+    // Toggle Plan mode and open the standard 3-pane model picker anchored to the PR card.
+    click(&mut rt, &format!("side-chat-plan/{PR_COMPOSER_MODEL_TARGET}"));
+    assert_eq!(rt.state.pr_composer_interaction_mode(), "plan");
+    click(&mut rt, &format!("side-chat-model-trigger/{PR_COMPOSER_MODEL_TARGET}"));
+    assert!(rt.state.is_pr_composer_model_picker_open());
+    assert!(rt.find("pr-thread-model-popover").is_some());
+
+    // Pick a specific model and close the picker with Escape.
+    let picked = crate::protocol::ModelSelection::new("codex", "gpt-5.4");
+    rt.update({
+        let picked = picked.clone();
+        move |s, _| s.set_thread_model(PR_COMPOSER_MODEL_TARGET, picked)
+    });
+    settle(&mut rt);
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.is_pr_composer_model_picker_open());
+    assert!(active(&rt).message_input.focused);
+
+    // Return submits the new PR thread carrying the chosen model and Plan mode.
+    type_in(&mut rt, "Plan the rebase");
+    settle(&mut rt);
+    press(&mut rt, Key::Enter, Mods::default());
+    let requests = launches(&sent);
+    let [request] = requests.as_slice() else {
+        panic!("expected one LaunchThread, got {}", requests.len());
+    };
+    assert_eq!(request.initial_prompt.as_deref(), Some("Plan the rebase"));
+    assert_eq!(request.interaction_mode, "plan");
+    assert_eq!(request.model_selection.model, "gpt-5.4");
+    assert_eq!(request.model_selection.provider_label(), "codex");
+    assert!(active(&rt).message_input.text.is_empty());
+
+    // Now the PR targets that linked thread: toggling Plan and submitting with Cmd+Enter
+    // updates the linked thread and sends a follow-up message.
+    let linked_tid = request.thread_id.clone().expect("launched thread id");
+    commands(&sent);
+    click(&mut rt, &format!("side-chat-plan/{PR_COMPOSER_MODEL_TARGET}"));
+    let cmds = commands(&sent);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::SetThreadInteractionMode { thread_id, interaction_mode }
+            if thread_id == &linked_tid && interaction_mode == "default"
+    )));
+    // Wait until the thread is no longer in-flight launching before sending follow-up.
+    rt.update({
+        let linked_tid = linked_tid.clone();
+        move |s, _| {
+            s.in_flight_launches.remove(&linked_tid);
+        }
+    });
+    settle(&mut rt);
+    click(&mut rt, "pr-thread-input");
+    type_in(&mut rt, "Follow up via cmd+enter");
+    settle(&mut rt);
+    press(
+        &mut rt,
+        Key::Enter,
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    let follow_cmds = commands(&sent);
+    assert!(follow_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::SendMessage { thread_id, draft, .. }
+            if thread_id == &linked_tid && draft.text == "Follow up via cmd+enter"
+    )));
+}
+
+#[test]
+fn pr_standard_composer_supports_attachments_and_busy_stop_controls() {
+    let (mut rt, sent) = drawer(may_all());
+    rt.on_key = Some(handle_key);
+
+    // Busy linked thread: empty input turns pr-thread-send into an enabled Stop button.
+    rt.update(|s, _| {
+        let thread = s.thread_by_id_mut("thr-rune-port").unwrap();
+        thread.status = "running".to_owned();
+    });
+    settle(&mut rt);
+    assert!(!disabled(&rt, "pr-thread-send"));
+    assert!(rt.find("pr-thread-stop").is_none());
+    click(&mut rt, "pr-thread-send");
+    assert!(
+        commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::StopThread(id) if id == "thr-rune-port")),
+        "clicking pr-thread-send while busy & empty must stop the linked thread"
+    );
+
+    // With draft text while busy, a separate Stop button appears beside Send.
+    rt.update(|s, _| {
+        let thread = s.thread_by_id_mut("thr-rune-port").unwrap();
+        thread.status = "running".to_owned();
+        s.active_pr_view.as_mut().unwrap().message_input =
+            crate::composer_md::new_edit("Steer this run");
+    });
+    settle(&mut rt);
+    assert!(rt.find("pr-thread-stop").is_some());
+    assert!(!disabled(&rt, "pr-thread-send"));
+
+    // Clear draft, mark thread idle, and test attachment upload + send-with-attachment-only.
+    rt.update(|s, _| {
+        let thread = s.thread_by_id_mut("thr-rune-port").unwrap();
+        thread.status = "idle".to_owned();
+        s.active_pr_view.as_mut().unwrap().message_input = crate::composer_md::new_edit("");
+        s.attach_pasted_png_to_pr(&[0x89, b'P', b'N', b'G', 1, 2, 3, 4]);
+    });
+    settle(&mut rt);
+    assert!(rt.find("pr-thread-attachments").is_some());
+    assert!(disabled(&rt, "pr-thread-send"), "cannot send while attachment is uploading");
+    let local_id = active(&rt).message_attachments[0].local_id.clone();
+    apply(
+        &mut rt,
+        ClientEvent::AttachmentUploadReady {
+            local_id,
+            attachment_id: "srv-att-pr-1".to_owned(),
+        },
+    );
+    assert!(!disabled(&rt, "pr-thread-send"), "ready attachment alone enables Send");
+    commands(&sent);
+    click(&mut rt, "pr-thread-send");
+    let dispatched = commands(&sent);
+    assert!(dispatched.iter().any(|c| matches!(
+        c,
+        ClientCommand::SendMessage { thread_id, draft, .. }
+            if thread_id == "thr-rune-port"
+                && draft.attachments.len() == 1
+                && draft.attachments[0].id == "srv-att-pr-1"
+    )));
+    assert!(active(&rt).message_attachments.is_empty());
 }
