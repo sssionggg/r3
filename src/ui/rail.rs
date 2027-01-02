@@ -433,6 +433,9 @@ pub fn server_button(s: &AppState, has_name: bool, k: &Kit) -> El {
         .on_press(|s: &mut AppState| {
             s.clear_active_tooltip();
             s.nav_server_menu_open = !s.nav_server_menu_open;
+            if s.nav_server_menu_open {
+                s.close_notifications_tray();
+            }
         })
         .child(status_dot(color))
         .children(has_name.then(|| {

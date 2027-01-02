@@ -659,7 +659,7 @@ fn settings_scheduled_task_full_access_toggle_enables_github_setup_full_access()
 }
 
 #[test]
-fn background_launch_toast_centers_above_hub_composer_opens_sheet_and_pulses_working_pill() {
+fn background_launch_toast_peeks_below_hub_bell_opens_sheet_and_pulses_working_pill() {
     let mut state = AppState::new_with_fixtures();
     state.switch_tab(WorkspaceTab::Master);
     let env_id = state.environment.environment_id.clone();
@@ -677,22 +677,24 @@ fn background_launch_toast_centers_above_hub_composer_opens_sheet_and_pulses_wor
     });
     settle(&mut rt);
 
-    // Structured 2-line island copy + Open CTA, centered above Hub composer.
+    // Structured 2-line peek card + Open CTA anchored below the toolbar bell and Hub status ribbon.
     assert!(says(&rt, "Started “what does Locked mean?”"));
     assert!(says(&rt, "Running in background · Demo Workstation"));
     assert!(shows(&rt, "banner-notice-open"));
+    assert!(shows(&rt, "notifications-bell-count"));
 
     let toast = rect_of(&rt, "banner-notice").expect("Hub floating notice");
     let composer = rect_of(&rt, "master-home-composer-col").expect("Hub composer column");
-    let anchor = rect_of(&rt, "hub-toast-anchor").expect("Hub stream top lip anchor");
-    let toast_cx = toast.0 + toast.2 * 0.5;
-    let comp_cx = composer.0 + composer.2 * 0.5;
+    let ribbon = rect_of(&rt, "hub-status-ribbon").expect("Hub status ribbon");
+    let bell = rect_of(&rt, "notifications-bell").expect("toolbar notifications bell");
     assert!(
-        toast.1 >= anchor.1 && toast.1 + toast.3 <= composer.1 && (toast_cx - comp_cx).abs() <= 2.0,
-        "Hub launch toast {toast:?} must sit centered below Hub chrome {anchor:?} and clear composer {composer:?}"
+        toast.1 >= ribbon.1 + ribbon.3
+            && toast.1 + toast.3 <= composer.1
+            && ((toast.0 + toast.2) - (bell.0 + bell.2)).abs() <= 4.0,
+        "Hub launch toast {toast:?} must sit right-aligned beneath bell {bell:?}, below Hub ribbon {ribbon:?}, and clear composer {composer:?}"
     );
 
-    // Clicking Open on Hub slides in the thread sheet and clears the toast.
+    // Clicking Open on Hub slides in the thread sheet and clears the peek card.
     click(&mut rt, "banner-notice-open");
     assert!(!shows(&rt, "banner-notice"));
     assert!(
@@ -702,7 +704,8 @@ fn background_launch_toast_centers_above_hub_composer_opens_sheet_and_pulses_wor
         "clicking Open on a Hub background-launch toast must open its slide-over sheet"
     );
 
-    // Expiring a background-launch toast briefly pulses the ambient Hub `working` pill.
+    // Expiring a background-launch toast briefly pulses the ambient Hub `working` pill AND leaves
+    // the notification retrievable in the toolbar bell history tray with an unread dot.
     rt.update(|s, _| {
         s.close_all_master_sheets();
         s.set_background_launch_toast(
@@ -723,6 +726,21 @@ fn background_launch_toast_centers_above_hub_composer_opens_sheet_and_pulses_wor
         assert!(s.poll_banners());
         assert!(!s.is_working_pill_pulsing());
     });
+    settle(&mut rt);
+    assert!(shows(&rt, "notifications-bell-dot"));
+    let second_id = rt.state.notification_history().front().expect("kept in bell history").id;
+    click(&mut rt, "notifications-bell");
+    assert!(shows(&rt, "notifications-tray"));
+    assert!(says(&rt, "Started “second task”"));
+    assert!(!shows(&rt, "notifications-bell-dot"));
+    click(&mut rt, &format!("notifications-tray-open/{second_id}"));
+    assert!(!shows(&rt, "notifications-tray"));
+    assert!(
+        rt.state.master_feed.sheet_stack.iter().any(|layer| {
+            matches!(&layer.kind, MasterSheetKind::Thread { thread_id, .. } if thread_id == &tid)
+        }),
+        "clicking Open from bell history after expiry must still open the thread sheet"
+    );
 }
 
 #[test]
@@ -783,7 +801,7 @@ fn toast_stack_queues_multiple_notices_pauses_on_hover_and_expands() {
 }
 
 #[test]
-fn micro_confirmation_toast_renders_compact_and_centers_on_composerless_pages() {
+fn micro_confirmation_morphs_inline_in_toolbar_and_falls_back_on_narrow_windows() {
     let mut state = AppState::new_with_fixtures();
     state.switch_tab(WorkspaceTab::Usage);
     let mut rt = runtime(state);
@@ -792,22 +810,43 @@ fn micro_confirmation_toast_renders_compact_and_centers_on_composerless_pages() 
     settle(&mut rt);
 
     assert_eq!(rt.state.toasts.items.back().map(|t| t.tone), Some(ToastTone::Micro));
-    let notice = rect_of(&rt, "banner-notice").expect("compact micro pill on Usage");
+    let notice = rect_of(&rt, "banner-notice").expect("inline toolbar micro pill on Usage");
+    let bell = rect_of(&rt, "notifications-bell").expect("toolbar bell slot");
     let stage = rect_of(&rt, "workspace-main").expect("Usage workspace stage");
-    let notice_cx = notice.0 + notice.2 * 0.5;
-    let stage_cx = stage.0 + stage.2 * 0.5;
     assert!(
-        notice.2 < 220.0 && notice.3 < 42.0,
-        "micro confirmation must render as a compact pill, got {notice:?}"
+        !shows(&rt, "floating-toast-stack"),
+        "solo micro-confirmation on wide windows must morph inline in the toolbar with zero canvas overlay"
     );
     assert!(
-        (notice_cx - stage_cx).abs() <= 4.0 && notice.1 > stage.1 + stage.3 * 0.7,
-        "composer-less pages must pin the island at bottom-center, got notice={notice:?} stage={stage:?}"
+        notice.2 < 220.0 && notice.3 <= 30.0 && notice.1 + notice.3 <= stage.1 + 1.0,
+        "micro confirmation must sit compactly inside the top toolbar above workspace, got notice={notice:?} bell={bell:?} stage={stage:?}"
+    );
+    // Routine micro-confirmations do not leave a nagging unread dot after fading.
+    rt.update(|s, _| {
+        s.notice_banner_expires_at = Some(Instant::now());
+        assert!(s.poll_banners());
+    });
+    settle(&mut rt);
+    assert!(!shows(&rt, "notifications-bell-dot"));
+    assert_eq!(rt.state.notification_history().len(), 1);
+
+    // Narrow windows below INLINE_MICRO_MIN_W fall back to a compact floating pill beneath the bell.
+    let mut narrow_state = AppState::new_with_fixtures();
+    narrow_state.switch_tab(WorkspaceTab::Usage);
+    let mut narrow = sized(narrow_state, 520.0, 680.0);
+    narrow.update(|s, _| s.set_notice_banner("Copied thread ID"));
+    settle(&mut narrow);
+    assert!(shows(&narrow, "floating-toast-stack"));
+    let narrow_notice = rect_of(&narrow, "banner-notice").expect("narrow floating micro pill");
+    let narrow_bell = rect_of(&narrow, "notifications-bell").expect("narrow toolbar bell");
+    assert!(
+        narrow_notice.1 >= narrow_bell.1 + narrow_bell.3 && narrow_notice.2 < 220.0,
+        "narrow micro fallback must float compactly beneath bell, got notice={narrow_notice:?} bell={narrow_bell:?}"
     );
 }
 
 #[test]
-fn pr_background_launch_toast_offers_open_action_above_pr_thread_bar() {
+fn pr_background_launch_toast_peeks_below_bell_clear_of_pr_comment_and_thread_bar() {
     let mut state = AppState::new_with_fixtures();
     state.switch_tab(WorkspaceTab::PullRequests);
     let mut rt = runtime(state);
@@ -828,10 +867,12 @@ fn pr_background_launch_toast_offers_open_action_above_pr_thread_bar() {
     assert!(shows(&rt, "banner-notice-open"));
     let toast = rect_of(&rt, "banner-notice").expect("PR launch toast");
     let bar = rect_of(&rt, "pr-thread-bar").expect("PR thread bar");
+    let bell = rect_of(&rt, "notifications-bell").expect("toolbar notifications bell");
     assert!(
-        toast.1 + toast.3 <= bar.1
-            && ((toast.0 + toast.2 * 0.5) - (bar.0 + bar.2 * 0.5)).abs() <= 2.0,
-        "PR launch toast {toast:?} must sit centered above pr-thread-bar {bar:?}"
+        toast.1 >= bell.1 + bell.3
+            && toast.1 + toast.3 < bar.1 - 100.0
+            && ((toast.0 + toast.2) - (bell.0 + bell.2)).abs() <= 4.0,
+        "PR launch toast {toast:?} must peek right-aligned below notifications-bell {bell:?}, well clear of PR comment area & pr-thread-bar {bar:?}"
     );
 
     // Clicking Open from the PR page switches straight to Chat on that thread.
@@ -920,7 +961,7 @@ fn single_line_info_toast_stays_horizontal_without_overlapping_dismiss() {
 }
 
 #[test]
-fn hub_thread_sheet_toast_clears_native_composer_and_centers_above_it() {
+fn hub_thread_sheet_toast_peeks_below_bell_and_clears_sheet_composers() {
     let mut state = AppState::new_with_fixtures();
     state.switch_tab(WorkspaceTab::Master);
     let env_id = state.environment.environment_id.clone();
@@ -940,19 +981,21 @@ fn hub_thread_sheet_toast_clears_native_composer_and_centers_above_it() {
 
     let toast = rect_of(&rt, "banner-notice").expect("Hub sheet notice toast");
     let composer = rect_of(&rt, "composer-shell").expect("Hub sheet native composer-shell");
-    let toast_cx = toast.0 + toast.2 * 0.5;
-    let comp_cx = composer.0 + composer.2 * 0.5;
+    let bell = rect_of(&rt, "notifications-bell").expect("toolbar notifications bell");
+    let ribbon = rect_of(&rt, "hub-status-ribbon").expect("Hub status ribbon");
     assert!(
         toast.2 >= 200.0 && toast.3 < 60.0,
         "Hub sheet Info toast must stay wide and horizontal, got {toast:?}"
     );
     assert!(
-        toast.1 + toast.3 <= composer.1 + 0.5 && (toast_cx - comp_cx).abs() <= 2.0,
-        "Hub thread sheet toast {toast:?} must sit centered strictly above multiline composer-shell {composer:?}"
+        toast.1 >= ribbon.1 + ribbon.3
+            && toast.1 + toast.3 <= composer.1
+            && ((toast.0 + toast.2) - (bell.0 + bell.2)).abs() <= 4.0,
+        "Hub thread sheet toast {toast:?} must peek below bell {bell:?} and ribbon {ribbon:?}, clear of composer-shell {composer:?}"
     );
 
-    // Wide docked Hub window: sheet sits beside Hub stream; toast must center inside the sheet
-    // both above its native composer and on Diff mode (no composer).
+    // Wide docked Hub window: sheet sits beside Hub stream; toast stays consistently anchored
+    // below the toolbar bell across Chat, Diff, and remote sheet modes.
     let mut wide_state = AppState::new_with_fixtures();
     wide_state.switch_tab(WorkspaceTab::Master);
     let mut wide = sized(wide_state, 1600.0, 900.0);
@@ -966,15 +1009,14 @@ fn hub_thread_sheet_toast_clears_native_composer_and_centers_above_it() {
     }
     let docked_toast = rect_of(&wide, "banner-notice").expect("docked sheet toast");
     let docked_comp = rect_of(&wide, "composer-shell").expect("docked sheet composer");
-    let docked_toast_cx = docked_toast.0 + docked_toast.2 * 0.5;
-    let docked_comp_cx = docked_comp.0 + docked_comp.2 * 0.5;
+    let docked_bell = rect_of(&wide, "notifications-bell").expect("wide toolbar bell");
     assert!(
-        docked_toast.1 + docked_toast.3 <= docked_comp.1 + 0.5
-            && (docked_toast_cx - docked_comp_cx).abs() <= 2.0,
-        "Docked Hub thread sheet toast {docked_toast:?} must center strictly above composer-shell {docked_comp:?}"
+        docked_toast.1 + docked_toast.3 <= docked_comp.1
+            && ((docked_toast.0 + docked_toast.2) - (docked_bell.0 + docked_bell.2)).abs() <= 4.0,
+        "Docked Hub thread sheet toast {docked_toast:?} must stay anchored below bell {docked_bell:?} and clear composer-shell {docked_comp:?}"
     );
 
-    // Switch sheet to Diff mode (no bottom composer): toast pins centered inside the docked sheet.
+    // Switch sheet to Diff mode: toast keeps the exact same calm top-right bell anchor.
     wide.update(|s, _| {
         if let Some(layer) = s.master_feed.sheet_stack.last_mut()
             && let MasterSheetKind::Thread { show_diff, .. } = &mut layer.kind
@@ -985,16 +1027,14 @@ fn hub_thread_sheet_toast_clears_native_composer_and_centers_above_it() {
     });
     settle(&mut wide);
     let diff_toast = rect_of(&wide, "banner-notice").expect("docked diff sheet toast");
-    let sheet_key = format!("master-sheet/{env_id}/{tid}");
-    let sheet_rect = rect_of(&wide, &sheet_key).expect("docked diff sheet frame");
-    let diff_toast_cx = diff_toast.0 + diff_toast.2 * 0.5;
-    let sheet_cx = sheet_rect.0 + sheet_rect.2 * 0.5;
     assert!(
-        diff_toast.2 >= 200.0 && diff_toast.3 < 60.0 && (diff_toast_cx - sheet_cx).abs() <= 4.0,
-        "Docked Hub diff sheet toast {diff_toast:?} must center inside sheet {sheet_rect:?}"
+        diff_toast.2 >= 200.0
+            && diff_toast.3 < 60.0
+            && ((diff_toast.0 + diff_toast.2) - (docked_bell.0 + docked_bell.2)).abs() <= 4.0,
+        "Docked Hub diff sheet toast {diff_toast:?} must stay anchored below bell {docked_bell:?}"
     );
 
-    // Remote thread sheet: toast anchors strictly above master-sheet-reply-composer.
+    // Remote thread sheet: toast stays clear of master-sheet-reply-composer.
     wide.update(|s, _| {
         s.close_all_master_sheets();
         s.push_master_sheet_thread("remote-env".to_owned(), "remote-thread-1".to_owned());
@@ -1006,11 +1046,68 @@ fn hub_thread_sheet_toast_clears_native_composer_and_centers_above_it() {
     let remote_toast = rect_of(&wide, "banner-notice").expect("remote sheet toast");
     let remote_comp =
         rect_of(&wide, "master-sheet-reply-composer").expect("remote sheet reply composer");
-    let remote_toast_cx = remote_toast.0 + remote_toast.2 * 0.5;
-    let remote_comp_cx = remote_comp.0 + remote_comp.2 * 0.5;
     assert!(
-        remote_toast.1 + remote_toast.3 <= remote_comp.1 + 0.5
-            && (remote_toast_cx - remote_comp_cx).abs() <= 2.0,
-        "Remote Hub thread sheet toast {remote_toast:?} must center strictly above reply composer {remote_comp:?}"
+        remote_toast.1 + remote_toast.3 <= remote_comp.1
+            && ((remote_toast.0 + remote_toast.2) - (docked_bell.0 + docked_bell.2)).abs() <= 4.0,
+        "Remote Hub thread sheet toast {remote_toast:?} must peek below bell {docked_bell:?} and clear reply composer {remote_comp:?}"
     );
+}
+
+#[test]
+fn notifications_bell_tray_pauses_timers_clears_history_and_closes_on_escape() {
+    let mut state = AppState::new_with_fixtures();
+    state.switch_tab(WorkspaceTab::PullRequests);
+    let mut rt = runtime(state);
+
+    // Clicking the calm bell with no history opens the empty-state tray.
+    click(&mut rt, "notifications-bell");
+    assert!(rt.state.toasts.tray_open);
+    assert!(shows(&rt, "notifications-tray"));
+    assert!(shows(&rt, "notifications-tray-empty"));
+    assert!(says(&rt, "No recent notifications"));
+
+    // Escape closes the tray cleanly.
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.toasts.tray_open);
+    assert!(!shows(&rt, "notifications-tray"));
+
+    // Pushing an actionable notice lights the bell count; opening the tray pauses its timer
+    // and replaces the floating peek stack with the anchored history tray.
+    rt.update(|s, _| {
+        s.set_notice_banner("Thread moved · Demo Workstation");
+        s.set_error_banner("Server busy");
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, "notifications-bell-count"));
+    assert!(shows(&rt, "floating-toast-stack"));
+
+    click(&mut rt, "notifications-bell");
+    assert!(rt.state.toasts.tray_open);
+    assert!(shows(&rt, "notifications-tray"));
+    assert!(
+        !shows(&rt, "floating-toast-stack"),
+        "open bell tray must replace the floating peek stack instead of duplicating alerts"
+    );
+    assert!(
+        rt.state.toasts.items.iter().all(|t| t.expires_at.is_none()),
+        "opening the bell tray must pause active toast expiry timers"
+    );
+    assert!(says(&rt, "Server busy"));
+    assert!(says(&rt, "Thread moved"));
+
+    // Clear all empties history + active notices; error alert remains until dismissed.
+    click(&mut rt, "notifications-tray-clear-all");
+    assert!(rt.state.toasts.items.is_empty());
+    assert!(rt.state.notification_history().is_empty());
+    click(&mut rt, "banner-error-dismiss");
+    assert!(shows(&rt, "notifications-tray-empty"));
+
+    // Clicking outside the open tray (e.g. on another toolbar button) dismisses the popover first;
+    // clicking nav-server then opens the server menu, and toggling the tray back open closes it.
+    click(&mut rt, "nav-server");
+    assert!(!rt.state.toasts.tray_open);
+    click(&mut rt, "nav-server");
+    assert!(rt.state.nav_server_menu_open);
+    rt.update(|s, _| s.toggle_notifications_tray());
+    assert!(rt.state.toasts.tray_open && !rt.state.nav_server_menu_open);
 }

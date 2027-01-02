@@ -276,7 +276,9 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
                 Placement::Bottom,
             ))
         });
-        let bar = bar.trailing(trailing_group);
+        let bar = bar
+            .trailing(trailing_group)
+            .trailing(toasts::toolbar_bell_button(s, width, k));
         let bar = match host_pressure::toolbar_warning_button(s, k) {
             Some(warning) => bar.trailing(warning),
             None => bar,
@@ -359,6 +361,7 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
             (false, _) => 0.0,
         }
         + if show_labels { 350.0 } else { 220.0 }
+        + 34.0
         + script_w
         + if nav_labels { 140.0 } else { 44.0 };
     let proj_max_w = project_info
@@ -749,7 +752,10 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
         }
     });
 
-    let bar = bar.leading(leading_group).trailing(trailing_group);
+    let bar = bar
+        .leading(leading_group)
+        .trailing(trailing_group)
+        .trailing(toasts::toolbar_bell_button(s, width, k));
     let bar = match host_pressure::toolbar_warning_button(s, k) {
         Some(warning) => bar.trailing(warning),
         None => bar,
@@ -757,10 +763,15 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     bar.trailing(server).build(k)
 }
 
-fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+fn mount_icon_tooltip(s: &AppState, toolbar_w: f32, k: &Kit, layer: &mut Vec<El>) {
     let Some(tip) = s.active_tooltip.as_ref() else {
         return;
     };
+    if tip.anchor_key == "notifications-bell"
+        && (s.toasts.tray_open || s.has_peeking_toast_layer(toolbar_w))
+    {
+        return;
+    }
     if let Some(tid) = tip
         .anchor_key
         .strip_prefix("side-chat-send/")
@@ -1494,7 +1505,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     master_new_work::mount_master_new_work_model_popover(s, (win_w, win_h), &solid, &mut layer);
     master_new_work::mount_master_new_work_base_popover(s, &solid, &mut layer);
     master_new_work::mount_master_new_work_env_popover(s, &solid, &mut layer);
-    mount_icon_tooltip(s, &k, &mut layer);
+    mount_icon_tooltip(s, bar_w, &k, &mut layer);
     if let Some(req) = &s.fallback_popup_menu {
         let _ = rune_kit::Menu::from_popup_menu(
             "native-popup-fallback",
@@ -1517,14 +1528,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     dialogs::mount_confirm_delete(s, &solid, &mut layer);
     dialogs::mount_confirm_rollback(s, None, &solid, &mut layer);
     custom::access::mount(s, &solid, &mut layer);
-    let stage_left = left_w + if list_w > 0.0 { 0.0 } else { 8.0 };
     mount_floating_toasts(
         s,
         win_w,
         ToastHost::Main {
-            stage_left,
-            stage_w,
-            bottom_inset: taken.bottom,
+            toolbar_w: bar_w,
+            top_chrome_h,
         },
         &solid,
         &mut layer,
@@ -1707,7 +1716,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_notice_fits_its_message_below_the_sticky_prompt() {
+    fn a_short_notice_morphs_inline_in_the_toolbar_clear_of_the_canvas() {
         let mut rt = scene_at_minimum_size("composer-dense");
         // Advance frames so intersection observers report the offscreen prompt.
         for i in 1..=4 {
@@ -1715,12 +1724,23 @@ mod tests {
         }
         rt.settle_all();
         rt.frame(5.0 / 60.0);
-        let [_, prompt_y, _, prompt_h] = rect(&rt, "timeline-sticky-prompt");
-        let [comp_x, comp_y, comp_w, _] = rect(&rt, "composer-shell");
+        let [_, prompt_y, _, _] = rect(&rt, "timeline-sticky-prompt");
+        let [bell_x, bell_y, bell_w, bell_h] = rect(&rt, "notifications-bell");
         let [x, y, w, h] = rect(&rt, "banner-notice");
-        assert!(y >= prompt_y + prompt_h);
-        assert!(y + h <= comp_y);
-        assert!(w < 220.0 && ((x + w * 0.5) - (comp_x + comp_w * 0.5)).abs() <= 2.0);
+        assert!(
+            y + h <= prompt_y,
+            "inline toolbar micro-confirmation ({y}..{}) must stay above canvas sticky prompt ({prompt_y})",
+            y + h
+        );
+        assert!(
+            x >= bell_x - 0.5 && x + w <= bell_x + bell_w + 0.5 && y >= bell_y - 0.5 && y + h <= bell_y + bell_h + 0.5,
+            "micro notice {x},{y},{w},{h} must live inside notifications-bell {bell_x},{bell_y},{bell_w},{bell_h}"
+        );
+        assert!(w < 220.0);
+        assert!(
+            !rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("floating-toast-stack")),
+            "solo inline micro-confirmation must not mount a floating overlay over the canvas"
+        );
     }
 
     #[test]

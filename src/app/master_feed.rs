@@ -8465,6 +8465,7 @@ impl AppState {
             && !self.nav_server_menu_open
             && !self.usage_bar.popover_open
             && !self.host_pressure_popover_open
+            && !self.toasts.tray_open
             && self.master_feed.snooze_menu_target.is_none()
             && self.master_feed.context_menu_target.is_none()
             && self.master_feed.pr_picker.is_none()

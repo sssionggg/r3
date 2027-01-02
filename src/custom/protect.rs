@@ -106,7 +106,8 @@ const PROTECTED: &[(&str, &str)] = &[
     ("handoff-*", ASKS),
     ("host-pressure-*", "it reports a problem"),
     ("banner-*", "it reports a problem"),
-    ("floating-toast-stack", "it reports problems"),
+    ("floating-toast-stack", "it reports a problem"),
+    ("notifications-*", "it reports a problem"),
     ("quit-hold-overlay", ASKS),
     ("composer-runtime-mode", ACCESS),
     ("side-chat-perm/*", ACCESS),
@@ -413,6 +414,10 @@ mod tests {
             "onboard-github-connect",
             "source-secret-token",
             "source-rule-edit",
+            "notifications-bell",
+            "notifications-bell-count",
+            "notifications-tray",
+            "notifications-tray-popover",
         ] {
             assert!(is_protected(key), "{key}");
             assert!(why_protected(key).is_some(), "{key}");

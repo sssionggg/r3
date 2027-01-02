@@ -154,7 +154,9 @@ pub use snooze::{
 };
 pub use terminals::{TerminalTab, TerminalTabState, Terminals};
 pub use thread_alerts::ThreadAlerts;
-pub use toasts::{ToastAction, ToastItem, ToastStackState, ToastTone};
+pub use toasts::{
+    NotificationHistoryItem, ToastAction, ToastItem, ToastStackState, ToastTone,
+};
 pub use types::*;
 pub use workspace_snapshots::{FetchedWorkspaceSnapshot, WorkspaceSnapshotRefreshState};
 
@@ -2501,6 +2503,7 @@ impl AppState {
         self.host_pressure = None;
         self.host_resources.reset();
         self.host_pressure_popover_open = false;
+        self.close_notifications_tray();
         self.seen_thread_runs.clear();
         self.cached_thread_pages.clear();
         self.cached_thread_page_order.clear();
