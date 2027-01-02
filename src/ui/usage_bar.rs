@@ -32,15 +32,23 @@ fn format_delta_compact(pct: f64) -> (String, bool) {
     (format!("{sign}{rounded:.0}%"), up)
 }
 
+fn popover_bar_fracs(win: &QuotaWindowTarget) -> (f32, Option<f32>) {
+    (
+        (win.remaining_pct / 100.0).clamp(0.0, 1.0) as f32,
+        win.time_left_pct
+            .map(|rem| (rem / 100.0).clamp(0.0, 1.0) as f32),
+    )
+}
+
 fn pace_progress_bar(
-    used_frac: f32,
-    elapsed_frac: Option<f32>,
+    remaining_frac: f32,
+    time_left_frac: Option<f32>,
     fill_color: Color,
     track_color: Color,
     cutout_bg: Color,
     tick_color: Color,
 ) -> El {
-    let frac = used_frac.clamp(0.0, 1.0);
+    let frac = remaining_frac.clamp(0.0, 1.0);
     canvas_with(move |[w, h], _| {
         let mut shape = Shape::new();
         if w <= 2.0 || h <= 1.0 {
@@ -52,8 +60,9 @@ fn pace_progress_bar(
         if fw >= 1.5 {
             shape = shape.rounded_rect([0.0, 0.0, fw, h], r, fill_color);
         }
-        if let Some(pace) = elapsed_frac {
-            let px = (w * pace.clamp(0.0, 1.0)).clamp(3.0, w - 3.0);
+        if let Some(pace) = time_left_frac {
+            let margin = 3.0_f32.min(w * 0.5);
+            let px = (w * pace.clamp(0.0, 1.0)).clamp(margin, w - margin);
             shape = shape.rect([px - 2.0, 0.0, 4.0, h], cutout_bg);
             shape = shape.segment([px, 0.0], [px, h], 1.75, LineCap::Round, tick_color);
         }
@@ -170,6 +179,8 @@ fn render_popover_window_row(win: &QuotaWindowTarget, dark: bool, k: &Kit) -> El
         format!("· resets {}", win.resets_short)
     };
 
+    let (remaining_frac, time_left_frac) = popover_bar_fracs(win);
+
     col()
         .key(format!("quota-win/{}", win.window_id))
         .w_full()
@@ -203,8 +214,8 @@ fn render_popover_window_row(win: &QuotaWindowTarget, dark: bool, k: &Kit) -> El
                 .child(num(win.target_label.clone(), meta_medium_font(k), target_col)),
         )
         .child(pace_progress_bar(
-            (win.used_pct / 100.0) as f32,
-            win.elapsed_pct.map(|e| (e / 100.0) as f32),
+            remaining_frac,
+            time_left_frac,
             bar_col,
             c.layer_03,
             c.layer_01,
@@ -414,9 +425,9 @@ pub fn mount_usage_bar_popover(s: &AppState, show_pill: bool, k: &Kit, layer: &m
     let footnote = (!snap.windows.is_empty()).then(|| {
         faint_meta(
             if has_multi_day {
-                "Tick marks elapsed time · weekly targets pace remaining % to reset."
+                "Tick marks time left · weekly targets pace remaining % to reset."
             } else {
-                "Tick marks elapsed time."
+                "Tick marks time left."
             },
             k,
         )
@@ -444,4 +455,64 @@ pub fn mount_usage_bar_popover(s: &AppState, show_pill: bool, k: &Kit, layer: &m
         .on_close(|s: &mut AppState| s.close_usage_bar_popover())
         .child(body)
         .build_overlay(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::usage_bar::compute_window_target;
+    use crate::protocol::{
+        ServerProvider, ServerProviderUsageWindow, iso8601_utc_from_epoch_secs,
+    };
+    use crate::ui::usage_view::limit_bar_fracs;
+
+    #[test]
+    fn popover_bar_matches_usage_limits_bar_orientation() {
+        let now = 1_700_000_000;
+        let prov = ServerProvider {
+            instance_id: "claude-code".to_owned(),
+            driver: "claude".to_owned(),
+            display_name: Some("Claude".to_owned()),
+            ..Default::default()
+        };
+
+        let cases = [
+            // 5h window: 2% used (98% left), 3h 54m left (78% time left).
+            (2.0, Some(3 * 3600 + 54 * 60), Some(300)),
+            // 7d window: 15% used (85% left), 1d 14h left (~22.6% time left).
+            (15.0, Some(38 * 3600), Some(10_080)),
+            // Expired window: 100% used (0% left), reset already passed.
+            (100.0, Some(-60), Some(300)),
+            // Missing reset timestamp: fill still tracks remaining %, tick omitted.
+            (40.0, None, Some(300)),
+        ];
+
+        for (used_percent, reset_offset, duration_mins) in cases {
+            let win = ServerProviderUsageWindow {
+                id: "w".to_owned(),
+                kind: "session".to_owned(),
+                label: "Window".to_owned(),
+                used_percent,
+                resets_at: reset_offset.map(|dt| iso8601_utc_from_epoch_secs(now + dt)),
+                overage_allowed: None,
+                window_duration_mins: duration_mins,
+            };
+            let target = compute_window_target(&prov, &win, now, 12 * 3600);
+            let (pop_fill, pop_tick) = popover_bar_fracs(&target);
+            let (lim_fill, lim_tick) = limit_bar_fracs(&win, now);
+
+            assert!(
+                (pop_fill - lim_fill).abs() < 1e-5,
+                "fill mismatch for used={used_percent}: popover={pop_fill}, limits={lim_fill}"
+            );
+            match (pop_tick, lim_tick) {
+                (Some(pt), Some(lt)) => assert!(
+                    (pt - lt).abs() < 1e-5,
+                    "tick mismatch for offset={reset_offset:?}: popover={pt}, limits={lt}"
+                ),
+                (None, None) => {}
+                other => panic!("tick presence mismatch: {other:?}"),
+            }
+        }
+    }
 }

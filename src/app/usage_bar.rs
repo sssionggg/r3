@@ -89,6 +89,7 @@ pub struct QuotaWindowTarget {
     pub used_pct: f64,
     pub remaining_pct: f64,
     pub elapsed_pct: Option<f64>,
+    pub time_left_pct: Option<f64>,
     pub need_today_pct: f64,
     pub goal_frac: f64,
     pub resets_in_secs: Option<i64>,
@@ -290,10 +291,10 @@ pub fn compute_window_target(
         .filter(|&m| m > 0)
         .map(|m| m as i64 * 60);
 
-    let elapsed_pct = resets_in_secs.zip(duration_secs).map(|(left, dur)| {
-        let elapsed = (dur - left.min(dur)).max(0);
-        ((elapsed as f64 / dur as f64) * 100.0).clamp(0.0, 100.0)
+    let time_left_pct = resets_in_secs.zip(duration_secs).map(|(left, dur)| {
+        ((left.min(dur) as f64 / dur as f64) * 100.0).clamp(0.0, 100.0)
     });
+    let elapsed_pct = time_left_pct.map(|rem| (100.0 - rem).clamp(0.0, 100.0));
 
     let kind = match win.window_duration_mins {
         Some(m) if m > 1440 => QuotaWindowKind::MultiDay,
@@ -367,6 +368,7 @@ pub fn compute_window_target(
         used_pct,
         remaining_pct,
         elapsed_pct,
+        time_left_pct,
         need_today_pct,
         goal_frac,
         resets_in_secs,
@@ -894,6 +896,9 @@ mod tests {
         assert!(t.is_behind_pace);
         assert_eq!(t.target_label, "58% left");
         assert_eq!(t.resets_short, "1h 24m");
+        assert!((t.remaining_pct - 58.0).abs() < 1e-6);
+        assert!((t.elapsed_pct.unwrap() - 72.0).abs() < 1e-6);
+        assert!((t.time_left_pct.unwrap() - 28.0).abs() < 1e-6);
     }
 
     #[test]
