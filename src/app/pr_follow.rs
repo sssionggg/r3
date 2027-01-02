@@ -30,8 +30,6 @@ const RUNNING_CHECKS_AGE: Duration = Duration::from_secs(45);
 /// Passive summary refresh interval for non-terminal linked PRs on the active thread.
 const LINKED_SUMMARY_AGE: Duration = Duration::from_secs(180);
 const LINKED_SUMMARY_GAP: Duration = Duration::from_secs(10);
-/// Passive open-PR list refresh interval while actively viewing Hub (`WorkspaceTab::Master`).
-const HUB_OPEN_PR_POLL_AGE: Duration = Duration::from_secs(180);
 /// Pause periodic background polling after 5 minutes without user interaction (Electron parity).
 pub(crate) const IDLE_POLL_PAUSE: Duration = Duration::from_secs(300);
 /// Window during which a server's `reason == "invalidate"` broadcast is treated as an echo of
@@ -428,9 +426,9 @@ impl AppState {
             && now.saturating_duration_since(self.last_user_activity_at) < IDLE_POLL_PAUSE
     }
 
-    /// Reads the lists again for only the environment(s) whose server said they changed, and on
-    /// Hub (`WorkspaceTab::Master`) performs a calm 180 s open-only poll while the user is active
-    /// so externally merged or newly conflicted PRs update without manual refreshes.
+    /// Reads the lists again for only the environment(s) whose server said they changed.
+    /// Hub updates come from server `PullRequestsChanged` events, explicit refreshes, and
+    /// `GitHub → Hub` automations rather than passive background list polling.
     /// Off the Pull Requests tab, fetches only `"open"` PRs (never `"merged"` or `"closed"`).
     fn follow_pr_lists(&mut self, now: Instant) -> Option<Instant> {
         let on_pr_tab = self.active_tab == WorkspaceTab::PullRequests;
@@ -462,47 +460,6 @@ impl AppState {
                     .lists_read
                     .get(&env_key)
                     .map_or(due, |read| due.max(*read + gap));
-                if now >= at {
-                    ready.push(env_key);
-                } else {
-                    next_at = Some(next_at.map_or(at, |n| n.min(at)));
-                }
-            }
-        }
-
-        if on_hub && self.user_is_active_for_polling(now) {
-            let mut live_envs: Vec<(Option<String>, Option<Instant>)> = Vec::new();
-            if self.connection.is_live() && self.bridge.is_some() {
-                live_envs.push((None, self.pr_last_refreshed_at));
-            }
-            for o in self.other_servers.list() {
-                if o.reach == super::Reach::Live && o.bridge.is_some() {
-                    live_envs.push((Some(o.id.clone()), o.live.pr_last_refreshed_at));
-                }
-            }
-            for (env_key, refreshed_at) in live_envs {
-                if ready.contains(&env_key) || self.pr_follow.lists_due.contains_key(&env_key) {
-                    continue;
-                }
-                if let Some(backoff_until) = self.pr_follow.pr_backoff_until(env_key.as_deref(), now)
-                {
-                    next_at = Some(next_at.map_or(backoff_until, |n| n.min(backoff_until)));
-                    continue;
-                }
-                let last_read = self
-                    .pr_follow
-                    .lists_read
-                    .get(&env_key)
-                    .copied()
-                    .or(refreshed_at);
-                let Some(last_read) = last_read else {
-                    // Seed baseline on first passive tick (initial load is handled on connect/tab switch).
-                    self.pr_follow.lists_read.insert(env_key, now);
-                    let at = now + HUB_OPEN_PR_POLL_AGE;
-                    next_at = Some(next_at.map_or(at, |n| n.min(at)));
-                    continue;
-                };
-                let at = last_read + HUB_OPEN_PR_POLL_AGE;
                 if now >= at {
                     ready.push(env_key);
                 } else {

@@ -901,10 +901,6 @@ impl AppState {
 
     /// The form keeps what was written until the server has the task.
     pub(super) fn finish_scheduled_task(&mut self, result: Result<(), String>) {
-        if self.github_onboarding.installing {
-            self.finish_github_onboarding(result);
-            return;
-        }
         // The form can be about another server's task by now.
         let was_saving = std::mem::take(&mut self.new_task.saving);
         match result {
@@ -1583,7 +1579,6 @@ impl AppState {
         } else {
             self.workflow_defs = WorkflowDefinitionsState::default();
         }
-        self.github_onboarding.installing = false;
         self.scheduled_tasks.clear();
         self.scheduled_tasks_feed = FeedState::Loading;
         self.scheduled_tasks_subscribed = false;

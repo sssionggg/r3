@@ -9742,21 +9742,38 @@ fn an_event_opens_in_a_sheet_that_can_settle_it() {
 }
 
 #[test]
-fn a_skipped_setup_leaves_a_line_in_hub_until_it_is_closed() {
-    let (state, _sent) = hub_with_a_pr_thread();
+fn hub_github_banner_launches_agent_or_closes_cleanly() {
+    let (mut state, sent) = hub_with_a_pr_thread();
+    if let Some(p) = state.projects.iter_mut().find(|p| p.archived_at.is_none() && p.id != "proj-scratch") {
+        p.repository_identity = Some(Box::new(crate::protocol::RepositoryIdentity {
+            canonical_key: "github.com/acme/api".to_owned(),
+            provider: Some("github".to_owned()),
+        }));
+    }
     let mut rt = sized(state, 1000.0, 900.0);
     assert!(!shows(&rt, "hub-github-banner"));
-    rt.update(|s, _| s.skip_github_onboarding());
+    rt.update(|s, _| s.may_offer_github_setup = true);
     settle_frames(&mut rt, 10);
     assert!(shows(&rt, "hub-github-banner"));
-    rt.click("hub-github-banner-setup");
-    settle_frames(&mut rt, 20);
-    assert_eq!(rt.state.active_modal, ActiveModal::GitHubOnboarding);
-    press(&mut rt, Key::Escape);
-    settle_frames(&mut rt, 20);
     rt.click("hub-github-banner-close");
     settle_frames(&mut rt, 10);
     assert!(!shows(&rt, "hub-github-banner"));
+
+    // Re-enable and click "Set up with agent" to launch a dedicated setup thread.
+    rt.update(|s, _| s.persisted.github_setup_banner_hidden = false);
+    settle_frames(&mut rt, 10);
+    assert!(shows(&rt, "hub-github-banner"));
+    let _ = super::harness::commands(&sent);
+    rt.click("hub-github-banner-setup");
+    settle_frames(&mut rt, 20);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(!rt.state.shows_github_setup_banner());
+    assert!(
+        super::harness::commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LaunchThread(req) if req.title == "Set up GitHub → Hub")),
+        "clicking Set up with agent must launch the GitHub setup thread"
+    );
 }
 
 #[test]

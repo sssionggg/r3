@@ -117,6 +117,9 @@ impl<'a> PaletteCmdBuilder<'a> {
             StartFreshMasterThread => {
                 !self.app.needs_connection() && self.app.master_thread_id().is_some()
             }
+            StartGithubSetup => {
+                !self.app.needs_connection() && self.app.can("orchestration:operate")
+            }
             OpenRightPanelFiles
             | OpenRightPanelDiff
             | OpenRightPanelDetails
@@ -465,7 +468,6 @@ impl AppState {
             | ActiveModal::LinkEnvironment
             | ActiveModal::LinkSeveral
             | ActiveModal::None => {}
-            ActiveModal::GitHubOnboarding => self.begin_github_onboarding(),
             ActiveModal::Wrapped => {
                 self.ensure_wrapped_history_loaded();
             }
@@ -602,7 +604,7 @@ impl AppState {
             cmd("cmd-master-fresh", "Start fresh Hub thread",
                 "Start a fresh Hub thread on your next message", None, StartFreshMasterThread),
             cmd("cmd-github-hub", "Set up GitHub → Hub",
-                "Choose which GitHub events reach Hub, and where they land", None, OpenModal(ActiveModal::GitHubOnboarding)),
+                "Ask an agent to set up GitHub webhooks or automations for Hub", None, StartGithubSetup),
         ]);
         if self.is_master_page_active()
             && let Some(target) = self.hub_unread_target()
@@ -1424,6 +1426,9 @@ impl AppState {
             PaletteAction::ToggleVoiceDictation => self.toggle_speech_dictation(),
             PaletteAction::ToggleMasterChatbox => self.toggle_master_chatbox(),
             PaletteAction::StartFreshMasterThread => self.start_fresh_master_thread(),
+            PaletteAction::StartGithubSetup => {
+                self.start_github_hub_setup();
+            }
             PaletteAction::ToggleSidebar => self.toggle_thread_list(),
             PaletteAction::ToggleBoringSidebar => self.toggle_boring_sidebar(),
             PaletteAction::ToggleTerminal => self.toggle_terminal(),
@@ -1690,7 +1695,6 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
         | ActiveModal::CustomSnooze
         | ActiveModal::NewGroup
         | ActiveModal::Wrapped
-        | ActiveModal::GitHubOnboarding
         | ActiveModal::Recap(_) => {}
     }
     if escape {

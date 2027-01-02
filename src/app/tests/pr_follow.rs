@@ -1189,7 +1189,7 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
 }
 
 #[test]
-fn hub_passive_open_pr_polling_and_workspace_card_dirty_and_behind_health() {
+fn hub_skips_passive_open_pr_polling_and_workspace_card_dirty_and_behind_health() {
     use super::harness::{live, runtime};
     use crate::protocol::{
         ProjectShell, PullRequestDetail, PullRequestEntry, ResolvedThreadPr,
@@ -1271,8 +1271,8 @@ fn hub_passive_open_pr_polling_and_workspace_card_dirty_and_behind_health() {
     assert_eq!(lbl_702, "Behind base", "rebase_required=true must show Behind base");
     assert_eq!(lbl_703, "Behind base", "base_comparison=behind must show Behind base");
 
-    // 2. Switching to Hub triggers an open-only PR refresh when stale, and passive polling ticks
-    //    every 180s while focused & active (pausing when unfocused).
+    // 2. Switching to Hub triggers an open-only PR refresh when stale, does NOT passively poll
+    //    on a background timer, and still reloads open PRs when the server pushes `PullRequestsChanged`.
     let mut rt = runtime(state);
     rt.update(|s, _| s.switch_tab(WorkspaceTab::Master));
     let on_enter = commands(&sent);
@@ -1290,36 +1290,36 @@ fn hub_passive_open_pr_polling_and_workspace_card_dirty_and_behind_health() {
     );
 
     let t0 = Instant::now();
-    rt.update(|s, tx| {
-        s.last_user_activity_at = t0 + Duration::from_secs(120);
-        s.poll_pull_requests(t0 + Duration::from_secs(120), tx);
-    });
-    assert!(
-        commands(&sent)
-            .iter()
-            .all(|c| !matches!(c, ClientCommand::LoadPullRequests { .. })),
-        "Hub passive PR poll must wait 180s"
-    );
+    for secs in [120, 185, 600] {
+        rt.update(|s, tx| {
+            s.last_user_activity_at = t0 + Duration::from_secs(secs);
+            s.poll_pull_requests(t0 + Duration::from_secs(secs), tx);
+        });
+        assert!(
+            commands(&sent)
+                .iter()
+                .all(|c| !matches!(c, ClientCommand::LoadPullRequests { .. })),
+            "Hub must not passively poll open PRs at +{secs}s without a server push event"
+        );
+    }
 
+    // Event-driven server `PullRequestsChanged` broadcasts still refresh open PRs on Hub.
+    rt.update(|s, _| {
+        s.apply_event(refresh(json!({
+            "revision": 2,
+            "reason": "mutation",
+            "scope": {
+                "reference": { "projectId": "p1", "repository": "acme/helm", "number": 701 }
+            }
+        })));
+    });
     rt.update(|s, tx| {
-        s.last_user_activity_at = t0 + Duration::from_secs(185);
-        s.poll_pull_requests(t0 + Duration::from_secs(185), tx);
+        s.poll_pull_requests(Instant::now() + Duration::from_secs(20), tx);
     });
     assert!(
         commands(&sent)
             .iter()
             .any(|c| matches!(c, ClientCommand::LoadPullRequests { state, .. } if state == "open")),
-        "Hub passive PR poll must refresh open PRs after 180s while user is active"
-    );
-
-    rt.update(|s, tx| {
-        s.window_focused = false;
-        s.poll_pull_requests(t0 + Duration::from_secs(600), tx);
-    });
-    assert!(
-        commands(&sent)
-            .iter()
-            .all(|c| !matches!(c, ClientCommand::LoadPullRequests { .. })),
-        "Hub passive PR poll must pause when window is unfocused"
+        "Hub must still refresh open PRs when the server broadcasts PullRequestsChanged"
     );
 }

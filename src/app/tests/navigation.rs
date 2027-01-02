@@ -882,8 +882,11 @@ fn the_server_menu_leads_to_what_the_rail_had() {
 
     open(&mut rt);
     click(&mut rt, "nav-github");
-    assert_eq!(rt.state.active_modal, ActiveModal::GitHubOnboarding);
-    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(
+        rt.state.active_thread().map(|t| t.title.as_str()),
+        Some("Set up GitHub → Hub")
+    );
 
     open(&mut rt);
     click(&mut rt, "nav-customize");

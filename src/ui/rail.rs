@@ -614,10 +614,12 @@ pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 s.begin_ui_request_in_hub(tx);
             },
         ))
-        .child(entry("nav-github", &ICON_PR, "Set up GitHub → Hub", None, None).on_press(
-            |s: &mut AppState| {
+        .child(entry("nav-github", &ICON_PR, "Set up GitHub → Hub", Some("Agent"), None).on_press(
+            |s: &mut AppState, tx: &mut Tx| {
                 s.nav_server_menu_open = false;
-                s.open_modal(ActiveModal::GitHubOnboarding);
+                if s.start_github_hub_setup() {
+                    s.apply_pending_layout_effects(tx);
+                }
             },
         ));
     Popover::new("nav-server-popover")

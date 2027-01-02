@@ -18,7 +18,7 @@ mod environments;
 mod events;
 mod file_edit;
 mod file_tree;
-pub mod github_onboarding;
+pub mod github_setup;
 pub mod host_pressure;
 mod idle_cache;
 mod issue_detail;
@@ -662,8 +662,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub workflow_replies: HashMap<(String, String), WorkflowReply>,
     /// Workflow definition files editor state (`workflows.getDefinition` / save / delete).
     pub workflow_defs: WorkflowDefinitionsState,
-    /// Setting up GitHub → Hub.
-    pub github_onboarding: github_onboarding::GithubOnboarding,
+    /// Whether Hub may show the one-line "Set up with agent" GitHub banner (real live windows only,
+    /// never demo scenes or headless snapshots).
+    pub may_offer_github_setup: bool,
     /// The menu under the server's name in the top bar.
     pub nav_server_menu_open: bool,
     /// The `r3 hub` tester on the Automations page.
@@ -1524,7 +1525,7 @@ impl AppState {
         } else {
             Default::default()
         };
-        state.github_onboarding.may_offer = with_bridge && !is_headless_snap;
+        state.may_offer_github_setup = with_bridge && !is_headless_snap;
         state.master_feed = if with_bridge && !is_headless_snap {
             MasterFeedState::load_persisted()
         } else {

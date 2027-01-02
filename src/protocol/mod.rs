@@ -1092,6 +1092,10 @@ pub struct ServerProvider {
     pub workspace_rescanned_at: Option<String>,
     #[serde(default)]
     pub catalog_digest: Option<String>,
+    /// Runtime modes the provider accepts (`approval-required`, `auto-accept-edits`, `auto`,
+    /// `full-access`). Empty when an older server does not advertise restrictions.
+    #[serde(default)]
+    pub supported_runtime_modes: Vec<String>,
     #[serde(default)]
     pub usage_limits: Option<ServerProviderUsageLimits>,
 }
@@ -1144,6 +1148,13 @@ impl ServerProvider {
         self.workspace_snapshot_for_cwd(cwd)
             .map(|s| s.slash_commands.as_slice())
             .unwrap_or(self.slash_commands.as_slice())
+    }
+
+    /// Whether this provider accepts `mode`. Mirrors T3 Code's `providerRuntimeMode`:
+    /// an absent or empty list means the server did not advertise a narrower set.
+    pub fn supports_runtime_mode(&self, mode: &str) -> bool {
+        self.supported_runtime_modes.is_empty()
+            || self.supported_runtime_modes.iter().any(|m| m == mode)
     }
 }
 
