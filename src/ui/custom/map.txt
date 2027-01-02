@@ -320,6 +320,8 @@ rail-shell
               pr-page-tab/*
               pr-page-scroll/*
                pr-status-card/*
+                pr-page-thread/*
+                 pr-page-open-thread/*
               pr-thread-bar
                pr-thread-new
                 icon
@@ -777,6 +779,8 @@ rail-shell
                 pr-page-tab/*
                 pr-page-scroll/*
                  pr-status-card/*
+                  pr-page-thread/*
+                   pr-page-open-thread/*
                  label
                  pr-desc-md/*
                   b0

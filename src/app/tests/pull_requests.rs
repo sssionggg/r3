@@ -1357,3 +1357,90 @@ fn cached_pr_view_resets_empty_new_thread_toggle_but_preserves_unsent_draft_targ
     assert!(active(&rt).message_new_thread);
     assert_eq!(active(&rt).message_input.text, "Draft for fresh thread");
 }
+
+#[test]
+fn single_linked_thread_row_renders_in_status_card_across_pr_page_and_hub_sheet() {
+    // 1. PR page shows the linked thread row in the status card even when there is only one thread.
+    let (mut rt, _) = page(every_method(), 1360.0);
+    let pr = rt
+        .state
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 415)
+        .cloned()
+        .expect("PR 415");
+    let link = crate::ui::prs_issues_view::make_resolved_pr_link(&pr);
+    rt.update(move |s, _| {
+        s.apply_pr_link_local_only("thr-rune-port", link);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.threads_linked_to_pr_in_env(None, &pr).len(), 1);
+    assert!(
+        rt.find("pr-page-thread/thr-rune-port").is_some(),
+        "single linked thread must render a status-card row on the PR page"
+    );
+    assert!(rt.find("pr-page-open-thread/thr-rune-port").is_some());
+    click(&mut rt, "pr-page-thread/thr-rune-port");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-rune-port"));
+
+    // 2. Hub PR slide-over sheet renders the same linked thread row and pushes the thread sheet.
+    let (mut state, _sent) = live();
+    let entry = state.pull_requests.iter().find(|p| p.number == 3795).cloned().expect("listed");
+    assert_eq!(state.threads_linked_to_pr_in_env(None, &entry).len(), 1);
+    let resolved = crate::ui::prs_issues_view::make_resolved_pr_link(&entry);
+    state.switch_tab(WorkspaceTab::Master);
+    let env_id = crate::app::master_feed::norm_env_id(&state.environment.environment_id);
+    state.push_master_sheet_pr(env_id, None, resolved);
+    let mut rt = super::harness::runtime(state);
+    rt.on_key = Some(handle_key);
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestDetailLoaded {
+            key: PR.to_owned(),
+            detail: detail(PR, may_all()),
+        },
+    );
+    assert!(
+        rt.find("pr-page-thread/thr-rune-port").is_some(),
+        "single linked thread must render a status-card row in the Hub PR sheet"
+    );
+    click(&mut rt, "pr-page-thread/thr-rune-port");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(matches!(
+        rt.state.master_feed.sheet_stack.last().map(|l| &l.kind),
+        Some(crate::app::master_feed::MasterSheetKind::Thread { thread_id, .. })
+            if thread_id == "thr-rune-port"
+    ));
+}
+
+#[test]
+fn single_archived_linked_thread_still_shows_in_status_card_and_opens() {
+    let (mut rt, _) = page(every_method(), 1360.0);
+    let pr = rt
+        .state
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 415)
+        .cloned()
+        .expect("PR 415");
+    let project_id = pr.project_id.clone();
+    let link = test_pr_link(&pr.repository, pr.number);
+    rt.update(move |s, _| {
+        let mut archived = test_thread("thr-archived-pr", &project_id, "Archived PR thread");
+        archived.archived_at = Some("2026-12-22T00:00:00Z".into());
+        archived.pull_requests = vec![link];
+        s.archived_threads.push(archived);
+    });
+    settle(&mut rt);
+
+    assert_eq!(rt.state.threads_linked_to_pr_in_env(None, &pr).len(), 1);
+    assert!(
+        rt.find("pr-page-thread/thr-archived-pr").is_some(),
+        "single archived linked thread must still appear in the status card"
+    );
+    assert!(reads(&rt, "Archived"));
+    click(&mut rt, "pr-page-thread/thr-archived-pr");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-archived-pr"));
+}
