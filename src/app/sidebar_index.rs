@@ -257,11 +257,32 @@ impl AppState {
                 continue;
             }
             let folder = folder_of.get(thread.project_id.as_str()).copied();
-            let found = |text: &str| contains_ignore_ascii_case(text, &query);
-            let matches = folder.is_some_and(|i| found(&folders[i].0.title))
-                || found(&thread.title)
-                || thread.branch.as_deref().is_some_and(found)
-                || found(&thread.model_selection.model);
+            let active_prs = thread.active_pull_requests();
+            let matches_term = |term: &str| {
+                folder.is_some_and(|i| contains_ignore_ascii_case(&folders[i].0.title, term))
+                    || contains_ignore_ascii_case(&thread.title, term)
+                    || thread
+                        .branch
+                        .as_deref()
+                        .is_some_and(|b| contains_ignore_ascii_case(b, term))
+                    || contains_ignore_ascii_case(&thread.model_selection.model, term)
+                    || active_prs.iter().any(|pr| {
+                        let hash_num = format!("#{}", pr.number);
+                        contains_ignore_ascii_case(&hash_num, term)
+                            || contains_ignore_ascii_case(&pr.repository, term)
+                            || pr
+                                .title
+                                .as_deref()
+                                .is_some_and(|title| contains_ignore_ascii_case(title, term))
+                    })
+            };
+            let matches = if query.is_empty() {
+                true
+            } else if query.contains(char::is_whitespace) {
+                query.split_whitespace().all(matches_term)
+            } else {
+                matches_term(&query)
+            };
             if !matches {
                 continue;
             }

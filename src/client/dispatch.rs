@@ -611,8 +611,8 @@ fn handle_rpc_failure(
                 directory_path,
             });
         }
-        Some(PendingRpc::SearchThreads { query }) => {
-            sink.emit(ClientEvent::ThreadSearchFailed { query });
+        Some(PendingRpc::SearchThreads { query, origin }) => {
+            sink.emit(ClientEvent::ThreadSearchFailed { query, origin });
         }
         Some(PendingRpc::WriteProjectFile(save)) if file_save::is_changed_on_disk(exit) => {
             sink.emit(ClientEvent::ProjectFileSaveFailed {
@@ -2000,14 +2000,15 @@ pub(super) fn handle_rpc_success(
                 result,
             });
         }
-        PendingRpc::SearchThreads { query } => {
+        PendingRpc::SearchThreads { query, origin } => {
             let event = match serde_json::from_value::<SearchThreadsResult>(val) {
                 Ok(res) => ClientEvent::ThreadSearchResults {
                     query,
+                    origin,
                     matches: res.matches,
                     threads: res.threads,
                 },
-                Err(_) => ClientEvent::ThreadSearchFailed { query },
+                Err(_) => ClientEvent::ThreadSearchFailed { query, origin },
             };
             sink.emit(event);
         }

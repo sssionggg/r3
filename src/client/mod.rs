@@ -402,7 +402,10 @@ pub(super) enum PendingRpc {
         page: u32,
         head_generation: u64,
     },
-    SearchThreads { query: String },
+    SearchThreads {
+        query: String,
+        origin: ThreadSearchOrigin,
+    },
     Issues {
         merge: bool,
         refresh_epoch: u64,

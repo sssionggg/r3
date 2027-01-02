@@ -32,6 +32,7 @@ fn sidebar_search_keeps_the_highlighted_thread_when_remote_results_arrive() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::ThreadSearchResults {
             query: "t3code".into(),
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
             matches: vec![ThreadSearchMatch {
                 thread_id: past.id.clone(),
                 quality: Some(10.0),
@@ -73,6 +74,7 @@ fn sidebar_shortcuts_restore_focus_and_history_without_accepting_old_matches() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::ThreadSearchResults {
             query: "backpressure".into(),
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
             matches: vec![ThreadSearchMatch {
                 thread_id: "thr-rune-port".into(),
                 ..Default::default()
@@ -670,6 +672,7 @@ fn sidebar_search_separates_active_and_settled_with_status_filter_pills() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::ThreadSearchResults {
             query: "slack".into(),
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
             matches: vec![
                 ThreadSearchMatch {
                     thread_id: "sr-settled".into(),
@@ -1754,4 +1757,243 @@ fn usage_limits_burndown_defaults_all_providers_to_weekly() {
     assert!(shows(&rt, "limit-burndown-canvas/go_weekly"));
     assert!(shows(&rt, "limit-burndown-canvas/gemini-weekly"));
     assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+}
+
+#[test]
+fn palette_searches_older_settled_threads_pr_titles_and_messages_with_isolation() {
+    use crate::client::ThreadSearchOrigin;
+    use crate::protocol::{
+        OlderSettledCount, OlderSettledSummary, ThreadPullRequestLink, ThreadPullRequestSnapshot,
+    };
+
+    let (mut state, sent) = harness::live();
+    state.older_settled = Some(OlderSettledSummary {
+        before: "2026-12-15T00:00:00Z".to_owned(),
+        as_of_sequence: 42,
+        counts: vec![OlderSettledCount {
+            project_id: "proj-t3code".to_owned(),
+            count: 9,
+        }],
+    });
+    let mut rt = runtime(state);
+    harness::commands(&sent);
+
+    // 1. Open Cmd+K and type a query -> dispatches Palette search with `older_settled_before`.
+    command(&mut rt, 'k', false);
+    press(&mut rt, Key::Text("lookahead".into()));
+    settle(&mut rt);
+    let cmds = harness::commands(&sent);
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::SearchThreads {
+                query,
+                project_ids: None,
+                older_settled_before,
+                titles_only: false,
+                origin: ThreadSearchOrigin::Palette,
+                ..
+            } if query == "lookahead"
+                && older_settled_before.as_deref() == Some("2026-12-15T00:00:00Z")
+        )),
+        "Cmd+K must dispatch SearchThreads with older_settled_before and Palette origin: {cmds:?}"
+    );
+    assert!(rt.state.is_palette_thread_search_pending());
+    assert!(
+        shows(&rt, "palette-search-pending"),
+        "Cmd+K must show searching indicator while waiting for older settled threads"
+    );
+    assert!(
+        rt.state.thread_search_last_dispatched.is_empty(),
+        "Palette search must not overwrite sidebar search state"
+    );
+
+    // 2. Deliver older settled threads: one matching by title, one by PR title, one only in messages.
+    let mut old_title = test_thread(
+        "old-settled-title",
+        "proj-t3code",
+        "Rebase & fix feat(planner): add slot lookahead",
+    );
+    old_title.settled_at = Some("2026-12-10T00:00:00Z".into());
+    old_title.settled_override = Some("settled".into());
+
+    let mut old_pr = test_thread("old-settled-pr", "proj-t3code", "Rank Open PRs by Impact");
+    old_pr.settled_at = Some("2026-12-08T00:00:00Z".into());
+    old_pr.settled_override = Some("settled".into());
+    old_pr.pull_requests.push(ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/router-rs".to_owned(),
+        number: 3605,
+        url: "https://github.com/acme/router-rs/pull/3605".to_owned(),
+        source: "linked".to_owned(),
+        linked_at: "2026-12-08T00:00:00Z".to_owned(),
+        snapshot: Some(Box::new(ThreadPullRequestSnapshot {
+            state: Some("merged".to_owned()),
+            title: Some("feat(planner): add slot lookahead, cliff guard".to_owned()),
+            ..Default::default()
+        })),
+    });
+
+    let mut old_msg = test_thread(
+        "old-settled-msg",
+        "proj-t3code",
+        "Parallel PR conflict auto rebase",
+    );
+    old_msg.settled_at = Some("2026-12-05T00:00:00Z".into());
+    old_msg.settled_override = Some("settled".into());
+
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadSearchResults {
+            query: "lookahead".to_owned(),
+            origin: ThreadSearchOrigin::Palette,
+            matches: vec![ThreadSearchMatch {
+                thread_id: "old-settled-msg".to_owned(),
+                project_id: "proj-t3code".to_owned(),
+                source: "user".to_owned(),
+                snippet: "we need slot lookahead before landing".to_owned(),
+                quality: Some(1.25),
+                message_id: Some("msg-look-1".to_owned()),
+                ..Default::default()
+            }],
+            threads: vec![old_title, old_pr, old_msg],
+        });
+    });
+    settle(&mut rt);
+
+    assert!(!rt.state.is_palette_thread_search_pending());
+    let items = rt.state.palette_items();
+    let title_item = items
+        .iter()
+        .find(|it| it.id == "jump-old-settled-title")
+        .expect("older settled title match must appear in Cmd+K");
+    assert!(title_item.settled);
+    assert_eq!(title_item.group, "Threads");
+
+    let pr_item = items
+        .iter()
+        .find(|it| it.id == "jump-old-settled-pr")
+        .expect("older settled PR-title match must appear in Cmd+K");
+    assert!(pr_item.settled);
+    assert_eq!(pr_item.group, "Threads");
+    assert!(
+        pr_item
+            .subtitle
+            .contains("PR: #3605 feat(planner): add slot lookahead"),
+        "PR-matched thread subtitle should explain the PR match: {}",
+        pr_item.subtitle
+    );
+
+    let msg_item = items
+        .iter()
+        .find(|it| it.id == "jump-msg-old-settled-msg")
+        .expect("message-only match must appear under In messages");
+    assert_eq!(msg_item.group, "In messages");
+    assert!(msg_item.settled);
+    assert!(msg_item.subtitle.starts_with("You: "));
+    assert!(
+        !items.iter().any(|it| it.id == "jump-old-settled-msg"),
+        "message-only match must not be duplicated under Threads"
+    );
+    assert!(shows(&rt, "heading/In messages"));
+    assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+
+    // 3. Selecting the In messages row retains the older settled thread and sets pending_message_jump.
+    click(&mut rt, "jump-msg-old-settled-msg");
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("old-settled-msg"));
+    assert!(
+        rt.state.thread_by_id("old-settled-msg").is_some(),
+        "opened older settled thread must be retained in state.threads after closing palette"
+    );
+    assert_eq!(
+        rt.state
+            .pending_message_jump
+            .as_ref()
+            .map(|j| (j.thread_id.as_str(), j.message_id.as_str())),
+        Some(("old-settled-msg", "msg-look-1"))
+    );
+    assert!(rt.state.palette_thread_search_extra_threads.is_empty());
+
+    // 4. `>settle` (commands-only) must NOT dispatch SearchThreads; 2-char query uses titles_only.
+    command(&mut rt, 'k', false);
+    harness::commands(&sent);
+    press(&mut rt, Key::Text(">settle".into()));
+    settle(&mut rt);
+    assert!(
+        !harness::commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SearchThreads { .. })),
+        "> commands-only query must not hit orchestration.searchThreads"
+    );
+
+    click(&mut rt, "picker-clear");
+    press(&mut rt, Key::Text("ci".into()));
+    settle(&mut rt);
+    let short_cmds = harness::commands(&sent);
+    assert!(
+        short_cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::SearchThreads {
+                query,
+                titles_only: true,
+                origin: ThreadSearchOrigin::Palette,
+                ..
+            } if query == "ci"
+        )),
+        "2-char palette query must pass titles_only=true: {short_cmds:?}"
+    );
+
+    // 5. Failed palette search surfaces error with Retry button.
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadSearchFailed {
+            query: "ci".to_owned(),
+            origin: ThreadSearchOrigin::Palette,
+        });
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, "palette-search-error"));
+    click(&mut rt, "palette-search-retry");
+    assert!(
+        harness::commands(&sent).iter().any(|c| matches!(
+            c,
+            ClientCommand::SearchThreads {
+                query,
+                origin: ThreadSearchOrigin::Palette,
+                ..
+            } if query == "ci"
+        )),
+        "clicking palette-search-retry must re-dispatch SearchThreads"
+    );
+}
+
+#[test]
+fn sidebar_search_matches_linked_pr_titles_and_multi_word_queries() {
+    use crate::protocol::{ThreadPullRequestLink, ThreadPullRequestSnapshot};
+
+    let mut state = AppState::new_with_fixtures();
+    let mut pr_settled = test_thread("sr-pr-settled", "proj-t3code", "Quote Quality Improvement");
+    pr_settled.settled_at = Some("2026-12-20T00:00:00Z".into());
+    pr_settled.settled_override = Some("settled".into());
+    pr_settled.pull_requests.push(ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/router-rs".to_owned(),
+        number: 3605,
+        url: "https://github.com/acme/router-rs/pull/3605".to_owned(),
+        source: "linked".to_owned(),
+        linked_at: "2026-12-20T00:00:00Z".to_owned(),
+        snapshot: Some(Box::new(ThreadPullRequestSnapshot {
+            state: Some("merged".to_owned()),
+            title: Some("feat(planner): add slot lookahead, cliff guard".to_owned()),
+            ..Default::default()
+        })),
+    });
+    state.threads.push(pr_settled);
+
+    let mut rt = runtime(state);
+    command(&mut rt, 'f', true);
+    press(&mut rt, Key::Text("planner lookahead".into()));
+    settle(&mut rt);
+    assert_eq!(rt.state.sidebar_search_ids(), ["sr-pr-settled"]);
+    assert!(shows(&rt, "search-result/sr-pr-settled"));
+    assert!(shows(&rt, "search-section-settled"));
 }

@@ -163,6 +163,7 @@ impl AppState {
             subtitle: path[..path.len() - file_name(path).len()].trim_end_matches('/').to_owned(),
             project_title: None,
             badge: None,
+            settled: false,
             shortcut: None,
             action: PaletteAction::OpenFile { path: path.to_owned(), line },
         };

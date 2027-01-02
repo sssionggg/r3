@@ -1637,6 +1637,7 @@ fn background_events_preserve_drafts_prevent_sequence_gaps_and_reattach_workspac
     studio_tx
         .send(ClientEvent::ThreadSearchResults {
             query: "kernel".to_owned(),
+            origin: crate::client::ThreadSearchOrigin::Sidebar,
             matches: vec![crate::protocol::ThreadSearchMatch {
                 thread_id: "studio-old-1".to_owned(),
                 project_id: "p-studio".to_owned(),

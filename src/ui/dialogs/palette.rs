@@ -3,13 +3,13 @@
 use rune::{
     Color, Cursor, El, Icon, ScrollSpec, Span, TextStyle, Tx, col, el, icon, row, text,
 };
-use rune_kit::{Kit, TextInput, shell::INSPECTOR};
+use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput, shell::INSPECTOR};
 
 use crate::app::{
     ActiveModal, AppState, PaletteAction, PaletteBadge, PaletteItem, PaletteScope, WorkspaceTab,
     name_and_line,
 };
-use crate::ui::sidebar::project_monogram_badge;
+use crate::ui::sidebar::{project_monogram_badge, project_monogram_inner};
 use crate::ui::theme::*;
 
 use super::mount_palette_overlay;
@@ -34,6 +34,9 @@ fn command_icon(action: &PaletteAction) -> &'static Icon {
         OpenFile { .. } => &ICON_FILE,
         ToggleTheme => &ICON_THEME,
         ToggleSidebar | ToggleBoringSidebar => &ICON_LAYERS,
+        SelectThread(_) | OpenThreadElsewhere { .. } | SelectThreadAtMessage { .. } => {
+            &ICON_THREADS
+        }
         SnoozeThreadPreset(_) | SnoozeThreadCustom => &ICON_ALARM_CLOCK,
         MoveThread { up: true } => &ICON_ARROW_UP,
         MoveThread { up: false } => &ICON_ARROW_DOWN,
@@ -80,7 +83,7 @@ fn result_icon(item: &PaletteItem, active: bool, k: &Kit) -> El {
         Some(PaletteBadge::IssueClosed) => (&ICON_CHECK_CIRCLE, merged_color(k)),
         None => {
             if let Some(project) = &item.project_title {
-                return project_monogram_badge(project, 21.0, k);
+                return project_monogram_inner(project, 21.0, item.settled, k);
             }
             (
                 command_icon(&item.action),
@@ -95,7 +98,7 @@ fn result_icon(item: &PaletteItem, active: bool, k: &Kit) -> El {
 }
 
 // ASCII case folding keeps the byte offsets valid for non-ASCII filenames and titles.
-fn result_title(title: String, query: &str, active: bool, k: &Kit) -> El {
+fn result_title(title: String, query: &str, settled: bool, active: bool, k: &Kit) -> El {
     let trimmed = query.trim_start().trim_start_matches('>').trim();
     let mut spans = Vec::new();
     if !trimmed.is_empty() {
@@ -125,8 +128,84 @@ fn result_title(title: String, query: &str, active: bool, k: &Kit) -> El {
         .font(if active { k.ty.ui_medium } else { k.ty.ui })
         .color(if active {
             k.c.text_strong
+        } else if settled {
+            k.c.text_muted
         } else {
             k.c.text_base
+        })
+        .truncate();
+    if !spans.is_empty() {
+        el = el.spans(spans);
+    }
+    el
+}
+
+fn result_subtitle(
+    sub: String,
+    query: &str,
+    is_message: bool,
+    settled: bool,
+    active: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let mut spans = Vec::new();
+    let prefix_len = if is_message {
+        if sub.starts_with("You: ") {
+            let color = if settled && !active {
+                c.info.fg.alpha(0.75)
+            } else {
+                c.info.fg
+            };
+            spans.push(Span::new(0, "You: ".len()).color(color));
+            "You: ".len()
+        } else if sub.starts_with("Agent: ") {
+            let color = if settled && !active {
+                c.success.fg.alpha(0.75)
+            } else {
+                c.success.fg
+            };
+            spans.push(Span::new(0, "Agent: ".len()).color(color));
+            "Agent: ".len()
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let trimmed = query.trim_start().trim_start_matches('>').trim();
+    if !trimmed.is_empty() && prefix_len < sub.len() {
+        let lower_query = trimmed.to_ascii_lowercase();
+        let tail = &sub[prefix_len..];
+        let mut matches: Vec<_> = lower_query
+            .split_whitespace()
+            .filter_map(|word| {
+                crate::app::find_ignore_ascii_case(tail, word)
+                    .map(|start| (prefix_len + start, prefix_len + start + word.len()))
+            })
+            .collect();
+        matches.sort_unstable();
+        let hit_color = if settled && !active {
+            c.text_base
+        } else {
+            c.text_strong
+        };
+        let mut offset = prefix_len;
+        for (start, end) in matches {
+            let clamped = start.max(offset);
+            if end > clamped && sub.is_char_boundary(clamped) && sub.is_char_boundary(end) {
+                spans.push(Span::new(clamped, end).bold().color(hit_color));
+                offset = end;
+            }
+        }
+    }
+    let mut el = text(sub)
+        .w_full()
+        .font(meta_font(k))
+        .color(if settled && !active {
+            c.text_faint
+        } else {
+            c.text_muted
         })
         .truncate();
     if !spans.is_empty() {
@@ -139,6 +218,8 @@ fn result_content(
     title: String,
     query: &str,
     subtitle: Option<String>,
+    is_message: bool,
+    settled: bool,
     active: bool,
     k: &Kit,
 ) -> El {
@@ -147,14 +228,8 @@ fn result_content(
         .shrink()
         .min_w(0.0)
         .gap(2.0)
-        .child(result_title(title, query, active, k))
-        .children(subtitle.map(|sub| {
-            text(sub)
-                .w_full()
-                .font(meta_font(k))
-                .color(k.c.text_muted)
-                .truncate()
-        }))
+        .child(result_title(title, query, settled, active, k))
+        .children(subtitle.map(|sub| result_subtitle(sub, query, is_message, settled, active, k)))
 }
 
 fn picker_row(key: String, title: String, selected: bool, k: &Kit) -> El {
@@ -276,6 +351,7 @@ fn picker_header(s: &AppState, k: &Kit) -> El {
             if commands {
                 s.palette_selected_idx = 0;
                 s.look_for_files();
+                s.sync_palette_thread_search();
                 tx.scroll_to_y("palette-scroll", 0.0);
             } else {
                 s.new_thread_selected_idx = 0;
@@ -405,8 +481,64 @@ pub(super) fn mount_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         PaletteScope::Files => name_and_line(&s.palette_query.text).0,
         _ => &s.palette_query.text,
     };
+    let searching_threads = matches!(scope, PaletteScope::All | PaletteScope::Threads)
+        && s.is_palette_thread_search_pending();
+    let thread_search_error = matches!(scope, PaletteScope::All | PaletteScope::Threads)
+        .then(|| s.palette_thread_search_error.as_deref())
+        .flatten();
     let mut list = col().w_full().px(9.0).py(8.0).gap(2.0);
-    if items.is_empty() {
+    if let Some(err) = thread_search_error
+        && !searching_threads
+    {
+        list = list.child(
+            row()
+                .key("palette-search-error")
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(k.radius.md)
+                .center_y()
+                .fill(c.warning.bg.alpha(0.35))
+                .child(icon(&ICON_ALERT_TRIANGLE, 13.0).color(c.warning.fg).shrink_by(0.0))
+                .child(
+                    text(err.to_owned())
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Retry")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut AppState| {
+                            s.retry_palette_thread_search();
+                        })
+                        .build(k)
+                        .shrink_by(0.0)
+                        .key("palette-search-retry"),
+                ),
+        );
+    }
+    if items.is_empty() && searching_threads {
+        list = list.child(
+            col()
+                .key("palette-search-pending")
+                .w_full()
+                .py(26.0)
+                .gap(8.0)
+                .center()
+                .child(loading_spinner(18.0, c.icon_muted))
+                .child(
+                    text("Searching threads and messages…")
+                        .font(k.ty.body_medium)
+                        .color(c.text_muted),
+                ),
+        );
+    } else if items.is_empty() {
         let title = if scope == PaletteScope::Files {
             no_files(s, query)
         } else if query.trim().is_empty() {
@@ -468,15 +600,27 @@ pub(super) fn mount_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
         }
         let active = cursor == idx;
         let mark = result_icon(&item, active, k);
-        let current = matches!(&item.action, PaletteAction::SelectThread(id) if s.selected_thread.as_ref() == Some(id));
+        let current = matches!(
+            &item.action,
+            PaletteAction::SelectThread(id)
+                | PaletteAction::SelectThreadAtMessage {
+                    server: None,
+                    thread: id,
+                    ..
+                } if s.selected_thread.as_ref() == Some(id)
+        );
         let has_detail =
             item.project_title.is_some()
                 || matches!(item.action, PaletteAction::ToggleModelPicker)
                 || matches!(item.action, PaletteAction::OpenFile { .. }) && !item.subtitle.is_empty();
+        let is_message = item.group == "In messages";
+        let settled = item.settled;
         let content = result_content(
             item.title.clone(),
             query,
             has_detail.then_some(item.subtitle),
+            is_message,
+            settled,
             active,
             k,
         );
@@ -491,8 +635,34 @@ pub(super) fn mount_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
             entry = entry.child(result_keys(sc, active, k));
         } else if current {
             entry = entry.child(meta_text("Current", k));
+        } else if settled {
+            entry = entry.child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .child(icon(&ICON_CHECK_CIRCLE, 12.0).color(c.text_faint))
+                    .child(text("Settled").font(meta_font(k)).color(c.text_faint)),
+            );
         }
         list = list.child(entry);
+    }
+    if count > 0 && searching_threads {
+        list = list.child(
+            row()
+                .key("palette-search-pending")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(7.0)
+                .center_y()
+                .child(loading_spinner(12.0, c.text_muted))
+                .child(
+                    text("Searching older threads and messages…")
+                        .font(meta_font(k))
+                        .color(c.text_muted),
+                ),
+        );
     }
 
     let header = col()
@@ -567,7 +737,15 @@ pub(super) fn mount_new_thread(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .as_ref()
                 .map(|p| p.workspace_root.clone())
                 .or_else(|| s.scratch_workspace_root.clone());
-            let content = result_content(title.clone(), &s.new_thread_search.text, folder, active, k);
+            let content = result_content(
+                title.clone(),
+                &s.new_thread_search.text,
+                folder,
+                false,
+                false,
+                active,
+                k,
+            );
             let mut entry = picker_row(key, format!("New thread in {title}"), active, k)
                 .child(mark)
                 .child(content);

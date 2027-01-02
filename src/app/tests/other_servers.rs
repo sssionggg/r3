@@ -1512,3 +1512,182 @@ fn pooled_unquarantined_browser_download_surfaces_warning_banner() {
         state.error_banner
     );
 }
+
+#[test]
+fn palette_and_sidebar_search_find_older_settled_and_pr_matched_threads_on_other_servers() {
+    use crate::client::ThreadSearchOrigin;
+    use crate::protocol::{
+        OlderSettledCount, OlderSettledSummary, ThreadPullRequestLink, ThreadPullRequestSnapshot,
+        ThreadSearchMatch,
+    };
+
+    let (mut rt, _sent) = both();
+    rt.update(|s, _| {
+        let build = s.other_servers.get_mut(BUILD).expect("build server");
+        build.live.older_settled = Some(OlderSettledSummary {
+            before: "2026-12-12T00:00:00Z".to_owned(),
+            as_of_sequence: 19,
+            counts: vec![OlderSettledCount {
+                project_id: "p-app".to_owned(),
+                count: 4,
+            }],
+        });
+        let far2 = build.threads.iter_mut().find(|t| t.id == "far-2").unwrap();
+        far2.settled_at = Some("2026-12-18T00:00:00Z".into());
+        far2.settled_override = Some("settled".into());
+        far2.pull_requests.push(ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/router-rs".to_owned(),
+            number: 3605,
+            url: "https://github.com/acme/router-rs/pull/3605".to_owned(),
+            source: "linked".to_owned(),
+            linked_at: "2026-12-18T00:00:00Z".to_owned(),
+            snapshot: Some(Box::new(ThreadPullRequestSnapshot {
+                state: Some("merged".to_owned()),
+                title: Some("feat(planner): add slot lookahead".to_owned()),
+                ..Default::default()
+            })),
+        });
+    });
+    forget(&rt.state.other_servers.wires[BUILD].0);
+
+    // 1. Cmd+K searches BUILD with `older_settled_before` and matches loaded PR-titled settled
+    //    threads plus unloaded older settled threads + In messages returned from BUILD.
+    command_palette(&mut rt);
+    press(&mut rt, Key::Text("lookahead".into()));
+    settle(&mut rt);
+    let build_cmds = asked(&rt, BUILD);
+    assert!(
+        build_cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::SearchThreads {
+                query,
+                older_settled_before,
+                environment_label,
+                origin: ThreadSearchOrigin::Palette,
+                ..
+            } if query == "lookahead"
+                && older_settled_before.as_deref() == Some("2026-12-12T00:00:00Z")
+                && environment_label.as_deref() == Some("Build server")
+        )),
+        "Cmd+K must query pooled servers with their older_settled_before: {build_cmds:?}"
+    );
+    assert!(rt.state.is_palette_thread_search_pending());
+
+    let mut remote_old = thread("far-old-1", "p-app", "Landing-slot lookahead cleanup", 2);
+    remote_old.settled_at = Some("2026-12-01T00:00:00Z".into());
+    remote_old.settled_override = Some("settled".into());
+    let mut remote_msg = thread("far-old-msg", "p-app", "Auto rebase queue", 1);
+    remote_msg.settled_at = Some("2026-11-28T00:00:00Z".into());
+    remote_msg.settled_override = Some("settled".into());
+
+    say(
+        &mut rt,
+        BUILD,
+        ClientEvent::ThreadSearchResults {
+            query: "lookahead".to_owned(),
+            origin: ThreadSearchOrigin::Palette,
+            matches: vec![ThreadSearchMatch {
+                thread_id: "far-old-msg".to_owned(),
+                project_id: "p-app".to_owned(),
+                source: "assistant".to_owned(),
+                snippet: "Enabled lookahead fallback on Build server".to_owned(),
+                quality: Some(1.1),
+                message_id: Some("msg-build-9".to_owned()),
+                ..Default::default()
+            }],
+            threads: vec![remote_old, remote_msg],
+        },
+    );
+
+    let items = rt.state.palette_items();
+    let pr_loaded = items
+        .iter()
+        .find(|it| it.id == "jump-env-build/far-2")
+        .expect("loaded settled thread on BUILD matched by PR title must appear in Cmd+K");
+    assert!(pr_loaded.settled);
+    assert!(pr_loaded.subtitle.contains("PR: #3605 feat(planner): add slot lookahead"));
+    assert!(pr_loaded.subtitle.contains("on Build server"));
+
+    let older_found = items
+        .iter()
+        .find(|it| it.id == "jump-env-build/far-old-1")
+        .expect("unloaded older settled thread on BUILD must appear in Cmd+K");
+    assert!(older_found.settled);
+    assert!(older_found.subtitle.contains("Settled"));
+    assert!(older_found.subtitle.contains("on Build server"));
+
+    let msg_found = items
+        .iter()
+        .find(|it| it.id == "jump-msg-env-build/far-old-msg")
+        .expect("message match on BUILD must appear under In messages");
+    assert_eq!(msg_found.group, "In messages");
+    assert!(msg_found.settled);
+    assert!(msg_found.subtitle.starts_with("Agent: "));
+
+    // Clicking the unloaded older settled thread switches to BUILD and retains it in `threads`.
+    click(&mut rt, "jump-env-build/far-old-1");
+    assert_eq!(rt.state.environment.environment_id, BUILD);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("far-old-1"));
+    assert!(
+        rt.state.thread_by_id("far-old-1").is_some(),
+        "opening an older settled thread on another server from Cmd+K must retain its shell"
+    );
+
+    // 2. Sidebar search on the original pair matches PR titles on BUILD and waits while BUILD is pending.
+    let (mut rt2, _sent2) = both();
+    rt2.update(|s, _| {
+        let far2 = s
+            .other_servers
+            .get_mut(BUILD)
+            .unwrap()
+            .threads
+            .iter_mut()
+            .find(|t| t.id == "far-2")
+            .unwrap();
+        far2.settled_at = Some("2026-12-18T00:00:00Z".into());
+        far2.settled_override = Some("settled".into());
+        far2.pull_requests.push(ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/router-rs".to_owned(),
+            number: 3605,
+            url: "https://github.com/acme/router-rs/pull/3605".to_owned(),
+            source: "linked".to_owned(),
+            linked_at: "2026-12-18T00:00:00Z".to_owned(),
+            snapshot: Some(Box::new(ThreadPullRequestSnapshot {
+                state: Some("merged".to_owned()),
+                title: Some("feat(planner): add slot lookahead".to_owned()),
+                ..Default::default()
+            })),
+        });
+    });
+    search(&mut rt2, "planner lookahead");
+    // Focused server answers empty, but BUILD is still pending -> sidebar remains pending.
+    rt2.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadSearchResults {
+            query: "planner lookahead".to_owned(),
+            origin: ThreadSearchOrigin::Sidebar,
+            matches: Vec::new(),
+            threads: Vec::new(),
+        });
+    });
+    settle(&mut rt2);
+    assert!(
+        rt2.state.is_sidebar_thread_search_pending(),
+        "sidebar search must stay pending while a pooled server search is still in flight"
+    );
+    assert!(shows(&rt2, "sidebar-search-pending"));
+    say(
+        &mut rt2,
+        BUILD,
+        ClientEvent::ThreadSearchResults {
+            query: "planner lookahead".to_owned(),
+            origin: ThreadSearchOrigin::Sidebar,
+            matches: Vec::new(),
+            threads: Vec::new(),
+        },
+    );
+    assert!(!rt2.state.is_sidebar_thread_search_pending());
+    assert_eq!(rt2.state.sidebar_search_ids(), ["far-2"]);
+    assert!(shows(&rt2, "search-result/far-2"));
+}

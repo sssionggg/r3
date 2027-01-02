@@ -354,6 +354,7 @@ impl OtherServer {
         self.threads
             .iter()
             .chain(self.live.thread_search_extra_threads.iter())
+            .chain(self.live.palette_thread_search_extra_threads.iter())
             .find(|t| t.id == id)
     }
 
@@ -1544,6 +1545,8 @@ impl AppState {
         let mut clear_prefetches = false;
         let mut resubscribe_home_master = false;
         let mut is_back = false;
+        let mut shell_loaded = false;
+        let palette_search_query = self.palette_thread_search_query();
         let Some(server) = self.other_servers.get_mut(id) else { return };
         // Which thread there may be news of: one of them, or any.
         let news: Option<String> = match event {
@@ -2102,7 +2105,12 @@ impl AppState {
                 }
                 return;
             }
-            ClientEvent::ThreadSearchResults { query, matches, threads } => {
+            ClientEvent::ThreadSearchResults {
+                query,
+                origin: crate::client::ThreadSearchOrigin::Sidebar,
+                matches,
+                threads,
+            } => {
                 if self.search.text.trim() == query.trim() {
                     server.live.thread_search_pending = false;
                     server.live.thread_search_matches.clear();
@@ -2113,8 +2121,34 @@ impl AppState {
                 }
                 return;
             }
-            ClientEvent::ThreadSearchFailed { .. } => {
+            ClientEvent::ThreadSearchResults {
+                query,
+                origin: crate::client::ThreadSearchOrigin::Palette,
+                matches,
+                threads,
+            } => {
+                if palette_search_query.as_deref() == Some(query.trim()) {
+                    server.live.palette_thread_search_pending = false;
+                    server.live.palette_thread_search_matches.clear();
+                    for m in matches {
+                        server.live.palette_thread_search_matches.insert(m.thread_id.clone(), m);
+                    }
+                    server.live.palette_thread_search_extra_threads = threads;
+                }
+                return;
+            }
+            ClientEvent::ThreadSearchFailed {
+                origin: crate::client::ThreadSearchOrigin::Sidebar,
+                ..
+            } => {
                 server.live.thread_search_pending = false;
+                return;
+            }
+            ClientEvent::ThreadSearchFailed {
+                origin: crate::client::ThreadSearchOrigin::Palette,
+                ..
+            } => {
+                server.live.palette_thread_search_pending = false;
                 return;
             }
             ClientEvent::ThreadPrefetchFailed(thread_id) => {
@@ -2780,6 +2814,8 @@ impl AppState {
                 }
                 if !live {
                     server.live.host_resources.mark_disconnected();
+                    server.live.thread_search_pending = false;
+                    server.live.palette_thread_search_pending = false;
                     if !server.live.runtime_requests.sending.is_empty() {
                         server.live.runtime_requests.sending.clear();
                         error_banner_msg = Some(format!(
@@ -2810,6 +2846,8 @@ impl AppState {
             ClientEvent::ConnectionOffline { label, detail } => {
                 server.reach = Reach::Offline;
                 server.live.connection = ConnectionState::Offline { label, detail };
+                server.live.thread_search_pending = false;
+                server.live.palette_thread_search_pending = false;
                 if !server.live.runtime_requests.sending.is_empty() {
                     server.live.runtime_requests.sending.clear();
                     error_banner_msg = Some(format!(
@@ -2836,6 +2874,8 @@ impl AppState {
                 // Its worker gave up. Once it got in, this is about something smaller.
                 if !server.joined {
                     server.reach = Reach::Offline;
+                    server.live.thread_search_pending = false;
+                    server.live.palette_thread_search_pending = false;
                     server.live.runtime_requests.sending.clear();
                     server.close();
                     server.try_again_at = Some(Instant::now() + TRY_AGAIN_AFTER);
@@ -2882,6 +2922,7 @@ impl AppState {
                 if is_home_env {
                     resubscribe_home_master = true;
                 }
+                shell_loaded = true;
                 None
             }
             ClientEvent::ThreadUpdated(mut thread) => {
@@ -3171,6 +3212,9 @@ impl AppState {
         if is_back {
             self.upload_pending_hub_attachments(id);
         }
+        if shell_loaded || is_back {
+            self.send_palette_search_to_other_server(id);
+        }
     }
 
     /// Keeps the new token of the T3 Connect account, which bridge `source` got, and tells every
@@ -3383,15 +3427,42 @@ impl AppState {
         if query.is_empty() {
             return Vec::new();
         }
+        let multi_term = query.contains(char::is_whitespace);
         let mut found = self.elsewhere(|server, t| {
-            let has = |text: &str| contains_ignore_ascii_case(text, &query);
-            self.thread_by_id(&t.id).is_none()
-                && (server.live.thread_search_matches.contains_key(&t.id)
-                    || has(&t.title)
-                    || has(server.project_title(&t.project_id))
-                    || has(&server.label)
-                    || t.branch.as_deref().is_some_and(has)
-                    || t.group.as_ref().is_some_and(|g| has(&g.name)))
+            if self.thread_by_id(&t.id).is_some() {
+                return false;
+            }
+            if server.live.thread_search_matches.contains_key(&t.id) {
+                return true;
+            }
+            let project_title = server.project_title(&t.project_id);
+            let active_prs = t.active_pull_requests();
+            let matches_term = |term: &str| {
+                contains_ignore_ascii_case(&t.title, term)
+                    || contains_ignore_ascii_case(project_title, term)
+                    || contains_ignore_ascii_case(&server.label, term)
+                    || t.branch
+                        .as_deref()
+                        .is_some_and(|b| contains_ignore_ascii_case(b, term))
+                    || t.group
+                        .as_ref()
+                        .is_some_and(|g| contains_ignore_ascii_case(&g.name, term))
+                    || contains_ignore_ascii_case(&t.model_selection.model, term)
+                    || active_prs.iter().any(|pr| {
+                        let hash_num = format!("#{}", pr.number);
+                        contains_ignore_ascii_case(&hash_num, term)
+                            || contains_ignore_ascii_case(&pr.repository, term)
+                            || pr
+                                .title
+                                .as_deref()
+                                .is_some_and(|title| contains_ignore_ascii_case(title, term))
+                    })
+            };
+            if multi_term {
+                query.split_whitespace().all(matches_term)
+            } else {
+                matches_term(&query)
+            }
         });
         // Include older/settled threads returned by server-side `orchestration.searchThreads` on
         // pooled live environments.
@@ -3401,7 +3472,8 @@ impl AppState {
                     continue;
                 }
                 for extra in &server.live.thread_search_extra_threads {
-                    if extra.deleted_at.is_some()
+                    if !extra.is_listed()
+                        || extra.is_archived()
                         || self.is_master_on(&server.id, &extra.id)
                         || self.thread_by_id(&extra.id).is_some()
                         || found.iter().any(|r| r.thread.id == extra.id)

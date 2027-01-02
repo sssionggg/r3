@@ -940,11 +940,14 @@ impl AppState {
                         self.prefetch_open_threads_media();
                     }
                     self.lose_sidebar_search();
+                    self.lose_palette_thread_search();
                     if ws_live {
                         self.retry_sidebar_search();
+                        self.retry_palette_thread_search();
                     }
                 } else {
                     self.reset_sidebar_search();
+                    self.reset_palette_thread_search_state(true);
                     self.failed_launch_drafts.clear();
                 }
 
@@ -1165,6 +1168,7 @@ impl AppState {
                 self.clear_in_flight_refresh_spins();
                 self.loading_threads.clear();
                 self.lose_sidebar_search();
+                self.lose_palette_thread_search();
                 match &mut self.connection {
                     ConnectionState::Connected { ws_live, .. } => {
                         *ws_live = false;
@@ -1362,6 +1366,9 @@ impl AppState {
                     if !self.thread_search_pending {
                         self.retry_sidebar_search();
                     }
+                    if !self.palette_thread_search_pending {
+                        self.retry_palette_thread_search();
+                    }
                     if retried_failed_uploads
                         && self
                             .error_banner
@@ -1374,6 +1381,7 @@ impl AppState {
                     self.forget_requests_in_flight();
                     self.scoped_diff_offline();
                     self.lose_sidebar_search();
+                    self.lose_palette_thread_search();
                 }
                 if live {
                     if let Some(err) = self.error_banner.as_deref() {
@@ -1968,6 +1976,10 @@ impl AppState {
                 self.older_settled_error = None;
                 self.older_settled_cursor = None;
                 self.older_settled_cursor_scope = None;
+                if self.palette_thread_search_query().is_some() {
+                    self.palette_thread_search_last_dispatched.clear();
+                    self.sync_palette_thread_search();
+                }
                 self.threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 let still_exists = self
                     .selected_thread
@@ -2987,6 +2999,7 @@ impl AppState {
             }
             ClientEvent::ThreadSearchResults {
                 query,
+                origin: crate::client::ThreadSearchOrigin::Sidebar,
                 matches,
                 threads,
             } => {
@@ -3002,10 +3015,41 @@ impl AppState {
                 }
                 self.thread_search_extra_threads = threads;
             }
-            ClientEvent::ThreadSearchFailed { query } => {
+            ClientEvent::ThreadSearchResults {
+                query,
+                origin: crate::client::ThreadSearchOrigin::Palette,
+                matches,
+                threads,
+            } => {
+                if self.palette_thread_search_query().as_deref() != Some(query.trim()) {
+                    return;
+                }
+                self.palette_thread_search_last_dispatched = query.trim().to_owned();
+                self.palette_thread_search_pending = false;
+                self.palette_thread_search_error = None;
+                self.palette_thread_search_matches.clear();
+                for m in matches {
+                    self.palette_thread_search_matches.insert(m.thread_id.clone(), m);
+                }
+                self.palette_thread_search_extra_threads = threads;
+            }
+            ClientEvent::ThreadSearchFailed {
+                query,
+                origin: crate::client::ThreadSearchOrigin::Sidebar,
+            } => {
                 if self.search.text.trim() == query.trim() {
                     self.thread_search_pending = false;
                     self.thread_search_error = Some("Couldn’t search messages.".to_owned());
+                }
+            }
+            ClientEvent::ThreadSearchFailed {
+                query,
+                origin: crate::client::ThreadSearchOrigin::Palette,
+            } => {
+                if self.palette_thread_search_query().as_deref() == Some(query.trim()) {
+                    self.palette_thread_search_pending = false;
+                    self.palette_thread_search_error =
+                        Some("Couldn’t search older threads and messages.".to_owned());
                 }
             }
             ClientEvent::ThreadItemUpserted {

@@ -1106,11 +1106,13 @@ impl AppState {
         let mut prev_nav = self.current_nav_entry();
         // Older search hits can be outside the loaded shell. Retain the opened
         // thread so its header and composer survive clearing or changing search.
-        if !self.thread_search_extra_threads.is_empty()
+        if (!self.thread_search_extra_threads.is_empty()
+            || !self.palette_thread_search_extra_threads.is_empty())
             && self.thread_by_id(&thread_id).is_none()
             && let Some(hit) = self
                 .thread_search_extra_threads
                 .iter()
+                .chain(self.palette_thread_search_extra_threads.iter())
                 .find(|t| t.id == thread_id)
         {
             self.threads.push(hit.clone());

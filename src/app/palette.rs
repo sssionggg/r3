@@ -6,10 +6,20 @@ use std::time::Instant;
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
-use crate::client::ClientCommand;
+use crate::client::{ClientCommand, ThreadSearchOrigin};
 use crate::custom::spec::{Place, Slot};
-use crate::protocol::ThreadShell;
+use crate::protocol::{ThreadSearchMatch, ThreadShell};
 use crate::ui::prs_issues_view::PrLane;
+
+/// Matches upstream `messageSearchTokens(query).long.length > 0`: server message search needs
+/// at least one 3+ character alphanumeric token (or non-ASCII characters). Shorter queries still
+/// search older settled thread titles when `olderSettledBefore` is passed with `titlesOnly: true`.
+pub(super) fn query_has_message_search_token(query: &str) -> bool {
+    !query.is_ascii()
+        || query
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|tok| tok.chars().count() >= 3)
+}
 
 fn match_rank(title: &str, query: &str) -> u8 {
     let title = title.to_ascii_lowercase();
@@ -25,9 +35,77 @@ fn match_rank(title: &str, query: &str) -> u8 {
         2
     } else if title.contains(query) {
         3
-    } else {
+    } else if query.contains(' ')
+        && query.split_whitespace().all(|term| title.contains(term))
+    {
         4
+    } else {
+        5
     }
+}
+
+fn matched_pr_hint(thr: &ThreadShell, title_lower: &str, terms: &[&str]) -> Option<String> {
+    if terms.is_empty() || terms.iter().all(|term| title_lower.contains(term)) {
+        return None;
+    }
+    let pr = thr.active_pull_requests().into_iter().find(|pr| {
+        let hay = format!(
+            "#{} {} {} {}",
+            pr.number,
+            pr.number,
+            pr.repository.to_ascii_lowercase(),
+            pr.title.as_deref().unwrap_or("").to_ascii_lowercase(),
+        );
+        terms.iter().all(|term| hay.contains(term))
+    })?;
+    let title = pr.title.as_deref().map(str::trim).unwrap_or("");
+    Some(if title.is_empty() {
+        format!("PR: #{} {}", pr.number, pr.repository)
+    } else {
+        format!("PR: #{} {title}", pr.number)
+    })
+}
+
+fn centered_palette_snippet(raw_snippet: &str, query: &str) -> String {
+    let mut clean = String::with_capacity(raw_snippet.len().min(256));
+    for word in raw_snippet.split_whitespace() {
+        if !clean.is_empty() {
+            clean.push(' ');
+        }
+        clean.push_str(word);
+    }
+    if clean.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    let lower: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let mut first_hit: Option<usize> = None;
+    for term in query
+        .split_whitespace()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+    {
+        let needle: Vec<char> = term.chars().collect();
+        for i in 0..chars.len() {
+            if lower[i..].starts_with(&needle) {
+                first_hit = Some(first_hit.map_or(i, |prev| prev.min(i)));
+                break;
+            }
+        }
+    }
+    let start = first_hit.map_or(0, |hit| hit.saturating_sub(24));
+    let end = (start + 96).min(chars.len());
+    let mut out = String::with_capacity(end.saturating_sub(start) + 4);
+    if start > 0 {
+        out.push('…');
+    }
+    for ch in &chars[start..end] {
+        out.push(*ch);
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
 }
 
 struct StaticPaletteCmd(
@@ -154,6 +232,7 @@ impl<'a> PaletteCmdBuilder<'a> {
             subtitle: subtitle.into(),
             project_title: None,
             badge: None,
+            settled: false,
             shortcut,
             action,
         });
@@ -497,6 +576,7 @@ impl AppState {
                 self.palette_scope = PaletteScope::All;
                 self.palette_query.focused = true;
                 self.palette_selected_idx = 0;
+                self.reset_palette_thread_search_state(true);
                 self.pending_focus_key = Some("palette-search-input".to_owned());
                 if !self.prs_loaded_once
                     && self.pull_requests.is_empty()
@@ -577,6 +657,7 @@ impl AppState {
         self.pending_scratch = None;
         self.recaps.report = None;
         self.active_modal = ActiveModal::None;
+        self.reset_palette_thread_search_state(true);
         self.runtime_requests.review = None;
         self.pending_guest_share = None;
         self.thread_handoff_dialog = None;
@@ -936,6 +1017,7 @@ impl AppState {
         self.palette_scope = scope;
         self.palette_query.focused = true;
         self.palette_selected_idx = 0;
+        self.sync_palette_thread_search();
         if scope == PaletteScope::Files {
             self.ensure_file_index();
             self.look_for_files();
@@ -957,6 +1039,154 @@ impl AppState {
         }
         tx.focus("palette-search-input", false);
         tx.scroll_to_y("palette-scroll", 0.0);
+    }
+
+    /// Query currently eligible for Command Palette server-side thread & message search.
+    pub fn palette_thread_search_query(&self) -> Option<String> {
+        if self.active_modal != ActiveModal::CommandPalette {
+            return None;
+        }
+        if !matches!(
+            self.effective_palette_scope(),
+            PaletteScope::All | PaletteScope::Threads
+        ) {
+            return None;
+        }
+        let query = self.palette_query.text.trim();
+        (query.chars().count() >= 2).then(|| query.to_owned())
+    }
+
+    pub fn is_palette_thread_search_pending(&self) -> bool {
+        self.palette_thread_search_pending
+            || self
+                .other_servers
+                .list()
+                .iter()
+                .any(|o| o.live.palette_thread_search_pending)
+    }
+
+    pub(super) fn reset_palette_thread_search_state(&mut self, count_dispatched: bool) -> bool {
+        let pooled_had = self.other_servers.list().iter().any(|o| {
+            o.live.palette_thread_search_pending
+                || !o.live.palette_thread_search_matches.is_empty()
+                || !o.live.palette_thread_search_extra_threads.is_empty()
+        });
+        let had = pooled_had
+            || self.palette_thread_search_pending
+            || self.palette_thread_search_error.is_some()
+            || (count_dispatched && !self.palette_thread_search_last_dispatched.is_empty())
+            || !self.palette_thread_search_matches.is_empty()
+            || !self.palette_thread_search_extra_threads.is_empty();
+        self.palette_thread_search_last_dispatched.clear();
+        self.palette_thread_search_pending = false;
+        self.palette_thread_search_error = None;
+        self.palette_thread_search_matches.clear();
+        self.palette_thread_search_extra_threads.clear();
+        if pooled_had {
+            for other in self.other_servers.list_mut() {
+                other.live.palette_thread_search_pending = false;
+                other.live.palette_thread_search_matches.clear();
+                other.live.palette_thread_search_extra_threads.clear();
+            }
+        }
+        had
+    }
+
+    pub(super) fn lose_palette_thread_search(&mut self) {
+        if std::mem::take(&mut self.palette_thread_search_pending) {
+            self.palette_thread_search_error =
+                Some("The connection dropped before older threads were searched.".to_owned());
+        }
+    }
+
+    /// Synchronizes Command Palette query with server-side `orchestration.searchThreads` across
+    /// the focused server and all live pooled servers so older settled threads (omitted from shell
+    /// snapshots) and message matches appear in `⌘K`.
+    pub fn sync_palette_thread_search(&mut self) -> bool {
+        let Some(query) = self.palette_thread_search_query() else {
+            return self.reset_palette_thread_search_state(true);
+        };
+        if query == self.palette_thread_search_last_dispatched {
+            return false;
+        }
+        self.palette_thread_search_matches.clear();
+        self.palette_thread_search_extra_threads.clear();
+        self.send_palette_thread_search(query)
+    }
+
+    pub fn retry_palette_thread_search(&mut self) -> bool {
+        let Some(query) = self.palette_thread_search_query() else {
+            return false;
+        };
+        self.send_palette_thread_search(query)
+    }
+
+    pub(super) fn send_palette_search_to_other_server(&mut self, server_id: &str) {
+        let Some(query) = self.palette_thread_search_query() else {
+            return;
+        };
+        let titles_only = !query_has_message_search_token(&query);
+        if let Some(other) = self.other_servers.get_mut(server_id)
+            && other.reach == super::Reach::Live
+            && let Some(bridge) = other.bridge.as_ref()
+        {
+            other.live.palette_thread_search_matches.clear();
+            other.live.palette_thread_search_extra_threads.clear();
+            other.live.palette_thread_search_pending = true;
+            let other_before = other.live.older_settled.as_ref().map(|s| s.before.clone());
+            bridge.send(ClientCommand::SearchThreads {
+                query,
+                project_ids: None,
+                environment_label: Some(other.label.clone()),
+                older_settled_before: other_before,
+                titles_only,
+                origin: ThreadSearchOrigin::Palette,
+            });
+        }
+    }
+
+    fn send_palette_thread_search(&mut self, query: String) -> bool {
+        self.palette_thread_search_pending = false;
+        self.palette_thread_search_last_dispatched = query.clone();
+        self.palette_thread_search_error = None;
+        let titles_only = !query_has_message_search_token(&query);
+        let environment_label = (!self.environment.label.is_empty())
+            .then(|| self.environment.label.clone());
+        let older_settled_before = self.older_settled.as_ref().map(|s| s.before.clone());
+        let mut any_sent = false;
+        if self.send_live(ClientCommand::SearchThreads {
+            query: query.clone(),
+            project_ids: None,
+            environment_label,
+            older_settled_before,
+            titles_only,
+            origin: ThreadSearchOrigin::Palette,
+        }) {
+            self.palette_thread_search_pending = true;
+            any_sent = true;
+        }
+        for other in self.other_servers.list_mut() {
+            other.live.palette_thread_search_matches.clear();
+            other.live.palette_thread_search_extra_threads.clear();
+            if other.reach == super::Reach::Live
+                && let Some(bridge) = other.bridge.as_ref()
+            {
+                other.live.palette_thread_search_pending = true;
+                let other_before = other.live.older_settled.as_ref().map(|s| s.before.clone());
+                bridge.send(ClientCommand::SearchThreads {
+                    query: query.clone(),
+                    project_ids: None,
+                    environment_label: Some(other.label.clone()),
+                    older_settled_before: other_before,
+                    titles_only,
+                    origin: ThreadSearchOrigin::Palette,
+                });
+                any_sent = true;
+            } else {
+                other.live.palette_thread_search_pending = false;
+            }
+        }
+        any_sent
     }
 
     pub fn palette_items(&self) -> Vec<PaletteItem> {
@@ -995,8 +1225,11 @@ impl AppState {
         }
         // Rank the full set of matches *before* limiting each category. Otherwise
         // an exact title or issue number could be buried behind newer partial matches.
-        let mut add_results =
-            |kind, preview, append: fn(&Self, &mut Vec<PaletteItem>, &[&str], usize)| {
+        let add_results =
+            |items: &mut Vec<PaletteItem>,
+             kind,
+             preview,
+             append: fn(&Self, &mut Vec<PaletteItem>, &[&str], usize)| {
                 if scope != PaletteScope::All && scope != kind {
                     return;
                 }
@@ -1006,15 +1239,19 @@ impl AppState {
                     _ => 64,
                 };
                 let start = items.len();
-                append(self, &mut items, &terms, limit);
+                append(self, items, &terms, limit);
                 if !q.is_empty() {
                     items[start..].sort_by_cached_key(|it| match_rank(&it.title, &q));
                     items.truncate(start + limit);
                 }
             };
-        add_results(PaletteScope::Threads, 6, Self::append_palette_threads);
-        add_results(PaletteScope::PullRequests, 3, Self::append_palette_prs);
-        add_results(PaletteScope::Issues, 2, Self::append_palette_issues);
+        add_results(&mut items, PaletteScope::Threads, 6, Self::append_palette_threads);
+        if matches!(scope, PaletteScope::All | PaletteScope::Threads) && !q.is_empty() {
+            let msg_limit = if scope == PaletteScope::All { 12 } else { 24 };
+            self.append_palette_message_matches(&mut items, &q, msg_limit);
+        }
+        add_results(&mut items, PaletteScope::PullRequests, 3, Self::append_palette_prs);
+        add_results(&mut items, PaletteScope::Issues, 2, Self::append_palette_issues);
         if q.is_empty() {
             // Make switching conversations reachable without paging past every command.
             items.sort_by_key(|it| match it.group {
@@ -1029,8 +1266,10 @@ impl AppState {
             if let Some((best, _)) = items
                 .iter()
                 .enumerate()
+                .filter(|(_, it)| it.group != "In messages")
                 .min_by_key(|(_, it)| match_rank(&it.title, &q))
                 && best > 0
+                && match_rank(&items[best].title, &q) < match_rank(&items[0].title, &q)
             {
                 let mut top = items.remove(best);
                 top.group = "Top result";
@@ -1043,15 +1282,25 @@ impl AppState {
     }
 
     fn append_palette_threads(&self, items: &mut Vec<PaletteItem>, terms: &[&str], limit: usize) {
-        // Threads jump list: filter ALL active, pinned, snoozed, settled, side-chat, and archived
-        // threads BEFORE slicing so older settled threads are never dropped by a recency cap.
+        // Threads jump list: filter ALL active, pinned, snoozed, settled (including server-fetched
+        // older settled rows), side-chat, and archived threads BEFORE slicing so older settled
+        // threads are never dropped by a recency cap.
+        struct Candidate<'a> {
+            thr: &'a ThreadShell,
+            proj_name: &'a str,
+            server_id: Option<&'a str>,
+            server_label: Option<&'a str>,
+            server_title_extra: bool,
+        }
         let mut seen_tids: HashSet<&str> = HashSet::new();
-        let mut candidate_threads: Vec<&ThreadShell> = Vec::new();
-        for thr in self
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
+        for (thr, from_palette_extra) in self
             .threads
             .iter()
-            .chain(self.archived_threads.iter())
-            .chain(self.thread_search_extra_threads.iter())
+            .map(|t| (t, false))
+            .chain(self.archived_threads.iter().map(|t| (t, false)))
+            .chain(self.palette_thread_search_extra_threads.iter().map(|t| (t, true)))
+            .chain(self.thread_search_extra_threads.iter().map(|t| (t, false)))
         {
             if thr.deleted_at.is_some() || !seen_tids.insert(thr.id.as_str()) {
                 continue;
@@ -1065,22 +1314,65 @@ impl AppState {
             if terms.is_empty() && (thr.is_archived() || thr.is_side_chat()) {
                 continue;
             }
-            candidate_threads.push(thr);
-        }
-        candidate_threads.sort_by(|a, b| {
-            let a_rank = usize::from(a.is_settled()) + usize::from(a.is_archived()) * 2;
-            let b_rank = usize::from(b.is_settled()) + usize::from(b.is_archived()) * 2;
-            a_rank
-                .cmp(&b_rank)
-                .then_with(|| b.display_activity_timestamp().cmp(a.display_activity_timestamp()))
-        });
-
-        let end = items.len() + limit;
-        for thr in candidate_threads {
             let proj_name = self
                 .project_for(&thr.project_id)
                 .map(|p| p.title.as_str())
                 .unwrap_or("No project");
+            let server_title_extra = from_palette_extra
+                && !self.palette_thread_search_matches.contains_key(&thr.id);
+            candidates.push(Candidate {
+                thr,
+                proj_name,
+                server_id: None,
+                server_label: None,
+                server_title_extra,
+            });
+        }
+        // Without a search these are the latest threads, and they are the open server's.
+        if !terms.is_empty() {
+            for server in self.other_servers.list() {
+                for (thr, from_palette_extra) in server
+                    .threads
+                    .iter()
+                    .map(|t| (t, false))
+                    .chain(server.live.palette_thread_search_extra_threads.iter().map(|t| (t, true)))
+                    .chain(server.live.thread_search_extra_threads.iter().map(|t| (t, false)))
+                {
+                    if thr.deleted_at.is_some() || !seen_tids.insert(thr.id.as_str()) {
+                        continue;
+                    }
+                    if !thr.is_listed() && !thr.is_side_chat() {
+                        continue;
+                    }
+                    let proj_name = server.project_title(&thr.project_id);
+                    let server_title_extra = from_palette_extra
+                        && !server.live.palette_thread_search_matches.contains_key(&thr.id);
+                    candidates.push(Candidate {
+                        thr,
+                        proj_name,
+                        server_id: Some(server.id.as_str()),
+                        server_label: Some(server.label.as_str()),
+                        server_title_extra,
+                    });
+                }
+            }
+        }
+        candidates.sort_by(|a, b| {
+            let a_rank = usize::from(a.thr.is_settled()) + usize::from(a.thr.is_archived()) * 2;
+            let b_rank = usize::from(b.thr.is_settled()) + usize::from(b.thr.is_archived()) * 2;
+            a_rank
+                .cmp(&b_rank)
+                .then_with(|| {
+                    b.thr
+                        .display_activity_timestamp()
+                        .cmp(a.thr.display_activity_timestamp())
+                })
+                .then_with(|| a.server_id.is_some().cmp(&b.server_id.is_some()))
+        });
+
+        let end = items.len() + limit;
+        for cand in candidates {
+            let thr = cand.thr;
             let branch = thr.branch.as_deref().filter(|name| !name.is_empty());
             let status_tag = if thr.is_side_chat() {
                 Some("Side chat")
@@ -1093,25 +1385,30 @@ impl AppState {
             } else {
                 None
             };
-            let subtitle = [status_tag, Some(proj_name), branch]
+            let on_server = cand.server_label.map(|label| format!("on {label}"));
+            let base_subtitle = [status_tag, Some(cand.proj_name), branch, on_server.as_deref()]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
+            let title_lower = thr.title.to_ascii_lowercase();
+            let pr_hint = matched_pr_hint(thr, &title_lower, terms);
             if !terms.is_empty() {
                 let mut hay = format!(
-                    "threads {} {} {} {}",
-                    thr.title.to_ascii_lowercase(),
-                    subtitle.to_ascii_lowercase(),
+                    "threads {} {} {} {} {}",
+                    title_lower,
+                    base_subtitle.to_ascii_lowercase(),
                     thr.group
                         .as_ref()
                         .map(|g| g.name.to_ascii_lowercase())
                         .unwrap_or_default(),
                     thr.id.to_ascii_lowercase(),
+                    thr.model_selection.model.to_ascii_lowercase(),
                 );
                 for pr in thr.active_pull_requests() {
                     hay.push_str(&format!(
-                        " #{} {} {}",
+                        " #{} {} {} {}",
+                        pr.number,
                         pr.number,
                         pr.repository.to_ascii_lowercase(),
                         pr.title
@@ -1120,54 +1417,222 @@ impl AppState {
                             .to_ascii_lowercase()
                     ));
                 }
-                if !terms.iter().all(|term| hay.contains(term)) {
+                if !cand.server_title_extra && !terms.iter().all(|term| hay.contains(term)) {
                     continue;
                 }
             }
+            let subtitle = match pr_hint {
+                Some(hint) => format!("{hint} · {base_subtitle}"),
+                None => base_subtitle,
+            };
+            let (id, action) = match cand.server_id {
+                Some(server) => (
+                    format!("jump-{server}/{}", thr.id),
+                    PaletteAction::OpenThreadElsewhere {
+                        server: server.to_owned(),
+                        thread: thr.id.clone(),
+                    },
+                ),
+                None => (
+                    format!("jump-{}", thr.id),
+                    PaletteAction::SelectThread(thr.id.clone()),
+                ),
+            };
             items.push(PaletteItem {
-                id: format!("jump-{}", thr.id),
+                id,
                 group: "Threads",
                 title: thr.title.clone(),
                 subtitle,
-                project_title: Some(proj_name.to_owned()),
+                project_title: Some(cand.proj_name.to_owned()),
                 badge: None,
+                settled: thr.is_settled() || thr.is_archived(),
                 shortcut: None,
-                action: PaletteAction::SelectThread(thr.id.clone()),
+                action,
             });
             if terms.is_empty() && items.len() == end {
                 break;
             }
         }
-        // Without a search these are the latest threads, and they are the open server's.
-        if !terms.is_empty() {
-            self.append_palette_threads_elsewhere(items, terms);
-        }
     }
 
-    fn append_palette_threads_elsewhere(&self, items: &mut Vec<PaletteItem>, terms: &[&str]) {
+    fn append_palette_message_matches(
+        &self,
+        items: &mut Vec<PaletteItem>,
+        query: &str,
+        limit: usize,
+    ) {
+        let mut listed_tids: HashSet<String> = HashSet::new();
+        for item in items.iter() {
+            match &item.action {
+                PaletteAction::SelectThread(id)
+                | PaletteAction::OpenThreadElsewhere { thread: id, .. }
+                | PaletteAction::SelectThreadAtMessage { thread: id, .. } => {
+                    listed_tids.insert(id.clone());
+                }
+                _ => {}
+            }
+        }
+        struct MsgHit<'a> {
+            thr: &'a ThreadShell,
+            proj_name: &'a str,
+            server_id: Option<&'a str>,
+            server_label: Option<&'a str>,
+            search_match: &'a ThreadSearchMatch,
+        }
+        let mut hits: Vec<MsgHit<'_>> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+
+        for (tid, m) in &self.palette_thread_search_matches {
+            if listed_tids.contains(tid.as_str()) || !seen.insert(tid.as_str()) {
+                continue;
+            }
+            let Some(thr) = self
+                .threads
+                .iter()
+                .chain(self.archived_threads.iter())
+                .chain(self.palette_thread_search_extra_threads.iter())
+                .chain(self.thread_search_extra_threads.iter())
+                .find(|t| t.id == *tid)
+            else {
+                continue;
+            };
+            if thr.deleted_at.is_some()
+                || thr.is_archived()
+                || (!thr.is_listed() && !thr.is_side_chat())
+                || (!self.thread_visible_in_sidebar(&thr.id) && !self.is_master_thread(&thr.id))
+            {
+                continue;
+            }
+            let proj_name = self
+                .project_for(&thr.project_id)
+                .map(|p| p.title.as_str())
+                .unwrap_or("No project");
+            hits.push(MsgHit {
+                thr,
+                proj_name,
+                server_id: None,
+                server_label: None,
+                search_match: m,
+            });
+        }
+
         for server in self.other_servers.list() {
-            for thread in server.threads.iter().filter(|t| t.is_listed()) {
-                let project = server.project_title(&thread.project_id);
-                let subtitle = format!("{project} · on {}", server.label);
-                let branch = thread.branch.as_deref().unwrap_or_default();
-                let hay = format!("threads {} {subtitle} {branch}", thread.title).to_ascii_lowercase();
-                if !terms.iter().all(|term| hay.contains(term)) {
+            for (tid, m) in &server.live.palette_thread_search_matches {
+                if listed_tids.contains(tid.as_str()) || !seen.insert(tid.as_str()) {
                     continue;
                 }
-                items.push(PaletteItem {
-                    id: format!("jump-{}/{}", server.id, thread.id),
-                    group: "Threads",
-                    title: thread.title.clone(),
-                    subtitle,
-                    project_title: Some(project.to_owned()),
-                    badge: None,
-                    shortcut: None,
-                    action: PaletteAction::OpenThreadElsewhere {
-                        server: server.id.clone(),
-                        thread: thread.id.clone(),
-                    },
+                let Some(thr) = server
+                    .threads
+                    .iter()
+                    .chain(server.live.palette_thread_search_extra_threads.iter())
+                    .chain(server.live.thread_search_extra_threads.iter())
+                    .find(|t| t.id == *tid)
+                else {
+                    continue;
+                };
+                if thr.deleted_at.is_some()
+                    || thr.is_archived()
+                    || (!thr.is_listed() && !thr.is_side_chat())
+                {
+                    continue;
+                }
+                let proj_name = server.project_title(&thr.project_id);
+                hits.push(MsgHit {
+                    thr,
+                    proj_name,
+                    server_id: Some(server.id.as_str()),
+                    server_label: Some(server.label.as_str()),
+                    search_match: m,
                 });
             }
+        }
+
+        hits.sort_by(|a, b| {
+            let aq = a.search_match.quality.unwrap_or(0.0);
+            let bq = b.search_match.quality.unwrap_or(0.0);
+            bq.partial_cmp(&aq)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    let a_ts = a
+                        .search_match
+                        .message_created_at
+                        .as_deref()
+                        .unwrap_or_else(|| a.thr.display_activity_timestamp());
+                    let b_ts = b
+                        .search_match
+                        .message_created_at
+                        .as_deref()
+                        .unwrap_or_else(|| b.thr.display_activity_timestamp());
+                    b_ts.cmp(a_ts)
+                })
+                .then_with(|| a.thr.id.cmp(&b.thr.id))
+        });
+
+        for hit in hits.into_iter().take(limit) {
+            let thr = hit.thr;
+            let m = hit.search_match;
+            let on_server = hit.server_label.map(|label| format!("on {label}"));
+            let status_tag = if thr.is_side_chat() {
+                Some("Side chat")
+            } else if thr.is_settled() {
+                Some("Settled")
+            } else if thr.is_snoozed() {
+                Some("Snoozed")
+            } else {
+                None
+            };
+            let context = [status_tag, Some(hit.proj_name), on_server.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let snippet = centered_palette_snippet(&m.snippet, query);
+            let subtitle = if snippet.is_empty() {
+                context
+            } else {
+                let who = if m.source == "user" { "You: " } else { "Agent: " };
+                format!("{who}{snippet} · {context}")
+            };
+            let msg_id = m
+                .message_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let (id, action) = match (hit.server_id, msg_id) {
+                (server, Some(message_id)) => (
+                    match server {
+                        Some(srv) => format!("jump-msg-{srv}/{}", thr.id),
+                        None => format!("jump-msg-{}", thr.id),
+                    },
+                    PaletteAction::SelectThreadAtMessage {
+                        server: server.map(str::to_owned),
+                        thread: thr.id.clone(),
+                        message_id,
+                    },
+                ),
+                (Some(srv), None) => (
+                    format!("jump-msg-{srv}/{}", thr.id),
+                    PaletteAction::OpenThreadElsewhere {
+                        server: srv.to_owned(),
+                        thread: thr.id.clone(),
+                    },
+                ),
+                (None, None) => (
+                    format!("jump-msg-{}", thr.id),
+                    PaletteAction::SelectThread(thr.id.clone()),
+                ),
+            };
+            items.push(PaletteItem {
+                id,
+                group: "In messages",
+                title: thr.title.clone(),
+                subtitle,
+                project_title: Some(hit.proj_name.to_owned()),
+                badge: None,
+                settled: thr.is_settled() || thr.is_archived(),
+                shortcut: None,
+                action,
+            });
         }
     }
 
@@ -1240,6 +1705,7 @@ impl AppState {
                 subtitle,
                 project_title: Some(proj_name.to_owned()),
                 badge: Some(badge),
+                settled: false,
                 shortcut: None,
                 action: PaletteAction::InspectPullRequest(Box::new(pr.clone())),
             });
@@ -1306,6 +1772,7 @@ impl AppState {
                 } else {
                     PaletteBadge::IssueOpen
                 }),
+                settled: false,
                 shortcut: None,
                 action: PaletteAction::OpenIssue(Box::new(issue.clone())),
             });
@@ -1335,6 +1802,8 @@ impl AppState {
 
     pub fn run_palette_action(&mut self, action: PaletteAction) {
         let came_from_palette = self.active_modal == ActiveModal::CommandPalette;
+        let keep_palette_search = came_from_palette
+            && matches!(action, PaletteAction::OpenModal(ActiveModal::NewThread));
         self.palette_query.focused = false;
         self.recaps.report = None;
         self.active_modal = ActiveModal::None;
@@ -1343,6 +1812,7 @@ impl AppState {
             PaletteAction::SelectThread(id) => {
                 let is_side = self
                     .all_threads_iter()
+                    .chain(self.palette_thread_search_extra_threads.iter())
                     .find(|t| t.id == id)
                     .is_some_and(ThreadShell::is_side_chat);
                 if is_side {
@@ -1353,6 +1823,42 @@ impl AppState {
             }
             PaletteAction::OpenThreadElsewhere { server, thread } => {
                 self.open_thread_elsewhere(&server, &thread);
+            }
+            PaletteAction::SelectThreadAtMessage {
+                server,
+                thread,
+                message_id,
+            } => {
+                if let Some(server) = server {
+                    self.open_thread_elsewhere(&server, &thread);
+                    if !message_id.is_empty()
+                        && self.selected_thread.as_deref() == Some(thread.as_str())
+                    {
+                        self.pending_message_jump = Some(crate::app::MessageJump {
+                            thread_id: thread,
+                            message_id,
+                            pages: 0,
+                        });
+                    }
+                } else {
+                    let is_side = self
+                        .all_threads_iter()
+                        .chain(self.palette_thread_search_extra_threads.iter())
+                        .find(|t| t.id == thread)
+                        .is_some_and(ThreadShell::is_side_chat);
+                    if is_side {
+                        self.open_side_chat_from_sidebar(&thread);
+                    } else {
+                        self.select_thread(thread.clone());
+                        if !message_id.is_empty() {
+                            self.pending_message_jump = Some(crate::app::MessageJump {
+                                thread_id: thread,
+                                message_id,
+                                pages: 0,
+                            });
+                        }
+                    }
+                }
             }
             PaletteAction::OpenFile { path, line } => self.open_picked_file(path, line),
             PaletteAction::InspectPullRequest(pr) => {
@@ -1548,6 +2054,9 @@ impl AppState {
             PaletteAction::RefreshShell => self.refresh_shell(),
             PaletteAction::Disconnect => self.disconnect_from_server(),
         }
+        if !keep_palette_search {
+            self.reset_palette_thread_search_state(true);
+        }
     }
 
     pub fn close_picker(&mut self, tx: &mut Tx) {
@@ -1557,6 +2066,7 @@ impl AppState {
         self.pending_focus_key = None;
         self.active_modal = ActiveModal::None;
         self.new_thread_from_palette = false;
+        self.reset_palette_thread_search_state(true);
         self.resume_workspace_focus();
         self.apply_pending_layout_effects(tx);
     }
